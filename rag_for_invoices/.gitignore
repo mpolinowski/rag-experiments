@@ -1,0 +1,8 @@
+# Runtime artifacts — never commit extracted data or databases
+src/rag_for_invoices/outbox/
+src/rag_for_invoices/db/
+*.sqlite
+*.sqlite3
+
+# Test tooling
+.pytest_cache/
