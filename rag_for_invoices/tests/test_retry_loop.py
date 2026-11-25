@@ -24,8 +24,10 @@ import pytest
 import requests
 
 import rag_for_invoices
+from rag_for_invoices.ingestion import invoice_html
 from rag_for_invoices.ingestion import invoice_json
 from rag_for_invoices.ingestion import loop
+from rag_for_invoices.storage import bm25_search
 from rag_for_invoices.ingestion.preprocessing.config import MAX_ATTEMPTS, PreprocessConfig
 from rag_for_invoices.ingestion.preprocessing.quality import (
     OUTCOME_ERROR,
@@ -74,16 +76,22 @@ def _copy_image(tmp_path, name: str) -> Path:
 
 
 def _mock_generate(monkeypatch, payload: dict):
-    monkeypatch.setattr(
-        invoice_json, "generate",
-        lambda prompt, b64: json.dumps(payload, ensure_ascii=False),
-    )
+    """Both model passes return the payload as plain text.
+
+    Patched on the module global in *each* pass's namespace — the loop
+    doesn't care which prompt came back, only that a round-trip happened.
+    The HTML pass sees no ``<table>`` in its text, so it passes it through
+    as-is and ``render_markdown`` yields non-empty markdown."""
+    fake = lambda prompt, b64: json.dumps(payload, ensure_ascii=False)
+    monkeypatch.setattr(invoice_html, "generate", fake)
+    monkeypatch.setattr(invoice_json, "generate", fake)
 
 
 def _mock_generate_down(monkeypatch):
     def raise_transport(prompt: str, b64: str) -> str:  # pragma: no cover - raises
         raise requests.exceptions.ConnectionError("Ollama down")
 
+    monkeypatch.setattr(invoice_html, "generate", raise_transport)
     monkeypatch.setattr(invoice_json, "generate", raise_transport)
 
 
@@ -93,7 +101,7 @@ def _scratch_leftovers(image: Path) -> list[Path]:
 
 class TestExtract:
     def test_full_payload_finalizes_cycle_and_promotes_winner(
-        self, store, tmp_path, monkeypatch
+        self, store, storage, tmp_path, monkeypatch
     ):
         image = _copy_image(tmp_path, "invoice1.jpg")
         _mock_generate(monkeypatch, GOOD_PAYLOAD)
@@ -115,12 +123,36 @@ class TestExtract:
         assert report["json"]["success"] is True
         assert report["json"]["status"] == "ok"
         assert report["json"]["failed_fields"] == []
+        assert report["markdown"] == {
+            "success": True,
+            "status": "ok",
+            "output_md": str(tmp_path / "invoice1.md"),
+            "output_html": str(tmp_path / "invoice1.html"),
+        }
 
-        # Output written beside the source; the source itself is untouched.
+        # Output written beside the source (all three of them); the source
+        # itself is untouched.
         output = Path(report["json"]["output"])
         assert output.parent == tmp_path
         assert json.loads(output.read_text(encoding="utf-8"))["invoice_number"] == "INV-2026-0042"
+        assert (tmp_path / "invoice1.html").read_text(encoding="utf-8").strip()
+        assert (tmp_path / "invoice1.md").read_text(encoding="utf-8").strip()
         assert image.exists()
+
+        # Storage: one row, disposition in-place, chunks appended.
+        assert report["storage"]["row_id"] >= 1
+        assert report["storage"]["image"] == str(image)
+        assert report["storage"]["disposition"] == "in-place"
+        assert report["storage"]["chunks"] >= 1
+
+        # Cross-store: the same row id links SQLite ground truth to the
+        # Chroma chunks, and the BM25 corpus is the row's clean text.
+        row_id = report["storage"]["row_id"]
+        rows = list(storage.sqlite().all_rows())  # materialize: generator
+        assert dict(rows)[row_id].strip()  # clean_text populated
+        assert storage.chroma().collection_count() == report["storage"]["chunks"]
+        assert storage.chroma().search("invoice ACME Nordwind", k=1)[0]["invoice_id"] == row_id
+        assert bm25_search(rows, "ACME Nordwind")[0]["row_id"] == row_id
 
         # Winner image promoted, and it is exactly the enhanced bytes the
         # model saw for attempt 1 (BLOB contract).
@@ -146,7 +178,7 @@ class TestExtract:
 
         assert set(report) == {
             "image", "cycle", "attempt", "outcome", "score", "config", "metrics",
-            "json", "hint",
+            "json", "markdown", "hint",
         }
         assert report["outcome"] == OUTCOME_RETRYABLE
         assert report["score"] == 0.4667
@@ -157,6 +189,9 @@ class TestExtract:
             "status": "errors_marked",
             "failed_fields": ["bill_to", "total"],
         }
+        # Pass 2 ran on the same scratch image (independent of pass-1's
+        # outcome): the mock's text renders to non-empty markdown.
+        assert report["markdown"] == {"success": True, "status": "ok"}
         assert report["hint"] == (
             f"score 0.4667 is below the {SUCCESS_THRESHOLD} pass "
             f"threshold; attempt 1 of {MAX_ATTEMPTS} is recorded. Inspect "
@@ -187,6 +222,14 @@ class TestExtract:
             "status": "api_error",
             "error": "ConnectionError: Ollama down",
             "output": None,
+        }
+        # Pass 2 hit the same transport wall — both blocks report the failure.
+        assert report["markdown"] == {
+            "success": False,
+            "status": "api_error",
+            "error": "ConnectionError: Ollama down",
+            "output_md": None,
+            "output_html": None,
         }
         assert report["hint"] == (
             "the model pass failed entirely (see 'json.error') — score 0.0. "
@@ -320,6 +363,17 @@ class TestBudget:
         assert final["json"]["status"] == "errors_marked"
         assert final["json"]["failed_fields"] == ["bill_to", "total"]
         assert json.loads(Path(final["json"]["output"]).read_text(encoding="utf-8"))["bill_to"] == "ERROR"
+        assert final["markdown"] == {
+            "success": True,
+            "status": "ok",
+            "output_md": str(tmp_path / "invoice2.md"),
+            "output_html": str(tmp_path / "invoice2.html"),
+        }
+        # A RETRYABLE best is still persisted: row upserted, chunks appended.
+        assert final["storage"]["row_id"] >= 1
+        assert final["storage"]["image"] == str(image)
+        assert final["storage"]["disposition"] == "in-place"
+        assert final["storage"]["chunks"] >= 1
         winner = Path(final["winner_image"])
         assert winner.parent == tmp_path
         assert winner.read_bytes() == store.enhanced_bytes(image, 1, 1)
@@ -376,6 +430,12 @@ class TestBudget:
             ],
             "output": None,
         }
+        assert final["markdown"] == {
+            "success": False,
+            "status": "no_html",
+            "output_md": None,
+            "output_html": None,
+        }
         assert final["storage"] == {
             "row_id": None,
             "disposition": "none",
@@ -385,6 +445,8 @@ class TestBudget:
         assert "winner_image" not in final
         assert store.cycle_is_closed(image) is True
         assert not (tmp_path / f"{image.stem}.json").exists()
+        assert not (tmp_path / f"{image.stem}.html").exists()
+        assert not (tmp_path / f"{image.stem}.md").exists()
         assert not (tmp_path / f"{image.stem}_processed{image.suffix}").exists()
 
     def test_re_finalizing_a_closed_cycle_is_idempotent(self, store, tmp_path, monkeypatch):
@@ -422,6 +484,12 @@ class TestBestPreservation:
 
         assert final["cycle"] == 2
         assert final["json"] == {"success": False, "status": "kept-previous", "output": None}
+        assert final["markdown"] == {
+            "success": False,
+            "status": "kept-previous",
+            "output_md": None,
+            "output_html": None,
+        }
         assert final["storage"]["disposition"] == "kept-previous"
         assert final["storage"]["row_id"] is None
         assert final["storage"]["reason"] == (

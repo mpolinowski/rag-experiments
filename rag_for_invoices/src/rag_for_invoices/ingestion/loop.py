@@ -1,7 +1,8 @@
 """The extraction retry loop: attempt policy, cycle lifecycle, finalize.
 
 Ported from the ``invoice_extractor`` POC's ``tools/main.py`` — the same
-behavior, without the MCP layer and the HTML/Markdown passes:
+behavior, without the MCP layer; one deliberate difference — the source
+image stays where it is (the POC moves it to ``outbox/`` on finalize):
 
   * ``extract_invoice_from_image`` — attempt #1 of a fresh cycle.
   * ``retry_preprocessing``        — attempts #2..#4 on the still-open cycle.
@@ -16,8 +17,10 @@ Cycle policy (one source image = one cycle, ``MAX_ATTEMPTS`` = 4):
     winner from the database in a later call;
   * a cycle closes on its first SUCCESS or when the budget is spent — the
     closing step (``_finalize``) picks the cycle's best attempt, refuses to
-    clobber a better extraction an earlier cycle already kept, and promotes
-    the winner's enhanced image to ``<stem>_processed.<ext>``.
+    clobber a better extraction an earlier cycle already kept, writes the
+    JSON/HTML/Markdown outputs beside the source, upserts the ground-truth
+    row + chunks, and promotes the winner's enhanced image to
+    ``<stem>_processed.<ext>``.
 
 Functions take an explicit ``AttemptStore`` — the caller owns its
 connection (and closes it), keeping the loop library-shaped and testable.
@@ -30,7 +33,11 @@ import json
 from pathlib import Path
 
 import requests
+from langchain_openai import OpenAIEmbeddings
 
+from ..config import load_config
+from ..storage import ChromaStore, InvoiceStore, clean_text
+from .invoice_html import extract_invoice, render_markdown
 from .invoice_json import extract_invoice_lenient
 from .preprocessing.attempt_store import AttemptStore
 from .preprocessing.config import FIELD_RANGES, MAX_ATTEMPTS, PreprocessConfig
@@ -45,9 +52,35 @@ from .preprocessing.quality import (
 )
 
 
+# --- storage factories (config-bound; tests monkeypatch these) ------------------
+
+
+def _embeddings():
+    """A one-shot embeddings client on Ollama's OpenAI-compatible endpoint
+    (same base URL the OCR model uses) — tests never see this one."""
+    cfg = load_config()
+    return OpenAIEmbeddings(
+        model=cfg.embedding_model,
+        base_url=cfg.ollama_chat_url,
+        api_key="ollama",
+        check_embedding_ctx_length=False,
+        chunk_size=32,
+    )
+
+
+def _sqlite_store() -> InvoiceStore:
+    """Ground-truth invoice rows (one SQLite file per install)."""
+    return InvoiceStore(load_config().db_dir / "invoices.sqlite")
+
+
+def _chroma_store() -> ChromaStore:
+    """Chunk / vector storage (one persistent directory per install)."""
+    return ChromaStore(load_config().db_dir / "chroma", _embeddings())
+
+
 def _report_failure(error: Exception) -> dict:
     if isinstance(error, requests.RequestException):
-        status = "api_error"  # Ollama unreachable — the model pass needs it.
+        status = "api_error"  # Ollama unreachable — both model passes need it.
     else:
         status = "error"
     return {"success": False, "status": status, "error": f"{type(error).__name__}: {error}"}
@@ -103,10 +136,11 @@ def _run_attempt(
     """One attempt, end to end.
 
     Preprocess → write the enhanced image to a scratch file (the source is
-    never touched) → extraction on the scratch → clean up the scratch →
-    score → record. Returns that attempt's working report: outcome, score,
-    config, metrics, and the json pass block. This records the attempt row;
-    persistence of the winner happens at finalize."""
+    never touched) → the two extraction passes on the scratch (JSON payload,
+    then HTML → markdown) → clean up the scratch → score → record. Returns
+    that attempt's working report: outcome, score, config, metrics, and the
+    json + markdown pass blocks. This records the attempt row; persistence of
+    the winner happens at finalize."""
     enhanced = process(load_image(image), cfg)
     enhanced_bytes = encode_image(enhanced, image)
 
@@ -114,6 +148,8 @@ def _run_attempt(
     payload: dict | None = None
     failed: list[str] = []
     json_block: dict
+    html: str | None = None
+    md_block: dict
     try:
         scratch.write_bytes(enhanced_bytes)
 
@@ -131,6 +167,20 @@ def _run_attempt(
             # Ollama unreachable / transport error: no model round-trip at all.
             json_block = _report_failure(exc)  # api_error — no payload
             json_block["output"] = None
+
+        # --- Pass 2: HTML + Markdown, independent of the JSON pass outcome. ---
+        try:
+            html = extract_invoice(scratch)
+            markdown = render_markdown(html)
+            non_empty = bool(markdown.strip())
+            md_block = {"success": non_empty, "status": "ok" if non_empty else "empty"}
+        except FileNotFoundError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — record a failed attempt, don't crash the loop
+            html = None
+            md_block = _report_failure(exc)
+            md_block["output_md"] = None
+            md_block["output_html"] = None
     finally:
         scratch.unlink(missing_ok=True)
 
@@ -147,6 +197,7 @@ def _run_attempt(
         outcome,
         enhanced_bytes if payload is not None else None,  # BLOB contract: NULL when extraction failed
         payload,
+        html,
     )
     return {
         "outcome": outcome,
@@ -154,6 +205,7 @@ def _run_attempt(
         "config": config_dict,
         "metrics": quality.to_metrics_dict(),
         "json": json_block,
+        "markdown": md_block,
     }
 
 
@@ -179,6 +231,19 @@ def _attempt_report(image: Path, cycle: int, attempt: int, result: dict) -> dict
     return report
 
 
+def _render_markdown_guarded(html: str | None) -> str | None:
+    """Re-derive markdown from a *stored* HTML copy at finalize time.
+
+    ``render_markdown`` is deterministic on a string, but the input comes out
+    of the database — a corrupt row shouldn't sink the whole finalize."""
+    if html is None:
+        return None
+    try:
+        return render_markdown(html)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _payload_failed_fields(payload: dict) -> list[str]:
     """Top-level fields marked ``"ERROR"`` in a lenient payload — the
     lenient pass's own failure markers, re-derived at finalize."""
@@ -190,9 +255,11 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
 
     Picks the best attempt of the cycle (max score, tie → earliest attempt),
     refuses to clobber a better extraction kept by an earlier cycle, and — on
-    a payload win — writes the JSON output beside the source and promotes the
-    winning enhanced image. Ground-truth row + chunk storage arrive with the
-    storage wiring phase."""
+    a win — writes the output files, upserts the ground-truth row, chunks the
+    markdown, and promotes the winning enhanced image. Legacy report shape is
+    preserved (``image/json/markdown/storage``) on top of the cycle keys.
+    The source image stays where it is (the POC moves it to ``outbox/`` at
+    this step; here the disposition is ``"in-place"``)."""
     attempts = store.cycle_history(image).get("attempts", [])
     if not attempts:
         raise RuntimeError(f"cycle {cycle} for {image} has no attempts to finalize")
@@ -217,6 +284,12 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
     kept = store.best_score_before(image, cycle)
     if kept is not None and kept >= best_score:
         report["json"] = {"success": False, "status": "kept-previous", "output": None}
+        report["markdown"] = {
+            "success": False,
+            "status": "kept-previous",
+            "output_md": None,
+            "output_html": None,
+        }
         report["storage"] = {
             "row_id": None,
             "image": None,
@@ -233,15 +306,31 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
         return report
 
     payload = best["payload"]
+    html = best["html"]
 
     if payload is None:
         # No attempt in the cycle ever produced a payload (e.g. Ollama was
-        # down the whole time): nothing extractable to keep.
+        # down the whole time): there is no ground-truth row, so nothing is
+        # stored — legacy behavior, markdown/HTML outputs beside the source.
+        markdown = _render_markdown_guarded(html)
+        md_path = html_path = None
+        if html is not None and markdown is not None:
+            html_path = image.with_name(image.stem + ".html")
+            md_path = image.with_name(image.stem + ".md")
+            html_path.write_text(html, encoding="utf-8")
+            md_path.write_text(markdown, encoding="utf-8")
+        markdown_ok = md_path is not None and bool(markdown.strip())
         report["json"] = {
             "success": False,
             "status": "no_payload",
             "failed_fields": list(best["metrics"].get("missing_fields", [])),
             "output": None,
+        }
+        report["markdown"] = {
+            "success": markdown_ok,
+            "status": "ok" if markdown_ok else ("empty" if md_path is not None else "no_html"),
+            "output_md": str(md_path) if md_path else None,
+            "output_html": str(html_path) if html_path else None,
         }
         report["storage"] = {
             "row_id": None,
@@ -252,16 +341,48 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
         store.finalize_best(image, cycle, best["id"], None)
         return report
 
-    # A winner: the source never moves — the JSON output is written beside it.
-    failed_fields = _payload_failed_fields(payload)
-    json_path = image.parent / f"{image.stem}.json"
+    # A winner: persist it in place — the source never moves, so the outputs
+    # land beside it and the ground-truth row is keyed by the source path.
+    markdown = _render_markdown_guarded(html)
+    json_path = image.with_name(image.stem + ".json")
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    md_path = html_path = None
+    if html is not None and markdown is not None:
+        html_path = image.with_name(image.stem + ".html")
+        md_path = image.with_name(image.stem + ".md")
+        html_path.write_text(html, encoding="utf-8")
+        md_path.write_text(markdown, encoding="utf-8")
+
+    failed_fields = _payload_failed_fields(payload)
     report["json"] = {
         "success": not failed_fields,
         "status": "ok" if not failed_fields else "errors_marked",
         "failed_fields": failed_fields,
         "output": str(json_path),
     }
+    markdown_ok = md_path is not None and bool((markdown or "").strip())
+    report["markdown"] = {
+        "success": markdown_ok,
+        "status": "ok" if markdown_ok else ("empty" if md_path is not None else "no_html"),
+        "output_md": str(md_path) if md_path else None,
+        "output_html": str(html_path) if html_path else None,
+    }
+
+    # Ground truth: one row per invoice, upserted by the source image path.
+    inv_store = _sqlite_store()
+    row_id = inv_store.upsert_invoice(payload, str(image))
+    storage_report: dict = {
+        "row_id": row_id,
+        "image": str(image),
+        "disposition": "in-place",
+        "chunks": 0,
+    }
+    if md_path is not None and bool((markdown or "").strip()):
+        inv_store.set_clean_text(row_id, clean_text(markdown))
+        storage_report["chunks"] = _chroma_store().add_chunks(row_id, markdown)
+    else:
+        storage_report["note"] = "clean_text/Chroma skipped (no non-empty markdown)"
+    report["storage"] = storage_report
 
     # Promote the winning enhanced image beside the source; the losers
     # live only in the attempt table's BLOBs.

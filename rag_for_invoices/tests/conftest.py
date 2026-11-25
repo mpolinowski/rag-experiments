@@ -1,10 +1,72 @@
-"""Shared fixtures for the extraction test suite (P1)."""
+"""Shared fixtures for the test suite (extraction core, offline storage)."""
 
 from __future__ import annotations
 
+import math
+import zlib
+from pathlib import Path
+
 import pytest
 
+from rag_for_invoices.ingestion import loop
 from rag_for_invoices.ingestion.preprocessing.attempt_store import AttemptStore
+from rag_for_invoices.storage import ChromaStore, InvoiceStore
+
+
+class FakeEmbeddings:
+    """Deterministic offline embeddings: normalized one-hot word-bag over 16
+    dims, bucketed by crc32. No network, no model — just enough structure for
+    chunking to succeed.
+
+    langchain 1.x requires BOTH ``embed_documents`` and ``embed_query``
+    (singular) on every Embeddings implementation."""
+
+    _DIM = 16
+
+    def _embed(self, words: list[str]) -> list[float]:
+        v = [0.0] * self._DIM
+        for w in words:
+            v[zlib.crc32(w.encode()) % self._DIM] += 1.0
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / n for x in v]
+
+    def embed_documents(self, texts: list[str]):
+        return [self._embed(t.lower().split()) for t in texts]
+
+    def embed_query(self, text: str):
+        return self._embed(text.lower().split())
+
+
+class StorageHarness:
+    """The offline storage stack behind ``loop``'s config-bound factories.
+
+    Real ``InvoiceStore`` + ``ChromaStore``, but rooted in ``tmp_path`` —
+    created lazily on first call so tests that never reach the winner
+    branch of ``_finalize`` never pay for a Chroma client. Every test that
+    finalizes a payload must use this; the real ``db_dir`` stays untouched."""
+
+    def __init__(self, db_dir: Path):
+        self._db_dir = db_dir
+        self._sqlite: InvoiceStore | None = None
+        self._chroma: ChromaStore | None = None
+
+    def sqlite(self) -> InvoiceStore:
+        if self._sqlite is None:
+            self._sqlite = InvoiceStore(self._db_dir / "invoices.sqlite")
+        return self._sqlite
+
+    def chroma(self) -> ChromaStore:
+        if self._chroma is None:
+            self._chroma = ChromaStore(self._db_dir / "chroma", FakeEmbeddings())
+        return self._chroma
+
+    def close(self) -> None:
+        if self._sqlite is not None:
+            self._sqlite.close()
+            self._sqlite = None
+        if self._chroma is not None:
+            self._chroma.close()
+            self._chroma = None
 
 
 @pytest.fixture
@@ -14,3 +76,20 @@ def store(tmp_path):
     attempt_store = AttemptStore(tmp_path / "nested" / "deep" / "attempts.sqlite")
     yield attempt_store
     attempt_store.close()
+
+
+@pytest.fixture(autouse=True)
+def storage(tmp_path, monkeypatch) -> StorageHarness:
+    """Point ``loop``'s storage factories at ``tmp_path`` (fake embeddings).
+
+    Autouse because any test that reaches the winner branch of ``_finalize``
+    would otherwise write into the real install's ``db_dir`` and talk to a
+    live Ollama — the harness must exist for *every* test. Tests that want to
+    assert against the backing stores just request ``storage`` by name and
+    reach for ``storage.sqlite()`` / ``storage.chroma()``."""
+    harness = StorageHarness(tmp_path / "dbs")
+    monkeypatch.setattr(loop, "_embeddings", lambda: FakeEmbeddings())
+    monkeypatch.setattr(loop, "_sqlite_store", harness.sqlite)
+    monkeypatch.setattr(loop, "_chroma_store", harness.chroma)
+    yield harness
+    harness.close()
