@@ -186,7 +186,12 @@ class AttemptStore:
         return bytes(row["enhanced_image"])
 
     def finalize_best(self, image_key, cycle: int, best_attempt_id: int, best_processed_path) -> None:
-        """Mark the cycle's winner. Idempotent — re-finalizing just moves the flag."""
+        """Mark the cycle's winner. Idempotent — re-finalizing just moves the flag.
+
+        ``best_processed_path=None`` means the cycle kept nothing (no payload,
+        or an earlier cycle's winner was preserved) and is stored as SQL NULL,
+        so ``cycle_history`` reports ``best_processed_path: None`` — not the
+        string ``"None"``."""
         key = self._key(image_key)
         self._conn.execute(
             "UPDATE preprocessing_attempts SET best = 0, best_processed_path = NULL "
@@ -196,7 +201,7 @@ class AttemptStore:
         self._conn.execute(
             "UPDATE preprocessing_attempts SET best = 1, best_processed_path = ? "
             "WHERE id = ? AND image_key = ? AND cycle = ?",
-            (str(best_processed_path), best_attempt_id, key, cycle),
+            (None if best_processed_path is None else str(best_processed_path), best_attempt_id, key, cycle),
         )
         self._conn.commit()
 
