@@ -207,6 +207,26 @@ class InvoiceStore:
         )
         self._conn.commit()
 
+    def set_tracking(self, row_id: int, **columns: Any) -> None:
+        """Update this row's lifecycle tracking columns (P3 inbox/outbox).
+
+        ``upsert_invoice`` deliberately never touches these (they must survive
+        a re-ingest of the same image), so this is their only writer. Only
+        ``TRACKING_COLUMNS`` is accepted: an unknown key — or an empty call —
+        means the caller is confused and must not get to write the table."""
+        allowed = {name for name, _ in TRACKING_COLUMNS}
+        unknown = [name for name in columns if name not in allowed]
+        if unknown:
+            raise ValueError(f"unknown tracking column(s) in set_tracking: {sorted(unknown)}")
+        if not columns:
+            raise ValueError("set_tracking needs at least one column to update")
+        set_clause = ", ".join(f"{c} = ?" for c in columns)
+        self._conn.execute(
+            f"UPDATE invoices SET {set_clause}, updated_at=? WHERE id=?",
+            [*columns.values(), self._now(), row_id],
+        )
+        self._conn.commit()
+
     # -- reads --
 
     def get(self, row_id: int) -> dict | None:

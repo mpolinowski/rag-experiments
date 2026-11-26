@@ -165,11 +165,20 @@ def _rect_angle(rect) -> float | None:
 # --- public pipeline ----------------------------------------------------------
 
 
-def process(img: np.ndarray, cfg: PreprocessConfig) -> np.ndarray:
-    """Run the full pipeline for one attempt. Pure: returns a new array."""
-    if not (isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[2] == 3):
+def process(image, cfg: PreprocessConfig) -> np.ndarray:
+    """Run the full pipeline for one attempt. Pure: returns a new array.
+
+    ``image`` may be a BGR ndarray (H x W x 3, uint8), raw image bytes, or a
+    path (str / os.PathLike) — bytes and paths are decoded with ``load_image``
+    first, so the loop can hand it a source directly.
+    """
+    if isinstance(image, (bytes, bytearray)):
+        image = load_image(bytes(image))
+    if isinstance(image, (str, os.PathLike)):
+        image = load_image(image)
+    if not (isinstance(image, np.ndarray) and image.ndim == 3 and image.shape[2] == 3):
         raise ValueError("process() expects a 3-channel BGR ndarray")
-    out = _downscale(img)
+    out = _downscale(image)
     out = _remove_shadow(out)
     out = _clahe(out, cfg.clahe_clip, int(cfg.clahe_tile))
     out = _sharpen(out, float(cfg.sharpen_strength))

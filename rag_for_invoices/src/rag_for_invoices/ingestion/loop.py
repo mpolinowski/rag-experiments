@@ -7,6 +7,8 @@ image stays where it is (the POC moves it to ``outbox/`` on finalize):
   * ``extract_invoice_from_image`` — attempt #1 of a fresh cycle.
   * ``retry_preprocessing``        — attempts #2..#4 on the still-open cycle.
   * ``get_attempt_history``        — the latest cycle's attempts for inspection.
+  * ``process_inbox``              — P3: best-of-4 per inbox image, finalized
+                                     into ``outbox/<YYYY-MM-DD>/``.
 
 Cycle policy (one source image = one cycle, ``MAX_ATTEMPTS`` = 4):
   * attempt #1 is the extract call; attempts 2..4 are retries with different
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -141,7 +144,10 @@ def _run_attempt(
     that attempt's working report: outcome, score, config, metrics, and the
     json + markdown pass blocks. This records the attempt row; persistence of
     the winner happens at finalize."""
-    enhanced = process(load_image(image), cfg)
+    # The engine accepts a path (loads it via load_image, same decode) — but
+    # the loop must hand it the ORIGINAL path verbatim: a caller patching
+    # ``loop.process`` receives exactly what we were given to process.
+    enhanced = process(image, cfg)
     enhanced_bytes = encode_image(enhanced, image)
 
     scratch = image.parent / f"{image.stem}__preproc_{cycle}_{attempt}{image.suffix}"
@@ -466,6 +472,241 @@ def retry_preprocessing(image_path: str | Path, store: AttemptStore, changes: di
     if _should_finalize(result["outcome"], attempt):
         return _finalize(image, store, cycle)
     return _attempt_report(image, cycle, attempt, result)
+
+
+# --- P3: unattended inbox scan -----------------------------------------------------
+
+
+#: Image extensions the inbox scan picks up; anything else is left untouched.
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
+#: Deterministic retry schedule for the unattended scan: knobs for attempts
+#: 2-4, applied cumulatively exactly like ``retry_preprocessing`` would. A
+#: fixed schedule keeps the batch reproducible and makes the (image, attempt)
+#: -> payload dispatch testable with fakes.
+INBOX_KNOB_SCHEDULE: dict[int, dict] = {
+    2: {"clahe_clip": 3.0},
+    3: {"clahe_tile": 12, "sharpen_strength": 0.3},
+    4: {"clahe_clip": 4.0, "sharpen_strength": 0.5},
+}
+
+
+def _move_original(image: Path, day_dir: Path) -> Path:
+    """Move the inbox source into the day dir — the ground truth is safe.
+
+    An atomic rename onto ``<stem>_original<ext>``; a re-scan of the same
+    stem on the same day overwrites the previous copy, which is exactly what
+    a second pass of the same invoice means."""
+    target = day_dir / f"{image.stem}_original{image.suffix}"
+    image.replace(target)
+    return target
+
+
+def _best_attempt(attempts: list[dict]) -> dict:
+    """The cycle's winner: best score, earliest attempt on a tie (the schedule
+    is deterministic, so the first attempt to reach the score got there first)."""
+    return max(attempts, key=lambda r: (r["score"], -r["attempt"]))
+
+
+def _finalize_to_outbox(
+    image: Path,
+    store: AttemptStore,
+    cycle: int,
+    ocr_retries: int,
+    now: datetime,
+    day_dir: Path,
+) -> dict:
+    """Close a scan cycle into ``outbox/<day>/``.
+
+    Winner (payload present on the best attempt): upsert the ground-truth row,
+    chunk non-empty markdown, write ``<stem>_processed.<ext>`` (the BLOB bytes
+    the model saw) and ``<stem>_<stamp>_invoice.md`` into the day dir, then
+    point the tracking book at them. No winner (no payload at all): still
+    upsert a tracking-only row — the invoice was seen and must not be lost —
+    with no processed image and no markdown.
+
+    The source is only moved out of the inbox after every store write
+    succeeded: a mid-write crash leaves the image reprocessable, and a crash
+    during an attempt leaves it untouched (both surface as batch errors,
+    never as lost invoices)."""
+    attempts = store.cycle_history(image).get("attempts", [])
+    if not attempts:
+        raise RuntimeError(f"cycle {cycle} for {image} has no attempts to finalize")
+    best = _best_attempt(attempts)
+    best_score = best["score"]
+    base = {
+        "cycle": cycle,
+        "ocr_retries": ocr_retries,
+        "best_score": best_score,
+        "best": {
+            "attempt": best["attempt"],
+            "score": best_score,
+            "outcome": best["outcome"],
+            "config": best["config"],
+        },
+    }
+    inv_store = _sqlite_store()
+
+    # Best-preservation guard: an earlier cycle already kept an extraction at
+    # least this good — the existing row, outputs, and files are untouched.
+    kept = store.best_score_before(image, cycle)
+    if kept is not None and kept >= best_score:
+        row = inv_store.get_by_image_path(image)
+        moved = _move_original(image, day_dir)
+        store.finalize_best(image, cycle, best["id"], None)
+        return {
+            **base,
+            "disposition": "kept-previous",
+            "extraction_status": best["outcome"],
+            "original_path": str(moved),
+            "processed_path": None,
+            "markdown_path": None,
+            "row_id": row["id"] if row else None,
+            "chunks": 0,
+        }
+
+    if best["payload"] is None:
+        # Every attempt failed (e.g. Ollama was down the whole cycle): no
+        # ground-truth payload to store, but the row exists so the tracking
+        # book — and any re-scan — knows this invoice was seen and failed.
+        row_id = inv_store.upsert_invoice({}, str(image))
+        moved = _move_original(image, day_dir)
+        inv_store.set_tracking(
+            row_id,
+            extraction_status=best["outcome"],
+            ocr_retries=ocr_retries,
+            best_score=best_score,
+            markdown_path=None,
+            original_path=str(moved),
+            processed_path=None,
+        )
+        store.finalize_best(image, cycle, best["id"], None)
+        return {
+            **base,
+            "disposition": "outbox",
+            "extraction_status": best["outcome"],
+            "original_path": str(moved),
+            "processed_path": None,
+            "markdown_path": None,
+            "row_id": row_id,
+            "chunks": 0,
+        }
+
+    # A winner: the outputs and the row come first, the file move last.
+    payload = best["payload"]
+    markdown = _render_markdown_guarded(best["html"]) or ""
+    md_path = day_dir / f"{image.stem}_{now.strftime('%Y-%m-%d-%H%M%S')}_invoice.md"
+    if markdown.strip():
+        md_path.write_text(markdown, encoding="utf-8")
+
+    processed_path = day_dir / f"{image.stem}_processed{image.suffix}"
+    proc_bytes = store.enhanced_bytes(image, cycle, best["attempt"])
+    if proc_bytes is None:
+        raise RuntimeError(
+            f"winner attempt {best['attempt']} of {image} has no stored enhanced "
+            "image — the attempt table and the BLOB contract disagree"
+        )
+    processed_path.write_bytes(proc_bytes)
+
+    row_id = inv_store.upsert_invoice(payload, str(image))
+    md_written = bool(markdown.strip())
+    if md_written:
+        inv_store.set_clean_text(row_id, clean_text(markdown))
+    chunks = _chroma_store().add_chunks(row_id, markdown) if md_written else 0
+
+    moved = _move_original(image, day_dir)
+    inv_store.set_tracking(
+        row_id,
+        extraction_status=best["outcome"],
+        ocr_retries=ocr_retries,
+        best_score=best_score,
+        markdown_path=str(md_path) if md_written else None,
+        original_path=str(moved),
+        processed_path=str(processed_path),
+    )
+    store.finalize_best(image, cycle, best["id"], str(processed_path))
+    return {
+        **base,
+        "disposition": "outbox",
+        "extraction_status": best["outcome"],
+        "original_path": str(moved),
+        "processed_path": str(processed_path),
+        "markdown_path": str(md_path) if md_written else None,
+        "row_id": row_id,
+        "chunks": chunks,
+    }
+
+
+def process_inbox(inbox, outbox, store: AttemptStore) -> dict:
+    """P3: the unattended inbox → outbox scan.
+
+    Every image in ``inbox`` gets one full cycle — best-of-``MAX_ATTEMPTS``
+    with a deterministic knob schedule — and finalizes into
+    ``outbox/<YYYY-MM-DD>/``:
+
+      * ``<stem>_original.<ext>``    the source, moved, never deleted
+      * ``<stem>_processed.<ext>``   the winning enhanced bytes (absent when
+                                     no attempt produced a payload)
+      * ``<stem>_<stamp>_invoice.md`` the winning markdown (same condition)
+
+    Non-image files stay where they are. A crash inside one image's cycle is
+    contained to that image — it stays in the inbox for later and lands in
+    ``errors``; the batch keeps going. Returns
+    ``{"inbox", "outbox", "processed", "errors", "results"}`` with the
+    results in sorted inbox order, one per processed image (row id,
+    disposition, tracking paths, chunk count).
+
+    ``store`` is this process's ``AttemptStore``; the ground-truth and chunk
+    stores come from the config-bound factories (tests override both)."""
+    inbox = Path(inbox)
+    outbox = Path(outbox)
+    if not inbox.is_dir():
+        raise FileNotFoundError(f"inbox not found: {inbox}")
+
+    now = datetime.now()
+    day_dir = outbox / now.strftime("%Y-%m-%d")
+    day_dir.mkdir(parents=True, exist_ok=True)
+
+    images = sorted(
+        (
+            p
+            for p in inbox.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        ),
+        key=lambda p: p.name,
+    )
+
+    errors: list[dict] = []
+    results: list[dict] = []
+    for image in images:
+        try:
+            cycle = _fresh_cycle_for_extract(store, image)
+
+            # One full cycle, unattended: attempt 1 is the baseline, retries
+            # stack the fixed schedule on top (cumulative). A SUCCESS closes
+            # the cycle early — that is also what keeps a good image from
+            # ever sending its worse variants to the model.
+            cfg = PreprocessConfig.from_dict(None)
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                if attempt in INBOX_KNOB_SCHEDULE:
+                    cfg = cfg.with_overrides(INBOX_KNOB_SCHEDULE[attempt])
+                result = _run_attempt(image, store, cycle, attempt, cfg)
+                if _should_finalize(result["outcome"], attempt):
+                    break
+
+            report = _finalize_to_outbox(image, store, cycle, attempt, now, day_dir)
+        except Exception as exc:  # noqa: BLE001 — one image must not sink the batch
+            errors.append({"image": str(image), "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            results.append({"image": str(image), **report})
+
+    return {
+        "inbox": str(inbox),
+        "outbox": str(outbox),
+        "processed": len(results),
+        "errors": errors,
+        "results": results,
+    }
 
 
 def get_attempt_history(
