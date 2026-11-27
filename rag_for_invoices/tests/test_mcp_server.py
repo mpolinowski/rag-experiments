@@ -7,7 +7,8 @@ on the enhanced image's base64), and ``config.load_config`` is pinned to
 
 Covered:
 
-    * tool list + JSON input schemas (the agent's contract)
+    * tool list (extraction + retrieval) + JSON input schemas (the agent's
+      contract)
     * ``list_invoices`` / ``extract_invoice`` / ``process_inbox`` result
       shapes through a real client session
     * the bridge: ``build_tools`` args models + sync (``func``) and async
@@ -159,7 +160,7 @@ def _call(tool_name: str, **kwargs) -> object:
 
 
 class TestToolSurface:
-    def test_exposes_exactly_the_three_extraction_tools(self):
+    def test_exposes_the_extraction_and_retrieval_tools(self):
         tools = _call("list_invoices")  # noqa: F841 — schema check below instead
         import asyncio
 
@@ -169,9 +170,13 @@ class TestToolSurface:
 
         tools = asyncio.run(_list())
         assert sorted(t.name for t in tools) == [
+            "bm25_search",
             "extract_invoice",
+            "get_ground_truth",
             "list_invoices",
             "process_inbox",
+            "query_invoices",
+            "vector_search",
         ]
 
     def test_extract_invoice_requires_string_image_path(self):
@@ -368,10 +373,18 @@ class TestProcessInbox:
 
 
 class TestBridge:
-    def test_build_tools_binds_all_three_with_generated_args_models(self):
+    def test_build_tools_binds_every_tool_with_generated_args_models(self):
         tools = bridge.build_tools(server.mcp)
         by_name = {t.name: t for t in tools}
-        assert set(by_name) == {"list_invoices", "extract_invoice", "process_inbox"}
+        assert set(by_name) == {
+            "list_invoices",
+            "extract_invoice",
+            "process_inbox",
+            "bm25_search",
+            "vector_search",
+            "get_ground_truth",
+            "query_invoices",
+        }
         schema = by_name["extract_invoice"].args_schema
         assert "image_path" in schema.model_fields
         assert schema.model_fields["image_path"].annotation is str

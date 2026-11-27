@@ -1,6 +1,7 @@
-"""P4 — FastMCP server: the extraction-side capabilities as tools.
+"""FastMCP server: the extraction-side capabilities (P4) and the retrieval
+tools (P5) as one tool surface.
 
-Three sync tools, JSON dict returns, documented args/returns. Tool
+Seven sync tools, JSON dict returns, documented args/returns. Tool
 descriptions are plain body prose on purpose: fastmcp 4.x runs the docstring
 through a Google-style parser and drops everything from ``Args:`` /
 ``Returns:`` onward — only text before the first section heading survives
@@ -27,6 +28,32 @@ into the agent-visible description.
         "results": [{...per image...}, ...]}`` — or ``{"error": str}``
         when the inbox dir is missing.
 
+    ``bm25_search(query, k=5)``
+        Keyword ranking over every ingested row's clean text.
+        Returns ``{"query", "k", "cutoff", "hits": [{"row_id", "confidence",
+        "above_cutoff"}, ...]}`` — confidence normalized to 0–1, flag against
+        ``BM25_CONFIDENCE_CUTOFF``, ``row_id`` for ``get_ground_truth``.
+        Empty ``hits`` = genuine no-match.
+
+    ``vector_search(query, k=5)``
+        Semantic fallback over the ingested markdown chunks.
+        Returns ``{"query", "k", "hits": [{"invoice_id", "confidence",
+        "above_cutoff": false, "text"}, ...]}`` — confidence from cosine
+        distance, cutoff flag always false (the gate belongs to BM25; the
+        agent judges).
+
+    ``get_ground_truth(row_id)``
+        The authoritative row a hit points at:
+        ``{"row_id", "found", "data": <full row incl. tracking columns and
+        clean_text> | null, "image_path" | null}``.
+
+    ``query_invoices(invoice_date?, invoice_date_from?, invoice_date_to?,
+    bill_from?, bill_to?, extraction_status?, limit=50)``
+        Exact-filter list (AND of the given predicates, parameterized only —
+        values never spliced into SQL).
+        Returns ``{"count", "rows": [<full row dict>, ...]}``; zero rows is a
+        normal no-match, not an error.
+
 The tools delegate straight to ``ingestion.loop`` — the same entry points the
 CLI and tests drive — with inbox/outbox defaulting to the config-bound dirs.
 Stores come from the loop's module-level factories (``loop._sqlite_store`` /
@@ -44,6 +71,8 @@ from fastmcp import FastMCP
 from .config import load_config
 from .ingestion import loop
 from .ingestion.preprocessing.attempt_store import AttemptStore
+from .storage import bm25_search as _bm25_rank
+from .storage import normalize_score as _confidence
 
 mcp = FastMCP("rag-for-invoices")
 
@@ -155,3 +184,174 @@ def process_inbox() -> dict:
     finally:
         store.close()
     return report
+
+
+# --- retrieval (P5) ----------------------------------------------------------
+#
+# Read-only tools. Their contract is deliberately narrow: they rank rows and
+# point at the ground-truth row — they never compose a final answer. The
+# answer, and the fallback decision ("bm25 below cutoff, so try vector"), is
+# the agent's job (P6). Stores come from the loop's factories so the conftest
+# harness and offline mocks apply exactly like for the extraction tools.
+
+
+def _at_least_one(value: object, default: int) -> int:
+    """``k``/``limit`` guards: a hostile ``0`` or ``"nonsense"`` still returns
+    *some* usable value instead of an empty or crashed call."""
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _vector_confidence(cosine_distance: float) -> float:
+    """Cosine distance (0 = identical, 2 = opposite) onto ``[0, 1]``.
+
+    Linear map ``1 - d / 2``: d=0 → 1.0, orthogonal (d=1) → 0.5, opposite
+    (d=2) → 0.0, clamped — it mirrors how a reader feels about a match, and
+    needs no tuning constant. Vector hits carry ``above_cutoff: False``
+    by design: the cutoff exists for BM25 only; the agent decides whether a
+    vector hit is good enough."""
+    d = float(cosine_distance)
+    return max(0.0, 1.0 - d / 2.0)
+
+
+@mcp.tool
+def bm25_search(query: str, k: int = 5) -> dict:
+    """Rank all ingested invoices by BM25 keyword similarity to a question.
+
+    ``query`` is a natural-language question or a set of keywords (vendor
+    name, invoice number, amounts, dates — whatever distinguishes one
+    invoice). ``k`` caps the number of hits (default 5).
+
+    Every hit carries the SQLite ``row_id`` (use ``get_ground_truth`` with
+    it), a ``confidence`` normalized to 0–1, and ``above_cutoff`` — whether
+    that confidence meets the configured ``BM25_CONFIDENCE_CUTOFF`` (echoed
+    as ``cutoff`` in the response).
+
+    Returns ``{"query": str, "k": int, "cutoff": float, "hits":
+    [{"row_id": int, "confidence": float, "above_cutoff": bool}, ...]}``
+    best-first. An empty ``hits`` list means nothing shared enough tokens —
+    a real "no match" answer, not an error.
+    """
+    cutoff = load_config().bm25_confidence_cutoff
+    k = _at_least_one(k, 5)
+    raw = _bm25_rank(loop._sqlite_store().all_rows(), query, k=k)
+    hits = [
+        {
+            "row_id": int(hit["row_id"]),
+            "confidence": round(_confidence(hit["score"]), 4),
+            "above_cutoff": _confidence(hit["score"]) >= cutoff,
+        }
+        for hit in raw
+    ]
+    return {"query": query, "k": k, "cutoff": cutoff, "hits": hits}
+
+
+@mcp.tool
+def vector_search(query: str, k: int = 5) -> dict:
+    """Semantic (embedding) search over the ingested invoices' markdown.
+
+    The fallback when BM25 underperforms: matches on meaning, not just
+    shared tokens, so paraphrases and near-miss spellings can still hit.
+    ``query`` is a natural-language question; ``k`` caps the hits (default 5).
+
+    Each hit carries the SQLite row id under ``invoice_id`` (same id space
+    as ``bm25_search``, for ``get_ground_truth``), the matched chunk ``text``,
+    and a ``confidence`` normalized to 0–1 from the cosine distance
+    (higher = closer). ``above_cutoff`` is always ``false`` here — the cutoff
+    gate belongs to BM25; treat these results as "plausible, verify against
+    ground truth".
+
+    Returns ``{"query": str, "k": int, "hits": [{"invoice_id": int,
+    "confidence": float, "above_cutoff": bool, "text": str}, ...]}``.
+    An empty ``hits`` list means nothing was ingested (or nothing matched).
+    """
+    k = _at_least_one(k, 5)
+    raw = loop._chroma_store().search(query, k=k)
+    hits = [
+        {
+            "invoice_id": int(hit["invoice_id"]),
+            "confidence": round(_vector_confidence(hit["score"]), 4),
+            "above_cutoff": False,
+            "text": hit["text"],
+        }
+        for hit in raw
+    ]
+    return {"query": query, "k": k, "hits": hits}
+
+
+@mcp.tool
+def get_ground_truth(row_id: int) -> dict:
+    """Fetch one invoice row — the authoritative record a search hit points at.
+
+    ``row_id`` is the integer id ``bm25_search`` / ``vector_search`` hits
+    carry (``row_id`` there, ``invoice_id`` here).
+
+    Returns ``{"row_id": int, "found": true, "data": <full row>,
+    "image_path": str | null}`` where ``data`` holds every stored field:
+    the extracted invoice (``invoice_number``, ``invoice_date``,
+    ``bill_from``, ``bill_to``, ``total``, ...), ``created_at`` /
+    ``updated_at``, the tracking columns (``extraction_status``,
+    ``ocr_retries``, ``best_score``, ``markdown_path``, ``original_path``,
+    ``processed_path``) and ``clean_text``. Quote what is in ``data`` —
+    including fields holding the string ``"ERROR"`` verbatim — and never
+    invent a value that is not there. Unknown id:
+    ``{"row_id": ..., "found": false, "data": null, "image_path": null}``.
+    """
+    try:
+        rid = int(row_id)
+    except (TypeError, ValueError):
+        return {"row_id": row_id, "found": False, "data": None, "image_path": None}
+    row = loop._sqlite_store().get(rid)
+    if row is None:
+        return {"row_id": rid, "found": False, "data": None, "image_path": None}
+    return {
+        "row_id": rid,
+        "found": True,
+        "data": row,
+        "image_path": row.get("image_path"),
+    }
+
+
+@mcp.tool
+def query_invoices(
+    invoice_date: str | None = None,
+    invoice_date_from: str | None = None,
+    invoice_date_to: str | None = None,
+    bill_from: str | None = None,
+    bill_to: str | None = None,
+    extraction_status: str | None = None,
+    limit: int = 50,
+) -> dict:
+    """Exact-filter lookup over stored invoices — the "list invoices where …"
+    path, and the one to try *first* for date, party or status questions.
+
+    All parameters are optional and combine with AND; pass only what the
+    question actually constrains. ``invoice_date`` is an exact ISO date
+    (``YYYY-MM-DD``); ``invoice_date_from`` / ``invoice_date_to`` bound an
+    inclusive range. ``bill_from`` / ``bill_to`` are case-insensitive
+    substring matches anywhere in that party's name, address, phone, email
+    or contact (so a fragment of a vendor name works).
+    ``extraction_status`` is an exact match — ``"ERROR"`` finds the
+    rows whose extraction failed, ``"SUCCESS"`` the clean ones. ``limit``
+    caps the rows returned (default 50).
+
+    Returns ``{"count": int, "rows": [<full row dict>, ...]}`` in storage
+    order — each row is a ``get_ground_truth`` ``data`` object. ``count`` 0
+    is a normal "no such invoice" answer, not an error — fall back to
+    ``bm25_search`` / ``vector_search`` before answering "not found".
+    """
+    try:
+        rows = loop._sqlite_store().query(
+            invoice_date=invoice_date,
+            date_from=invoice_date_from,
+            date_to=invoice_date_to,
+            bill_from=bill_from,
+            bill_to=bill_to,
+            extraction_status=extraction_status,
+            limit=_at_least_one(limit, 50),
+        )
+    except ValueError as exc:
+        return {"count": 0, "rows": [], "error": str(exc)}
+    return {"count": len(rows), "rows": rows}

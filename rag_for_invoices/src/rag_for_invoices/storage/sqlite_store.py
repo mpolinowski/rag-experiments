@@ -255,6 +255,79 @@ class InvoiceStore:
         for r in cur:
             yield int(r["id"]), r["clean_text"]
 
+    # -- allowed-queries engine (P5) --
+
+    _PARTY_FIELDS = ("name", "address", "phone", "email", "contact")
+
+    def query(
+        self,
+        *,
+        invoice_date: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        bill_from: str | None = None,
+        bill_to: str | None = None,
+        extraction_status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Filter rows with a fixed allow-list of parameterized predicates.
+
+        This is the only SQL path for ad-hoc questions: callers may pass
+        *values* only — the column names are fixed here, so nothing a caller
+        (or a model) can produce is ever spliced into the statement.
+
+        ``bill_from`` / ``bill_to`` are case-insensitive substring matches
+        over that party's name/address/phone/email/contact columns; dates are
+        ISO strings, so lexicographic comparison is chronological (exact
+        ``invoice_date`` and/or ``date_from``/``date_to`` range).
+        ``extraction_status`` is an exact match (``'ERROR'`` and friends).
+        Predicates combine with AND; an empty result is a normal "no match"
+        answer, never an error.
+        """
+        owned = {name for name, _ in self._columns}
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if invoice_date:
+            clauses.append("invoice_date = ?")
+            params.append(str(invoice_date))
+        if date_from:
+            clauses.append("invoice_date >= ?")
+            params.append(str(date_from))
+        if date_to:
+            clauses.append("invoice_date <= ?")
+            params.append(str(date_to))
+
+        for prefix, term in (("bill_from", bill_from), ("bill_to", bill_to)):
+            if not term:
+                continue
+            columns = [f"{prefix}_{field}" for field in self._PARTY_FIELDS]
+            missing = [c for c in columns if c not in owned]
+            if missing:  # the schema is model-generated; keep the two in step
+                raise ValueError(
+                    f"party filter references columns not in the schema: {missing}"
+                )
+            clauses.append(
+                "(" + " OR ".join(f"LOWER({c}) LIKE ?" for c in columns) + ")"
+            )
+            pattern = f"%{str(term).lower()}%"
+            params.extend([pattern] * len(columns))
+
+        if extraction_status:
+            clauses.append("extraction_status = ?")
+            params.append(str(extraction_status))
+
+        sql = "SELECT * FROM invoices"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id LIMIT ?"
+        try:
+            max_rows = max(1, int(limit))
+        except (TypeError, ValueError):
+            max_rows = 50
+        rows = self._conn.execute(sql, [*params, max_rows]).fetchall()
+        return [dict(r) for r in rows]
+
     # -- lifecycle --
 
     def close(self) -> None:

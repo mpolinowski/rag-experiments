@@ -22,7 +22,7 @@ tests.
 """
 
 from ..ingestion.text_clean import clean_text, tokenize
-from .bm25 import search as bm25_search
+from .bm25 import normalize_score, search as bm25_search
 from .chroma_store import ChromaStore
 from .sqlite_store import InvoiceStore, schema_columns
 
@@ -31,6 +31,7 @@ __all__ = [
     "schema_columns",
     "ChromaStore",
     "bm25_search",
+    "normalize_score",
     "clean_text",
     "tokenize",
 ]

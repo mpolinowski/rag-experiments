@@ -54,3 +54,19 @@ def search(corpus: list[tuple[int, str]], query: str, k: int = 5) -> list[dict[s
         if float(score) > 0.0
     ][:k]
     return results
+
+
+def normalize_score(score: float) -> float:
+    """Map a raw BM25 score onto ``[0, 1)`` so it can be compared against a
+    configured cutoff.
+
+    Raw BM25 scores are unbounded and corpus-dependent (they grow with idf
+    and the number of shared tokens), so they cannot be compared against a
+    fixed ``BM25_CONFIDENCE_CUTOFF`` directly. The saturating map
+    ``s / (1 + s)`` needs no tuning constant, is monotone, and lands a
+    single weak-token match near the bottom of the scale while multi-token
+    matches climb past 0.5 — with the default 0.30 cutoff that means "at
+    least one real token match" is above it and "nothing matched" is not.
+    """
+    s = float(score)
+    return s / (1.0 + s) if s > 0.0 else 0.0
