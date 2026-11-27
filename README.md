@@ -95,6 +95,7 @@ This repo is that stack in miniature: **embed documents** → **retrieve from th
 🏭 08..09                 orchestrator/worker + generator/evaluator loop
 🧠 10..11                 memory (checkpointer) + human-in-the-loop
 📡 langgraph_hello_langfuse  one-node chatbot under LangFuse: tracing + prompt A/B   (hello observability)
+🧾 rag_for_invoices     capstone: OCR extraction loop → 4-way storage → BM25 + Chroma retrieval → agent + MCP tools
 ```
 
 ### 📁 rag_intro
@@ -138,6 +139,25 @@ question becomes an inspectable trace.
 | `config.py` ⚙️ | Loads the folder's `.env` (`OLLAMA_MODEL`, `OLLAMA_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`) via `python-dotenv`, then builds the shared `ChatOllama` model (qwen3.8 via Ollama), the LangFuse client and the `CallbackHandler`. | Secrets live in one `.env`; the rest of the package just imports ready-made objects. |
 | `graph.py` 🕸️ | A `MessagesState` graph with a single `chatbot` node (`START → chatbot → END`). The system prompt is **not in the code** — it's fetched from LangFuse **Prompt Management** with a randomly picked label (`production` or `staging`), and `propagate_attributes(prompt=...)` tags the generation with the exact prompt version it used. | Prompts are config, not code: versioned, swappable and A/B-tested **at runtime**, no redeploy. |
 | `main.py` 💬 | An interactive REPL (type `exit`/`quit` to leave). A "LOGIN" prompt sets the `user_id`, one `session_id` is minted per run, and every turn is wrapped in `propagate_attributes` (trace name, tags, metadata) around `graph.invoke(..., config={"callbacks": [langfuse_handler], ...})`. Prints the answer plus token usage from `usage_metadata`; `langfuse.flush()` ships the telemetry on the way out. | `session_id` + `user_id` is what glues scattered model calls together into **one readable conversation** in LangFuse. |
+
+### 📁 rag_for_invoices
+
+The capstone — everything above wired into one system: unattended OCR
+extraction of invoice images (a best-of-4 scoring loop), four-way storage
+(SQLite ground truth + BM25 corpus + ChromaDB + outbox files), and a
+LangGraph agent that answers questions about what was ingested — quoting
+stored values verbatim and never inventing them. Entirely local Ollama
+(adds `glm-ocr:latest` for OCR); **170 offline tests** and a recorded
+full-Ollama E2E run under `rag_for_invoices/e2e/`.
+
+| 📁 Module | What's inside | 🎯 Takeaway |
+| :-- | :-- | :-- |
+| `ingestion/preprocessing/` 🔬 | `glm-ocr:latest` pulls candidate fields out of invoice images (JSON and HTML-table modes); a scoring policy grades each attempt and a **best-of-4 loop** retries before finalizing — a failed extraction still lands as an `ERROR` row, never a silent drop. | Extraction is a *budgeted loop*, not a one-shot prompt. |
+| `ingestion/loop.py` 🔄 | The `inbox → outbox` lifecycle: serial batches (Ollama is single-tenant), and every file lands exactly once under `outbox/<YYYY-MM-DD>/` (original + processed image + `invoice.md`). | `inbox/` is a drop zone, not a store — files get *moved*, with no duplicates and no limbo. |
+| `storage/` 🗄️ | `SqliteStore` (ground truth + BM25 corpus), `ChromaStore` (sentence chunks + embeddings), `AttemptStore` (history) — one writer, three readers. | "Four-way storage" means *every* invoice — including the broken ones — shows up in *every* store. |
+| `server.py` + `bridge.py` 🔌 | A FastMCP server (`list_invoices`, `bm25_search`, `vector_search`, `get_ground_truth`, `query_invoices`, `process_inbox`, `extract_invoice`) bound into LangChain tools through a thin in-process bridge. | MCP tools are just functions with schemas — the CLI, the MCP server and the agent all bottom out in the same `loop` + `storage` code. |
+| `agent.py` + `prompts.py` 🧠 | A LangGraph react agent with a hard "quote stored values or say it's not in the store" contract; BM25 first, confidence-gated, Chroma fallback. | Anti-hallucination is the retrieval gate + the prompt, not a post-hoc filter. |
+| `tests/` ✅ | 170 tests with the embedding seam faked and the store factories monkeypatched. | A suite that passes with Ollama turned off. |
 
 ---
 
@@ -235,6 +255,24 @@ uv run python -m langgraph_hello_langfuse.main   # interactive REPL; type `exit`
 > is either a leftover stub that just prints "Hello from…", or missing entirely
 > (the LangFuse folder's `__init__.py` is empty, so that one can't run at all).
 > Run the real experiments as shown above instead.
+
+### rag_for_invoices
+
+Needs **three** Ollama models (adds `glm-ocr:latest` for OCR) and a
+`rag_for_invoices/.env` — see the folder's `.env.example`; every key has a
+default, so an empty `.env` works. `inbox/` ships with 15 fixture invoices.
+
+```sh
+cd rag_for_invoices
+uv sync
+
+rag-for-invoices process-inbox                                 # extract inbox/ → outbox/<date>/
+rag-for-invoices chat "What did Nordwind charge in March?"     # ask the store
+uv run pytest                                                  # 170 tests, fully offline
+```
+
+Exit codes: `0` done · `1` failure (the report is still printed — nothing
+hidden) · `2` usage error — cron- and systemd-friendly.
 
 **Notes:**
 

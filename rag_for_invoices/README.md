@@ -32,8 +32,8 @@ silently lost and there is exactly one authoritative copy of each image.
 
 ## Setup
 
-Requires Python 3.12+ (project uses 3.14 via `uv`) and a local Ollama
-server with three models:
+Requires Python 3.14+ (`pyproject.toml` pins `requires-python >=3.14`;
+`uv` picks the right interpreter) and a local Ollama server with three models:
 
 ```bash
 # 0. Models (skip if already present — the E2E was run on these)
@@ -78,13 +78,17 @@ rag-for-invoices chat "Give me the files for invoices over 500" --session e2e-x
 ```
 
 Exit codes: `0` done; `1` failure (report is still printed — nothing hidden);
-`2` usage error.
+`2` usage error. The standalone ingestion scripts
+(`ingestion/invoice_json.py`, `ingestion/invoice_html.py`) follow the same
+non-zero-on-failure contract, with errors on stderr so stdout stays clean for
+pipelines (there, `2` means *Ollama API error*).
 
 ### MCP server
 
-The retrieval layer also ships as an MCP tool (`server.py`) for agent clients:
-`process_inbox`, `search_invoices`, and the store-reading tools. The CLI and
-the MCP server share the exact same code paths — the CLI is a thin shell.
+The whole surface also ships as MCP tools (`server.py`) for agent clients:
+`list_invoices`, `extract_invoice`, `process_inbox`, `bm25_search`,
+`vector_search`, `get_ground_truth`, `query_invoices`. The CLI and the MCP
+server share the same code paths — the CLI is a thin shell.
 
 ### Scheduled runs (decision #2 — not wired up yet)
 
@@ -96,6 +100,17 @@ Intentionally not part of this delivery. If you want it later, the shape is:
 
 # ...or a systemd timer running a unit whose ExecStart is the same command.
 ```
+
+## Testing
+
+```bash
+uv run pytest    # 170 tests, passes with Ollama killed and no models pulled
+```
+
+The suite runs fully offline: `tests/conftest.py` replaces the embedding
+seam with `FakeEmbeddings` and monkeypatches the loop's store factories
+(`_sqlite_store` / `_chroma_store`) to shared instances in a per-test
+`tmp_path` — so there's nothing to clean up and no shared state to fight.
 
 ## Edge cases and guarantees
 
@@ -114,6 +129,10 @@ Intentionally not part of this delivery. If you want it later, the shape is:
   before being compared against `BM25_CONFIDENCE_CUTOFF`. Below the cutoff the
   agent switches to Chroma vector search instead of trusting weak keyword
   matches.
+- **Search failures are loud.** A failed store lookup or embedding call
+  raises — it never masquerades as "no invoice matches" (the write path
+  depends on this: a broken lookup must not prune chunks it never saw).
+  An *empty* collection is the only input that yields zero hits.
 - **Ollama is single-tenant.** OCR runs serially; don't run `process-inbox`
   concurrently with anything else that hits the same Ollama instance.
 - **Idempotent re-runs.** Re-batching the same image re-scores it; rows are
