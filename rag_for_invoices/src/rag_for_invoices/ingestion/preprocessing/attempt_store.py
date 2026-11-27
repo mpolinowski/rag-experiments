@@ -32,10 +32,21 @@ class AttemptStore:
     """Append-only-ish attempt log. Rows are never deleted or rewritten except
     by the one finalize update that marks the cycle's winner (``best``)."""
 
-    def __init__(self, db_path) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        # No path given: the config-bound db dir is where this process's
+        # attempt book lives (db/ under the package).
+        if db_path is None:
+            # Lazy import: keeps tests able to monkeypatch config.load_config
+            # per-test (and avoids a config-at-import-time dependency here).
+            from ...config import load_config
+
+            db_path = load_config().db_dir / "attempts.sqlite"
+        self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        # check_same_thread=False: the store is created on the caller's
+        # thread and used/closed from the fastmcp worker thread running
+        # the tool body — see InvoiceStore for the sequencing note.
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self.ensure_schema()
 

@@ -1,0 +1,418 @@
+"""P4 — MCP server + bridge.
+
+The FastMCP **client session** drives the server tools in-process (no Ollama,
+no network): OCR is faked at the ``generate`` seam exactly like P3 (dispatch
+on the enhanced image's base64), and ``config.load_config`` is pinned to
+``tmp_path`` dirs so the real inbox/outbox/db never move.
+
+Covered:
+
+    * tool list + JSON input schemas (the agent's contract)
+    * ``list_invoices`` / ``extract_invoice`` / ``process_inbox`` result
+      shapes through a real client session
+    * the bridge: ``build_tools`` args models + sync (``func``) and async
+      (``coroutine``) call paths invoking real tool bodies
+"""
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+import requests
+from fastmcp.client import Client, FastMCPTransport
+
+import rag_for_invoices
+from rag_for_invoices import bridge, server
+from rag_for_invoices import config as config_mod
+from rag_for_invoices.config import Config
+from rag_for_invoices.ingestion import invoice_html, invoice_json, loop
+from rag_for_invoices.ingestion.preprocessing.config import PreprocessConfig
+from rag_for_invoices.ingestion.preprocessing.engine import (
+    encode_image,
+    load_image,
+    process as real_process,
+)
+
+INBOX = Path(rag_for_invoices.__file__).resolve().parent / "inbox"
+
+# Same payloads as P3 (deterministic scores: 1.0 / 0.4667 — passes/fails).
+GOOD_PAYLOAD = {
+    "invoice_number": "INV-2026-0042",
+    "invoice_date": "2026-04-14",
+    "currency": "EUR",
+    "bill_from": {"name": "ACME GmbH", "address": "Industriestraße 1",
+                  "email": "billing@acme.example"},
+    "bill_to": {"name": "Nordwind Logistik", "address": "Hafenweg 7"},
+    "line_items": [
+        {"description": f"Line {i + 1}", "quantity": 1, "unit": "hour",
+         "unit_price": 900.0, "amount": 900.0}
+        for i in range(8)
+    ],
+    "subtotal": 7200.0,
+    "total": 7200.0,
+}
+
+PARTIAL_PAYLOAD = {
+    "invoice_number": "INV-9001",
+    "invoice_date": "2026-05-02",
+    "bill_from": {"name": "Inkwell Press"},
+    "bill_to": "ERROR",
+    "line_items": [
+        {"description": f"Line {i + 1}", "quantity": 1, "unit": "hour",
+         "unit_price": 100.0, "amount": 100.0}
+        for i in range(8)
+    ],
+    "total": "ERROR",
+}
+
+
+# -- fakes --------------------------------------------------------------------
+
+
+def _attempt_configs(count: int) -> list[PreprocessConfig]:
+    """The knob chain loop.process_inbox actually applies (cumulative)."""
+    cfgs = [PreprocessConfig.from_dict(None)]
+    cfg = cfgs[0]
+    for attempt in range(2, count + 1):
+        cfg = cfg.with_overrides(loop.INBOX_KNOB_SCHEDULE[attempt])
+        cfgs.append(cfg)
+    return cfgs
+
+
+def _b64_to_kind(inbox: Path, kinds: dict[str, str]) -> dict[str, str]:
+    """Map each enhanced image's base64 (what the model sees) to its role."""
+    mapping: dict[str, str] = {}
+    for name, kind in kinds.items():
+        attempts = 1 if kind == "good" else 4
+        image = inbox / name
+        for cfg in _attempt_configs(attempts):
+            data = encode_image(real_process(load_image(image), cfg), image)
+            mapping[base64.b64encode(data).decode()] = kind
+    return mapping
+
+
+def _mock_generate_dispatch(monkeypatch, b64_to_kind: dict[str, str]) -> None:
+    def fake(prompt: str, b64: str) -> str:
+        kind = b64_to_kind.get(b64)
+        if kind is None:
+            raise AssertionError(
+                f"fake OCR saw an unexpected enhanced image (b64 prefix {b64[:24]}…)"
+            )
+        if kind == "down":
+            raise requests.exceptions.ConnectionError("Ollama down")
+        return json.dumps(GOOD_PAYLOAD if kind == "good" else PARTIAL_PAYLOAD)
+
+    monkeypatch.setattr(invoice_html, "generate", fake)
+    monkeypatch.setattr(invoice_json, "generate", fake)
+
+
+def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
+    return Config(
+        inbox_dir=inbox,
+        outbox_dir=outbox,
+        db_dir=dbs,
+        ollama_base_url="http://stub",
+        ollama_chat_url="http://stub/v1",
+        llm_model="stub-llm",
+        ocr_model="stub-ocr",
+        embedding_model="stub-embed",
+        bm25_confidence_cutoff=0.30,
+        langfuse_base_url=None,
+        langfuse_public_key=None,
+        langfuse_secret_key=None,
+        langfuse_tracing_environment="test",
+        langfuse_ab_ratio=0.0,
+    )
+
+
+@pytest.fixture
+def dirs(tmp_path, monkeypatch):
+    """Pin config (server tools + AttemptStore default) to tmp dirs."""
+    inbox, outbox = tmp_path / "inbox", tmp_path / "outbox"
+    inbox.mkdir()
+    cfg = _stub_config(inbox, outbox, tmp_path / "dbs")
+    monkeypatch.setattr(server, "load_config", lambda: cfg)
+    monkeypatch.setattr(config_mod, "load_config", lambda: cfg)
+    return inbox, outbox
+
+
+def _copy_images(inbox: Path, names: list[str]) -> None:
+    for name in names:
+        (inbox / name).write_bytes((INBOX / name).read_bytes())
+
+
+def _call(tool_name: str, **kwargs) -> object:
+    """One in-process client session -> call_tool -> the JSON data block."""
+    import asyncio
+
+    async def _run():
+        async with Client(FastMCPTransport(server.mcp)) as client:
+            result = await client.call_tool(tool_name, kwargs)
+        assert not result.is_error, [getattr(c, "text", "") for c in result.content or []]
+        return result.data
+
+    return asyncio.run(_run())
+
+
+# -- tool surface --------------------------------------------------------------
+
+
+class TestToolSurface:
+    def test_exposes_exactly_the_three_extraction_tools(self):
+        tools = _call("list_invoices")  # noqa: F841 — schema check below instead
+        import asyncio
+
+        async def _list():
+            async with Client(FastMCPTransport(server.mcp)) as client:
+                return await client.list_tools()
+
+        tools = asyncio.run(_list())
+        assert sorted(t.name for t in tools) == [
+            "extract_invoice",
+            "list_invoices",
+            "process_inbox",
+        ]
+
+    def test_extract_invoice_requires_string_image_path(self):
+        import asyncio
+
+        async def _list():
+            async with Client(FastMCPTransport(server.mcp)) as client:
+                return await client.list_tools()
+
+        by_name = {t.name: t for t in asyncio.run(_list())}
+        tool = by_name["extract_invoice"]
+        schema = tool.input_schema
+        assert "image_path" in schema["required"]
+        assert schema["properties"]["image_path"].get("type") == "string"
+
+    def test_argless_tools_expose_empty_schemas(self):
+        import asyncio
+
+        async def _list():
+            async with Client(FastMCPTransport(server.mcp)) as client:
+                return await client.list_tools()
+
+        by_name = {t.name: t for t in asyncio.run(_list())}
+        for name in ("list_invoices", "process_inbox"):
+            assert by_name[name].input_schema.get("properties") in (None, {}), name
+
+    def test_descriptions_document_the_return_shapes(self):
+        import asyncio
+
+        async def _list():
+            async with Client(FastMCPTransport(server.mcp)) as client:
+                return await client.list_tools()
+
+        by_name = {t.name: t for t in asyncio.run(_list())}
+        for name in ("list_invoices", "extract_invoice", "process_inbox"):
+            assert "Returns" in by_name[name].description, name
+        assert "image_path" in by_name["extract_invoice"].description
+        # The agent must know the knobs exist — they drive the retry path.
+        assert "hint" in by_name["extract_invoice"].description
+
+
+# -- list_invoices --------------------------------------------------------------
+
+
+class TestListInvoices:
+    def test_lists_waiting_images_and_skips_non_images(self, dirs):
+        inbox, _ = dirs
+        _copy_images(inbox, ["invoice13.jpg", "invoice1.jpg"])
+        (inbox / "notes.txt").write_text("not an invoice")
+
+        data = _call("list_invoices")
+
+        assert data == {
+            "inbox_dir": str(inbox),
+            "count": 2,
+            "images": ["invoice1.jpg", "invoice13.jpg"],
+        }
+
+    def test_missing_inbox_dir_reports_zero(self, tmp_path, monkeypatch):
+        cfg = _stub_config(tmp_path / "no-inbox", tmp_path / "outbox", tmp_path / "dbs")
+        monkeypatch.setattr(server, "load_config", lambda: cfg)
+
+        data = _call("list_invoices")
+
+        assert data == {
+            "inbox_dir": str(tmp_path / "no-inbox"),
+            "count": 0,
+            "images": [],
+        }
+
+
+# -- extract_invoice --------------------------------------------------------------
+
+
+class TestExtractInvoice:
+    def test_good_image_finalizes_on_attempt_one(self, dirs, monkeypatch):
+        inbox, _ = dirs
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+
+        data = _call("extract_invoice", image_path=str(inbox / "invoice1.jpg"))
+
+        # Finalize report (single-image path): the cycle's best attempt up top,
+        # json/markdown/storage blocks, and the promoted winner image.
+        assert data["success"] is True
+        assert data["finalized"] is True
+        assert data["best"]["attempt"] == 1
+        assert data["best"]["score"] == pytest.approx(1.0)
+        assert data["best"]["outcome"] == "SUCCESS"
+        assert data["json"]["success"] is True
+        assert Path(data["json"]["output"]).is_file()
+        assert Path(data["markdown"]["output_md"]).is_file()
+        # In-place finalize: the source stays where it is; outputs and the
+        # winner image land beside it (moving into the outbox is the batch
+        # path's job — process_inbox, not extract_invoice).
+        assert data["storage"]["disposition"] == "in-place"
+        assert isinstance(data["storage"]["row_id"], int)
+        assert data["storage"]["chunks"] > 0
+        assert Path(data["winner_image"]).is_file()
+        assert Path(data["winner_image"]).name == "invoice1_processed.jpg"
+        assert (inbox / "invoice1.jpg").is_file()
+
+    def test_partial_image_comes_back_mid_cycle_with_a_hint(self, dirs, monkeypatch):
+        inbox, _ = dirs
+        _copy_images(inbox, ["invoice8.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice8.jpg": "partial"}))
+
+        data = _call("extract_invoice", image_path=str(inbox / "invoice8.jpg"))
+
+        # Mid-cycle report: this attempt's numbers, the failed-field metrics,
+        # and a hint steering the next retry.
+        assert data["success"] is False
+        assert data["finalized"] is False
+        assert data["outcome"] == "RETRYABLE"
+        assert data["score"] < 0.5
+        assert data["attempt"] == 1
+        assert data["json"]["failed_fields"]
+        assert data["metrics"] is not None
+        assert "retry_preprocessing" in data["hint"]
+
+    def test_missing_image_returns_an_error_dict(self, dirs):
+        inbox, _ = dirs
+
+        data = _call("extract_invoice", image_path=str(inbox / "ghost.jpg"))
+
+        assert set(data) == {"success", "error"}
+        assert data["success"] is False
+        assert "ghost.jpg" in data["error"]
+
+
+# -- process_inbox ------------------------------------------------------------------
+
+
+class TestProcessInbox:
+    def test_mixed_batch_finalizes_into_outbox_and_empties_inbox(self, dirs, monkeypatch):
+        inbox, outbox = dirs
+        kinds = {
+            "invoice1.jpg": "good",
+            "invoice2.jpg": "good",
+            "invoice3.jpg": "good",
+            "invoice13.jpg": "down",  # Ollama unreachable the whole cycle
+        }
+        _copy_images(inbox, list(kinds))
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, kinds))
+
+        data = _call("process_inbox")
+
+        # Batch report shape.
+        assert data["inbox"] == str(inbox)
+        assert data["outbox"] == str(outbox)
+        assert data["processed"] == 4
+        assert data["errors"] == []
+        assert len(data["results"]) == 4
+
+        by_image = {r["image"]: r for r in data["results"]}
+        good = by_image[str(inbox / "invoice1.jpg")]
+        assert good["disposition"] == "outbox"
+        assert good["extraction_status"] == "SUCCESS"
+        assert good["best"]["attempt"] == 1
+        assert good["best"]["score"] == pytest.approx(1.0)
+        assert good["best"]["outcome"] == "SUCCESS"
+        assert "config" in good["best"]
+        assert good["row_id"] is not None
+        assert Path(good["markdown_path"]).is_file()
+        assert good["chunks"] > 0
+
+        down = by_image[str(inbox / "invoice13.jpg")]
+        assert down["extraction_status"] == "ERROR"
+        assert down["best_score"] == pytest.approx(0.0)
+        assert down["ocr_retries"] == 4  # all four scheduled attempts ran
+        # All attempts erred at score 0 — the tie goes to the earliest attempt.
+        assert down["best"]["attempt"] == 1
+        assert down["markdown_path"] is None
+        assert down["processed_path"] is None
+        assert down["row_id"] is not None
+        assert down["chunks"] == 0
+
+        # The layout promise: inbox emptied, day dir holds originals.
+        assert list(inbox.iterdir()) == []
+        day_dirs = [p for p in outbox.iterdir() if p.is_dir()]
+        assert len(day_dirs) == 1
+        day = day_dirs[0]
+        # "invoice13" sorts before "invoice1_..." ('3' < '_'), hence the order.
+        originals = sorted(p.name for p in day.iterdir() if p.name.endswith("_original.jpg"))
+        assert originals == [
+            "invoice13_original.jpg",
+            "invoice1_original.jpg",
+            "invoice2_original.jpg",
+            "invoice3_original.jpg",
+        ]
+
+
+# -- bridge -----------------------------------------------------------------------
+
+
+class TestBridge:
+    def test_build_tools_binds_all_three_with_generated_args_models(self):
+        tools = bridge.build_tools(server.mcp)
+        by_name = {t.name: t for t in tools}
+        assert set(by_name) == {"list_invoices", "extract_invoice", "process_inbox"}
+        schema = by_name["extract_invoice"].args_schema
+        assert "image_path" in schema.model_fields
+        assert schema.model_fields["image_path"].annotation is str
+        assert by_name["process_inbox"].args_schema.model_fields == {}
+
+    def test_sync_path_invokes_a_real_tool_body(self, dirs, monkeypatch):
+        inbox, _ = dirs
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+
+        tools = {t.name: t for t in bridge.build_tools(server.mcp)}
+        data = tools["extract_invoice"].func(image_path=str(inbox / "invoice1.jpg"))
+
+        # Same finalize report shape as the client-session path.
+        assert data["success"] is True
+        assert data["finalized"] is True
+        assert data["best"]["outcome"] == "SUCCESS"
+
+    def test_async_path_runs_the_same_way(self, dirs, monkeypatch):
+        import asyncio
+
+        inbox, _ = dirs
+        _copy_images(inbox, ["invoice2.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice2.jpg": "good"}))
+
+        tools = {t.name: t for t in bridge.build_tools(server.mcp)}
+        data = asyncio.run(
+            tools["extract_invoice"].coroutine(image_path=str(inbox / "invoice2.jpg"))
+        )
+
+        # Same finalize report shape as the client-session path.
+        assert data["success"] is True
+        assert data["finalized"] is True
+        assert data["best"]["outcome"] == "SUCCESS"
+        assert data["storage"]["disposition"] == "in-place"
+
+    def test_error_dicts_come_through_the_bridge_intact(self, dirs):
+        inbox, _ = dirs
+
+        tools = {t.name: t for t in bridge.build_tools(server.mcp)}
+        data = tools["extract_invoice"].func(image_path=str(inbox / "ghost.jpg"))
+
+        assert set(data) == {"success", "error"}
+        assert data["success"] is False

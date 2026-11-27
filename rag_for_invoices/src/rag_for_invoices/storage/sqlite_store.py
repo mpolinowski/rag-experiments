@@ -93,7 +93,12 @@ class InvoiceStore:
         self._columns = schema_columns(model)
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        # check_same_thread=False: the store crosses thread boundaries —
+        # created and closed on one thread, used from the fastmcp worker
+        # thread the tool body runs in. Safe while callers stay sequential
+        # (they do: one session, one tool call at a time); sqlite3 itself
+        # offers no lock here, so that assumption must be kept.
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self.ensure_schema()
 

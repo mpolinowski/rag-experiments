@@ -1,0 +1,121 @@
+"""P4 — LangChain-side bridge over the in-process FastMCP server.
+
+Binds the server's tools into LangChain ``StructuredTool``s through a thin
+in-process client:
+
+    ``async with Client(FastMCPTransport(mcp)) as client: ...``
+
+This is ported from the invoice_extractor POC ``agent.py``; the
+``langchain-mcp-adapters`` package is used deliberately **not** because it
+imports ``mcp.shared.context.RequestContext``, which the MCP SDK version
+installed here is built against without it (the POC hit the ImportError and
+worked around it). All we need anyway is ``list_tools`` + ``call_tool``.
+
+``build_tool`` works sync and async: the coroutine runs in its own in
+process session per call (handshake is free in-process), and the sync
+``func`` path uses ``asyncio.run`` — safe for the LangGraph worker-thread
+invocation that has no running event loop.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pydantic
+from fastmcp import FastMCP
+from fastmcp.client import Client, FastMCPTransport
+from langchain_core.tools import StructuredTool
+
+
+def _py_type(spec: dict) -> Any:
+    """Map a JSON-schema property spec to the closest Python type."""
+    mapping = {
+        "string": str,
+        "integer": int,
+        "number": float,
+        "boolean": bool,
+        "array": list,
+        "object": dict,
+    }
+    # Union (e.g. FastMCP optional params) — pick first non-null branch.
+    for union_key in ("anyOf", "oneOf"):
+        if union_key in spec:
+            for opt in spec[union_key]:
+                t = (opt or {}).get("type")
+                if t and t != "null":
+                    return mapping.get(t, str)
+            return Any
+    return mapping.get(spec.get("type", "string"), str)
+
+
+def _schema_to_model(name: str, json_schema: dict) -> type[pydantic.BaseModel]:
+    """Build a pydantic model from an MCP tool's JSON input schema."""
+    props = (json_schema or {}).get("properties") or {}
+    required = set((json_schema or {}).get("required") or [])
+    fields: dict[str, Any] = {}
+    for key, spec in props.items():
+        spec = spec or {}
+        py_type = _py_type(spec)
+        desc = spec.get("description")
+        if key in required:
+            fields[key] = (py_type, pydantic.Field(description=desc))
+        else:
+            fields[key] = (
+                py_type | None,
+                pydantic.Field(default=None, description=desc),
+            )
+    return pydantic.create_model(f"{name}_ArgsSchema", **fields)
+
+
+def _build_tool(tool_def: Any, mcp: FastMCP) -> StructuredTool:
+    """Wrap one FastMCP tool definition into a LangChain StructuredTool.
+
+    A fresh in-process client is created per call (the handshake is free in
+    process) so sync and async call paths never share a session across
+    event loops / threads.
+    """
+    name = tool_def.name
+
+    async def _invoke(**kwargs: Any) -> Any:
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(name, kwargs)
+        if result.is_error:
+            texts = [getattr(c, "text", "") for c in (result.content or [])]
+            return {"is_error": True, "message": " ".join(texts) or "tool returned an error"}
+        data = result.data
+        if data is None:
+            texts = [getattr(c, "text", "") for c in (result.content or [])]
+            return " ".join(texts)
+        return data
+
+    def func(**kwargs: Any) -> Any:
+        # Sync entrypoint: LangGraph invokes sync tools from worker threads
+        # that have no running event loop, so asyncio.run is safe here.
+        import asyncio
+
+        return asyncio.run(_invoke(**kwargs))
+
+    return StructuredTool(
+        name=name,
+        description=tool_def.description or "",
+        args_schema=_schema_to_model(name, tool_def.input_schema or {}),
+        func=func,
+        coroutine=_invoke,
+    )
+
+
+def build_tools(mcp: FastMCP) -> list[StructuredTool]:
+    """Bind every tool the server exposes to a LangChain StructuredTool."""
+    import asyncio
+
+    tool_defs = asyncio.run(_list(mcp))
+
+    return [_build_tool(tool_def, mcp) for tool_def in tool_defs]
+
+
+async def _list(mcp: FastMCP) -> list[Any]:
+    async with Client(FastMCPTransport(mcp)) as client:
+        return await client.list_tools()
+
+
+__all__ = ["_py_type", "_schema_to_model", "_build_tool", "build_tools"]
