@@ -13,10 +13,10 @@ from pathlib import Path
 import pytest
 
 import rag_for_invoices
+from rag_for_invoices import prompts
 from rag_for_invoices.ingestion import invoice_html
 from rag_for_invoices.ingestion.invoice_html import generate
 from rag_for_invoices.ingestion.invoice_json import (
-    EXTRACTION_INSTRUCTION,
     Invoice,
     Party,
     LineItem,
@@ -104,13 +104,15 @@ def test_seam_uses_resolved_config_values(monkeypatch):
     assert calls[0][0].startswith("http://10.0.0.5:11434")
 
 
-def test_extraction_prompt_is_fixed_instruction_plus_schema_skeleton():
+def test_extraction_prompt_is_fixed_instruction_plus_schema_skeleton(monkeypatch):
     """The prompt and the validation shape can never drift apart: the
     skeleton is generated from the same models the payload is validated
-    against."""
+    against. The instruction line resolves through prompts (env > fallback);
+    here we pin the fallback text so the contract never depends on .env."""
+    monkeypatch.delenv("PROMPT_EXTRACTION_JSON", raising=False)
     prompt = extraction_prompt()
 
-    assert prompt.startswith(EXTRACTION_INSTRUCTION + "\n")
+    assert prompt.startswith(prompts.EXTRACTION_JSON_FALLBACK + "\n")
 
     # Every field of every schema model must appear in the skeleton the
     # model is told to fill in.

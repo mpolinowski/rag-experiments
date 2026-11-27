@@ -25,9 +25,10 @@ try:  # Package mode: imported as ``invoice_extractor.tools.invoice_json``.
 except ImportError:  # Script mode: ``python invoice_json.py`` from the tools dir.
     from invoice_html import generate
 
-# Exact instruction from the zai-org/GLM-OCR model card ("Prompt Limited"
-# section). The model only recognizes this verbatim.
-EXTRACTION_INSTRUCTION = "请按下列JSON格式输出图中信息:"
+# The fixed instruction from the zai-org/GLM-OCR model card ("Prompt
+# Limited" section — the model only recognizes it verbatim) now lives in
+# prompts.py: env-overridable (PROMPT_EXTRACTION_JSON) with this text as
+# fallback, and registered with Langfuse as "extraction-json" in P7.
 
 
 # --- schema ---------------------------------------------------------------
@@ -110,10 +111,17 @@ def build_skeleton(model: type[BaseModel]) -> dict:
 
 
 def extraction_prompt(schema_model: type[BaseModel] = Invoice) -> str:
+    """Fixed instruction + JSON skeleton.
+
+    The instruction resolves through ``prompts`` at call time (env var wins,
+    hardcoded POC text is the fallback) — so this prompt is the same one the
+    agent and Langfuse see under the name "extraction-json"."""
+    from rag_for_invoices import prompts  # lazy: env resolves per call
+
     skeleton = json.dumps(
         build_skeleton(schema_model), indent=4, ensure_ascii=False
     )
-    return f"{EXTRACTION_INSTRUCTION}\n{skeleton}"
+    return f"{prompts.extraction_json_instruction()}\n{skeleton}"
 
 
 # --- extraction + validation -----------------------------------------------

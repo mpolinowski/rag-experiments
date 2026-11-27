@@ -1,0 +1,259 @@
+"""P6 — the agent loop, pinned offline with a scripted fake model.
+
+The claim under test is the plumbing, not the LLM: that the compiled
+LangGraph agent runs its react loop, dispatches tool calls through the
+bridge (i.e. real FastMCP server over the seeded stores), feeds tool
+results back into the message sequence, and terminates with the final AI
+message. The scripted model pins exactly which tools get called and in
+what order — MISSION.md's four exit scenarios:
+
+  1. date query               → query_invoices FIRST, then get_ground_truth
+  2. above-cutoff bm25 hit    → bm25 → ground truth, vector NOT called
+  3. below-cutoff bm25 result → bm25 → vector_search → ground truth
+  4. "give me the raw file"   → get_ground_truth ONLY (its data carries
+                                clean_text + image_path; no separate md tool)
+
+The prompt text that makes a *real* model call tools in these orders is
+pinned separately (tests/test_prompts.py + the fallback contract keywords).
+"""
+
+from dataclasses import replace
+from itertools import count
+
+import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+
+from rag_for_invoices import agent, bridge, server
+from rag_for_invoices.config import load_config
+from rag_for_invoices.ingestion.invoice_json import Invoice
+
+CUTOFF = 0.30
+_ID = count()
+
+
+class ScriptedModel(BaseChatModel):
+    """One scripted AIMessage per agent-loop iteration.
+
+    Each message carries 0 or 1 tool call; the loop runs until it pops a
+    message with none. If the loop makes one extra call, the test fails
+    with a clear error instead of a raw IndexError.
+
+    ``script`` is a declared pydantic field (BaseChatModel is a BaseModel):
+    BaseChatModel rejects assigning undeclared attributes in __init__."""
+
+    script: list
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if not self.script:
+            raise AssertionError("agent loop made one more LLM call than scripted")
+        out = self.script.pop(0)
+        return ChatResult(generations=[ChatGeneration(message=out)])
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-fake"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+def _call(name: str, **args) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {"name": name, "args": args, "id": f"call_{next(_ID)}", "type": "tool_call"}
+        ],
+    )
+
+
+# --- seeding: same three-row zqx* corpus as tests/test_retrieval.py --------
+
+
+def _seed(harness, *, stem, vendor, customer, date, total, status):
+    values = Invoice(
+        invoice_number=f"INV-{stem}",
+        invoice_date=date,
+        currency="EUR",
+        total=total,
+        bill_from={
+            "name": vendor,
+            "address": f"{vendor} HQ",
+            "email": f"ap@{stem}.example",
+        },
+        bill_to={"name": customer, "address": "1 Customer Way"},
+        line_items=[],
+    ).model_dump()
+    row_id = harness.sqlite().upsert_invoice(values, f"/seed/{stem}.png")
+    harness.sqlite().set_tracking(row_id, extraction_status=status)
+    return row_id
+
+
+def _seed_corpus(harness) -> dict[str, int]:
+    ids = {
+        "w1": _seed(harness, stem="w1", vendor="Nordwind Logistics AB",
+                    customer="Acme Corp", date="2026-03-15", total=1250.0,
+                    status="SUCCESS"),
+        "w2": _seed(harness, stem="w2", vendor="Nordwind Freight GmbH",
+                    customer="Globex Corp", date="2026-07-02", total=890.0,
+                    status="ERROR"),
+        "w3": _seed(harness, stem="w3", vendor="Zqxcom Inc",
+                    customer="Acme Corp", date="2026-07-30", total=450.0,
+                    status="SUCCESS"),
+    }
+    texts = {
+        "w1": "invoice record: zqxwidget zqxvoltage equipment rental services",
+        "w2": "invoice record: zqxglobe freight logistics services",
+        "w3": "invoice record: zqxcom consulting professional hours",
+    }
+    for stem, row_id in ids.items():
+        harness.sqlite().set_clean_text(row_id, texts[stem])
+    return ids
+
+
+def _clean_text(harness, row_id) -> str:
+    row = harness.sqlite().get(row_id)
+    return row["clean_text"]
+
+
+# --- fixtures + run helper --------------------------------------------------
+
+
+@pytest.fixture
+def tools_by_name(tmp_path, monkeypatch) -> dict:
+    """The server's own tools, bound to tmp stores, cutoff pinned at 0.30."""
+    cfg = replace(
+        load_config(),
+        inbox_dir=tmp_path / "inbox",
+        outbox_dir=tmp_path / "outbox",
+        db_dir=tmp_path / "dbs",
+        bm25_confidence_cutoff=CUTOFF,
+    )
+    monkeypatch.setattr(server, "load_config", lambda: cfg)
+    return {t.name: t for t in bridge.build_tools(server.mcp)}
+
+
+def _run(question: str, model: ScriptedModel, tools_by_name: dict) -> dict:
+    """Stream the compiled agent to completion; return the final state."""
+    agent_ = agent.build_agent(model=model, tools=list(tools_by_name.values()))
+    final = None
+    for state in agent_.stream(
+        {"messages": [{"role": "user", "content": question}]},
+        stream_mode="values",
+    ):
+        final = state
+    assert final is not None, "agent produced no state"
+    return final
+
+
+def _tool_names(final_state: dict) -> list[str]:
+    return [m.name for m in final_state["messages"] if m.type == "tool"]
+
+
+def _final_text(final_state: dict) -> str:
+    return final_state["messages"][-1].content
+
+
+# --- scenario 1: date query → query_invoices first ---------------------------
+
+
+class TestDateQuery:
+    def test_query_invoices_is_called_before_anything_else(self, storage, tools_by_name):
+        ids = _seed_corpus(storage)
+        script = [
+            _call("query_invoices", invoice_date="2026-07-02"),
+            _call("get_ground_truth", row_id=ids["w2"]),
+            AIMessage(content="Invoice INV-w2 of 2026-07-02, total 890.00 EUR, extraction status ERROR."),
+        ]
+
+        final = _run("What invoice was issued on 2026-07-02?", ScriptedModel(script=script), tools_by_name)
+
+        assert _tool_names(final) == ["query_invoices", "get_ground_truth"]
+        assert "890" in _final_text(final)
+
+
+class TestAboveCutoff:
+    def test_bm25_hit_beats_vector_search(self, storage, tools_by_name):
+        """Premise pinned by tests/test_retrieval: the two-token query lands
+        above the 0.30 cutoff, so the contract says vector must NOT run."""
+        ids = _seed_corpus(storage)
+        data = tools_by_name["bm25_search"].func(query="zqxwidget zqxvoltage")
+        assert any(h["above_cutoff"] for h in data["hits"]), "seeding drifted: check test_retrieval"
+
+        script = [
+            _call("bm25_search", query="zqxwidget zqxvoltage"),
+            _call("get_ground_truth", row_id=ids["w1"]),
+            AIMessage(content="That's INV-w1, Nordwind Logistics AB, 1250.00 EUR on 2026-03-15."),
+        ]
+
+        final = _run(
+            "What do I know about the zqxwidget zqxvoltage rental invoice?",
+            ScriptedModel(script=script),
+            tools_by_name,
+        )
+
+        assert _tool_names(final) == ["bm25_search", "get_ground_truth"]
+        assert "vector_search" not in _tool_names(final)
+        assert "INV-w1" in _final_text(final)
+
+
+class TestBelowCutoff:
+    def test_vector_search_fills_in_when_bm25_under_cutoff(self, storage, tools_by_name):
+        """Single-token query is the pinned below-cutoff anchor (≈0.27 < 0.30)."""
+        ids = _seed_corpus(storage)
+        data = tools_by_name["bm25_search"].func(query="zqxglobe")
+        assert data["hits"] and not any(h["above_cutoff"] for h in data["hits"]), (
+            "seeding drifted: expected a below-cutoff hit, check test_retrieval"
+        )
+
+        script = [
+            _call("bm25_search", query="zqxglobe"),
+            _call("vector_search", query="zqxglobe freight"),
+            _call("get_ground_truth", row_id=ids["w2"]),
+            AIMessage(content="Found it via vector fallback: INV-w2, Nordwind Freight GmbH."),
+        ]
+
+        final = _run("Any invoice that mentions 'zqxglobe'?", ScriptedModel(script=script), tools_by_name)
+
+        assert _tool_names(final) == ["bm25_search", "vector_search", "get_ground_truth"]
+        assert "INV-w2" in _final_text(final)
+
+
+class TestRawFile:
+    def test_raw_file_request_needs_ground_truth_only(self, storage, tools_by_name):
+        """No separate markdown/file tool exists: ground truth's data carries
+        clean_text (the extracted markdown) and image_path."""
+        ids = _seed_corpus(storage)
+        seeded_text = _clean_text(storage, ids["w1"])
+        script = [
+            _call("get_ground_truth", row_id=ids["w1"]),
+            AIMessage(content=f"Here it is: {seeded_text} — source file /seed/w1.png."),
+        ]
+
+        final = _run("Give me the raw file for INV-w1.", ScriptedModel(script=script), tools_by_name)
+
+        assert _tool_names(final) == ["get_ground_truth"]  # nothing else, no search
+        text = _final_text(final)
+        assert "zqxwidget zqxvoltage" in text  # quoted from data.clean_text
+        assert "/seed/w1.png" in text  # quoted from data.image_path
+
+
+# --- the chat() convenience seam ---------------------------------------------
+
+
+def test_chat_returns_the_final_answer_text(storage, tools_by_name):
+    """One scenario through the exact entrypoint main.py will use (P8)."""
+    ids = _seed_corpus(storage)
+    script = [
+        _call("get_ground_truth", row_id=ids["w2"]),
+        AIMessage(content="Invoice status is ERROR — some fields never extracted."),
+    ]
+
+    answer = agent.chat(
+        "What happened with the first invoice?",
+        model=ScriptedModel(script=script),
+        tools=list(tools_by_name.values()),
+    )
+
+    assert answer == "Invoice status is ERROR — some fields never extracted."

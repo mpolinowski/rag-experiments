@@ -27,43 +27,65 @@ from fastmcp.client import Client, FastMCPTransport
 from langchain_core.tools import StructuredTool
 
 
-def _py_type(spec: dict) -> Any:
-    """Map a JSON-schema property spec to the closest Python type."""
-    mapping = {
-        "string": str,
-        "integer": int,
-        "number": float,
-        "boolean": bool,
-        "array": list,
-        "object": dict,
-    }
-    # Union (e.g. FastMCP optional params) — pick first non-null branch.
+_MAPPING = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+
+
+def _py_type(spec: dict) -> tuple[Any, bool]:
+    """Map a JSON-schema property spec to (closest Python type, nullable?).
+
+    Union (e.g. FastMCP optional params) — pick the first non-null branch;
+    nullability is a property of the spec, not an assumption.
+    """
     for union_key in ("anyOf", "oneOf"):
         if union_key in spec:
+            nullable = False
             for opt in spec[union_key]:
                 t = (opt or {}).get("type")
-                if t and t != "null":
-                    return mapping.get(t, str)
-            return Any
-    return mapping.get(spec.get("type", "string"), str)
+                if t == "null":
+                    nullable = True
+                elif t:
+                    return _MAPPING.get(t, str), nullable
+            return Any, True
+    t = spec.get("type")
+    return _MAPPING.get(t, str), t == "null"
 
 
 def _schema_to_model(name: str, json_schema: dict) -> type[pydantic.BaseModel]:
-    """Build a pydantic model from an MCP tool's JSON input schema."""
+    """Build a pydantic model from an MCP tool's JSON input schema.
+
+    Nullability and defaults follow the server's own schema exactly: a
+    ``limit: integer = 50`` stays ``int`` defaulting to 50 — sending ``None``
+    for a non-nullable parameter is a protocol error the server rejects.
+    (LangChain fills omitted args with the field default, so ``None`` is
+    never invented for a spec that does not allow it.)
+    """
     props = (json_schema or {}).get("properties") or {}
     required = set((json_schema or {}).get("required") or [])
     fields: dict[str, Any] = {}
     for key, spec in props.items():
         spec = spec or {}
-        py_type = _py_type(spec)
+        py_type, nullable = _py_type(spec)
         desc = spec.get("description")
-        if key in required:
-            fields[key] = (py_type, pydantic.Field(description=desc))
+        if nullable:
+            fields[key] = (py_type | None, pydantic.Field(default=None, description=desc))
+        elif spec.get("default") is not None or key in required:
+            default = spec.get("default")
+            if default is None:
+                fields[key] = (py_type, pydantic.Field(description=desc))
+            else:
+                fields[key] = (py_type, pydantic.Field(default=default, description=desc))
         else:
-            fields[key] = (
-                py_type | None,
-                pydantic.Field(default=None, description=desc),
-            )
+            # Non-nullable, no default, not listed in required: treat as
+            # optional-None rather than a crash — the server will reject a
+            # real absence more gracefully than a client-side crash.
+            fields[key] = (py_type | None, pydantic.Field(default=None, description=desc))
     return pydantic.create_model(f"{name}_ArgsSchema", **fields)
 
 

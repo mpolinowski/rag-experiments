@@ -390,6 +390,27 @@ class TestBridge:
         assert schema.model_fields["image_path"].annotation is str
         assert by_name["process_inbox"].args_schema.model_fields == {}
 
+    def test_args_model_respects_server_nullability_and_defaults(self):
+        """Regression: the bridge maps the server's JSON schema 1:1. A
+        non-nullable parameter (``query_invoices``'s ``limit: integer = 50``)
+        stays a plain ``int`` defaulting to 50 — if this drifted back to
+        ``Optional[int]``, the bridge would send ``limit=None`` and the
+        server rejects it (int_type validation error). Nullable unions stay optional."""
+        import types
+
+        by_name = {t.name: t for t in bridge.build_tools(server.mcp)}
+        q = by_name["query_invoices"].args_schema
+
+        limit_field = q.model_fields["limit"]
+        assert limit_field.annotation is int
+        assert limit_field.is_required() is False
+        assert limit_field.default == 50
+
+        date_field = q.model_fields["invoice_date"]
+        assert isinstance(date_field.annotation, types.UnionType)
+        assert type(None) in date_field.annotation.__args__
+        assert date_field.default is None
+
     def test_sync_path_invokes_a_real_tool_body(self, dirs, monkeypatch):
         inbox, _ = dirs
         _copy_images(inbox, ["invoice1.jpg"])

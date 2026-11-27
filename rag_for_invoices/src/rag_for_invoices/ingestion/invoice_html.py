@@ -10,8 +10,9 @@ from markdownify import markdownify as md
 # reliably understands these official task prompts. Custom prose prompts
 # silently degrade to unstructured plain text.
 #   "Text Recognition:"  -> whole document as plain text
+#     (resolved at call time via prompts: env-overridable, the
+#     "extraction-md" Langfuse slot; the hardcoded fallback is this text)
 #   "Table Recognition:" -> tables in the document as HTML <table> markup
-TEXT_PROMPT = "Text Recognition:"
 TABLE_PROMPT = "Table Recognition:"
 
 
@@ -118,7 +119,9 @@ def extract_invoice(image_path) -> str:
 
     image_base64 = base64.b64encode(image_path.read_bytes()).decode("utf-8")
 
-    text = generate(TEXT_PROMPT, image_base64)
+    from rag_for_invoices import prompts  # lazy: env resolves per call
+
+    text = generate(prompts.extraction_md_instruction(), image_base64)
     table_html = generate(TABLE_PROMPT, image_base64)
 
     if "<table" not in table_html.lower():
