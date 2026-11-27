@@ -79,11 +79,11 @@ class ChromaStore:
         return len(texts)
 
     def _existing_ids(self, row_id: int) -> set[str]:
-        try:
-            result = self._store.get(where={"invoice_id": row_id}, include=[])
-        except Exception:
-            # Collection empty / query rejected — nothing can possibly be stale.
-            return set()
+        """Chunk ids of this row already in the collection (empty set when it
+        has none). A query failure here propagates: silently treating that as
+        "nothing stale" would skip pruning and leave orphan chunks behind,
+        and an empty collection returns an empty result rather than raising."""
+        result = self._store.get(where={"invoice_id": row_id}, include=[])
         return set(result.get("ids") or [])
 
     # -- reads -----------------------------------------------------------------
@@ -92,14 +92,13 @@ class ChromaStore:
         """Best-first hits: ``[{"invoice_id", "text", "score"}, ...]``.
 
         ``score`` is the cosine *distance* Chroma reports — lower is closer.
-        An empty (or missing) collection yields ``[]``, which means "not
-        ingested yet", never a legitimate zero-hit answer."""
-        try:
-            if self._store._collection.count() == 0:  # noqa: SLF001 -- langchain 1.x doesn't expose count()
-                return []
-            hits = self._store.similarity_search_with_score(query, k=k)
-        except Exception:
+        An empty collection yields ``[]``, which means "not ingested yet".
+        Real failures (embedding backend down, broken store) raise — a
+        swallowed error would masquerade as "no invoice matches", which is
+        the one answer this tool must never return on a broken search."""
+        if self._store._collection.count() == 0:  # noqa: SLF001 -- langchain 1.x doesn't expose count()
             return []
+        hits = self._store.similarity_search_with_score(query, k=k)
         return [
             {
                 "invoice_id": doc.metadata.get("invoice_id"),

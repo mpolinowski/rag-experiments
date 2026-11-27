@@ -155,7 +155,9 @@ if __name__ == "__main__":
         print(f"\nSaved to: {output_path}")
 
     except requests.RequestException as e:
-        print(f"Ollama API error: {e}")
+        print(f"Ollama API error: {e}", file=sys.stderr)
+        sys.exit(2)
 
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)

@@ -59,7 +59,10 @@ CLI and tests drive — with inbox/outbox defaulting to the config-bound dirs.
 Stores come from the loop's module-level factories (``loop._sqlite_store`` /
 ``loop._chroma_store``), so the conftest harness and offline OCR mocks apply
 unchanged; each call builds its own ``AttemptStore`` and closes it in
-``finally`` (POC convention: no store outlives a tool call).
+``finally``. The factory stores are deliberately *not* closed here: they are
+per-call temporaries, and the conftest harness monkeypatches those very
+factories to return shared instances, so a tool-side ``close()`` would close
+a store other code still needs.
 """
 
 from __future__ import annotations
