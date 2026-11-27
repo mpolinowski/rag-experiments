@@ -35,7 +35,11 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _optional(name: str) -> str | None:
+    # Unset AND blank are the same "off" case: load_config must never raise
+    # over a missing optional var — that is exactly the fail-soft contract.
     value = os.getenv(name)
+    if value is None:
+        return None
     return value if value.strip() else None
 
 

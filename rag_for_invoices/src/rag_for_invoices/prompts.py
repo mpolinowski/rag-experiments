@@ -1,13 +1,16 @@
 """P6 — the four prompts of the pipeline, each resolved the same way:
 
-    environment variable (PROMPT_*)  >  hardcoded fallback (POC text)
+    environment variable (PROMPT_*)  >  Langfuse registry  >  hardcoded fallback (POC text)
 
-The env keys live in the project ``.env`` (already there as placeholders);
-the fallbacks are identical text, so a missing or blank var degrades to the
-POC default instead of a crash. Resolution happens at **call time**, not
-import time — a restarted process picks up ``.env`` edits, and tests can
-monkeypatch the env and re-resolve within the process. This module never
-touches the network.
+The env keys live in the project ``.env`` (already there as placeholders)
+and, when non-blank, always win — that is the local override for a prompt
+without touching Langfuse. A missing or blank var degrades to the Langfuse
+prompt registry (P7), and a missing/unreachable registry degrades to the
+hardcoded POC text. Resolution happens at **call time**, not import time —
+a restarted process picks up ``.env`` edits and Langfuse prompt edits, and
+tests can monkeypatch the env and re-resolve within the process. This
+module never touches the network: the Langfuse path is fail-soft on its
+own (``langfuse_integration.prompt_text`` never raises).
 
 The four registry names are stable and are what P7 registers verbatim with
 Langfuse (one Langfuse prompt per name):
@@ -91,15 +94,31 @@ _REGISTRY = {
 
 
 def _resolve(name: str) -> str:
-    """Env var (non-blank) wins; otherwise the hardcoded fallback."""
+    """Env var (non-blank) > Langfuse registry > hardcoded fallback.
+
+    The env var is the local override: it intentionally wins over Langfuse,
+    so a prompt can be pinned in ``.env`` without touching the registry.
+    A blank/unset var routes to the Langfuse registry (P7) — which is
+    fail-soft on its own, returning ``spec.fallback`` on any problem."""
     spec = _REGISTRY[name]
     value = os.environ.get(spec.env_var, "").strip()
-    return value or spec.fallback
+    if value:
+        return value
+    # Lazy import: keeps prompts.py importable and trivial when Langfuse is
+    # never configured (tests, bare clones).
+    from rag_for_invoices import langfuse_integration as lf
+
+    return lf.prompt_text(name, spec.fallback)
 
 
 def prompt_names() -> tuple[str, ...]:
     """The stable registry names, in registration order (P7 relies on these)."""
     return tuple(_REGISTRY)
+
+
+def prompt_specs() -> tuple[Prompt, ...]:
+    """The registry entries, in registration order (P7 iterates these)."""
+    return tuple(_REGISTRY.values())
 
 
 def system_prompt() -> str:

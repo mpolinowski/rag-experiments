@@ -69,6 +69,25 @@ class StorageHarness:
             self._chroma = None
 
 
+@pytest.fixture(autouse=True)
+def langfuse_off(monkeypatch):
+    """P7 guard: no test may talk to the live Langfuse server.
+
+    The project ``.env`` carries working keys and the local server runs —
+    so every test starts with the keys removed and the integration module's
+    cached client/caches cleared. Tests that want the Langfuse-*on* path
+    (tests/test_langfuse.py) install a fake client explicitly, which this
+    does not touch."""
+    from rag_for_invoices import langfuse_integration as lf
+
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_AB_RATIO", raising=False)
+    lf.reset()
+    yield
+    lf.reset()
+
+
 @pytest.fixture
 def store(tmp_path):
     # Deliberately a not-yet-existing path: the store is expected to create

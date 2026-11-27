@@ -1,0 +1,524 @@
+"""P7 — the opt-in Langfuse integration (``rag_for_invoices.langfuse_integration``).
+
+Ported from instar-wiki's ``langfuse_backend`` test suite (branch
+``langfuse_backend``), with prompt names mapped to this project's registry
+(system / retrieval-guidance / extraction-json / extraction-md) and the
+agent-level tests pointed at ``agent.system_prompt`` / ``prompts.*``.
+
+Fully hermetic: no live Langfuse is contacted. The shared client is
+replaced by a fake or switched off entirely, exercising exactly the
+contract the app depends on: prompts resolve from Langfuse when it works,
+and fall back to the local text in ``prompts.py`` on ANY problem (keys
+off, server down, prompt missing) without ever raising.
+
+Run with pytest::
+
+    uv run pytest -k langfuse -q
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from rag_for_invoices import agent
+from rag_for_invoices import langfuse_integration as lf
+from rag_for_invoices import prompts
+
+
+# --------------------------------------------------------------------------- #
+# Fakes                                                                        #
+# --------------------------------------------------------------------------- #
+
+class _FakePrompt:
+    def __init__(self, text: str, config: object | None = None) -> None:
+        self._text = text
+        # Deliberately no isinstance check: a non-dict config flows through
+        # here too, so the production code's defensive handling gets tested.
+        self.config = config if config is not None else {}
+
+    def compile(self) -> str:
+        return self._text
+
+
+def _prompt_entry(entry: "str | dict[str, str]", label: str) -> str | None:
+    """Resolve a fake prompt entry for ``label``.
+
+    A plain string is the shorthand: it serves whichever label is
+    requested. A ``{label: text}`` map models "Langfuse has versions with
+    exactly these labels" — a missing key means the label does not exist.
+    """
+    if isinstance(entry, dict):
+        return entry.get(label)
+    return entry
+
+
+def _config_entry(entry: object, label: str) -> object:
+    """Resolve a fake prompt ``config`` for ``label`` (``None`` → ``{}``).
+
+    Grammar mirrors :func:`_prompt_entry`: a bare dict is the config for
+    ANY label; a dict keyed by a run label
+    (``{"production": …, "staging": …}``) selects per label.
+    """
+    if entry is None:
+        return {}
+    if isinstance(entry, dict) and label in entry:
+        return entry[label]
+    return entry
+
+
+class _FakeClient:
+    def __init__(
+        self,
+        prompts: dict[str, "str | dict[str, str]"] | None = None,
+        error: Exception | None = None,
+        configs: dict[str, object] | None = None,
+    ) -> None:
+        self.prompts = prompts or {}
+        self.configs = configs or {}
+        self.error = error
+        self.calls: list[tuple[str, str, str]] = []
+
+    def get_prompt(self, name: str, type: str, label: str):
+        self.calls.append((name, type, label))
+        if self.error is not None:
+            raise self.error
+        entry = self.prompts.get(name)
+        if entry is None:
+            raise RuntimeError(f"prompt not found: {name}")
+        text = _prompt_entry(entry, label)
+        if text is None:
+            raise RuntimeError(f"no version of {name} labeled {label!r}")
+        return _FakePrompt(text, _config_entry(self.configs.get(name), label))
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    """Langfuse treated as off: no keys, no client, no network — even if a
+    developer's environment or .env has live keys (the conftest autouse
+    guard also strips them, but this fixture is self-sufficient)."""
+    lf.reset()
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    for var in (  # PROMPT_* overrides must not leak in
+        "PROMPT_SYSTEM", "PROMPT_RETRIEVAL_GUIDANCE",
+        "PROMPT_EXTRACTION_JSON", "PROMPT_EXTRACTION_MD",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "staging")  # must not leak in
+    monkeypatch.setattr(lf, "is_configured", lambda: False)
+    yield
+    lf.reset()
+
+
+@pytest.fixture
+def install_client(monkeypatch):
+    """Langfuse configured, with a fake client in place of the real one."""
+    def _install(client: _FakeClient) -> _FakeClient:
+        lf.reset()
+        monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+        monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+        for var in ("PROMPT_SYSTEM", "PROMPT_RETRIEVAL_GUIDANCE",
+                    "PROMPT_EXTRACTION_JSON", "PROMPT_EXTRACTION_MD"):
+            monkeypatch.delenv(var, raising=False)  # env overrides must not leak in
+        # Never let a developer's shell environment steer a random draw.
+        monkeypatch.delenv("LANGFUSE_AB_RATIO", raising=False)
+        monkeypatch.setattr(lf, "_client", client)
+        return client
+    return _install
+
+
+# --------------------------------------------------------------------------- #
+# prompt_text: Langfuse first, local fallback always                           #
+# --------------------------------------------------------------------------- #
+
+def test_prompt_text_returns_fallback_when_langfuse_is_off(offline) -> None:
+    assert lf.prompt_text("system", "local text") == "local text"
+
+
+def test_unreachable_langfuse_falls_back_and_caches_the_failure(install_client) -> None:
+    client = install_client(_FakeClient(error=ConnectionError("no route to host")))
+
+    assert lf.prompt_text("p", "local") == "local"
+    # Second lookup within the failure TTL must NOT hit the server again.
+    assert lf.prompt_text("p", "local") == "local"
+    assert len(client.calls) == 1
+
+
+def test_missing_prompt_in_registry_falls_back_to_the_local_string(install_client) -> None:
+    install_client(_FakeClient(prompts={}))
+    assert lf.prompt_text("retrieval-guidance", "local rules") == "local rules"
+
+
+def test_prompt_resolves_from_langfuse_with_the_production_label(install_client) -> None:
+    client = install_client(_FakeClient(prompts={"system": "from langfuse"}))
+
+    assert lf.prompt_text("system", "local") == "from langfuse"
+    assert lf.prompt_text("system", "local") == "from langfuse"
+    # Fetched once (cached), always as a text prompt with label "production".
+    assert client.calls == [("system", "text", "production")]
+
+
+def test_prompt_label_env_var_overrides_production(monkeypatch, install_client) -> None:
+    monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "staging")
+    client = install_client(_FakeClient(prompts={"p": "staging text"}))
+
+    assert lf.prompt_text("p", "local") == "staging text"
+    assert client.calls == [("p", "text", "staging")]
+
+
+def test_empty_prompt_from_langfuse_falls_back(install_client) -> None:
+    install_client(_FakeClient(prompts={"p": "   "}))
+    assert lf.prompt_text("p", "local") == "local"
+
+
+# --------------------------------------------------------------------------- #
+# A/B testing: ratio parsing, run scoping, per-variant resolution             #
+# --------------------------------------------------------------------------- #
+
+def test_ab_ratio_defaults_to_half_without_the_env_var(monkeypatch) -> None:
+    monkeypatch.delenv("LANGFUSE_AB_RATIO", raising=False)
+    assert lf.ab_ratio() == 0.5
+
+
+def test_ab_ratio_parses_and_clamps_values(monkeypatch) -> None:
+    cases = {
+        "0.4": 0.4,
+        " 0.25 ": 0.25,
+        "1": 1.0,
+        "1.7": 1.0,        # clamped into [0, 1]
+        "-0.2": 0.0,       # clamped into [0, 1]
+        "banana": 0.5,     # garbage -> default, never a crash
+        "": 0.5,           # empty -> default
+    }
+    for raw, expected in cases.items():
+        monkeypatch.setenv("LANGFUSE_AB_RATIO", raw)
+        assert lf.ab_ratio() == pytest.approx(expected), raw
+
+
+def test_run_scope_ratio_1_serves_staging_every_time(monkeypatch) -> None:
+    monkeypatch.setenv("LANGFUSE_AB_RATIO", "1.0")
+    for _ in range(25):
+        with lf.run_scope() as label:
+            assert label == "staging"
+
+
+def test_run_scope_ratio_0_serves_production_every_time(monkeypatch) -> None:
+    monkeypatch.setenv("LANGFUSE_AB_RATIO", "0.0")
+    for _ in range(25):
+        with lf.run_scope() as label:
+            assert label == "production"
+
+
+def test_staging_run_serves_the_staging_versions(install_client) -> None:
+    client = install_client(
+        _FakeClient(prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}})
+    )
+
+    with lf.run_scope("staging"):
+        assert lf.prompt_text("p", "local") == "STAGE TEXT"
+
+    assert lf.prompt_text("p", "local") == "PROD TEXT"
+    assert [c[2] for c in client.calls] == ["staging", "production"]
+
+
+def test_staging_run_without_staging_version_degrades_to_production(install_client) -> None:
+    client = install_client(_FakeClient(prompts={"p": {"production": "PROD TEXT"}}))
+
+    with lf.run_scope("staging"):
+        assert lf.prompt_text("p", "local") == "PROD TEXT"
+        # The failed staging lookup is cached too: second call does not retry it.
+        assert lf.prompt_text("p", "local") == "PROD TEXT"
+
+    # First the missing staging label, then production.
+    assert [c[2] for c in client.calls] == ["staging", "production"]
+
+
+def test_production_run_never_fetches_the_staging_versions(install_client) -> None:
+    client = install_client(
+        _FakeClient(prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}})
+    )
+
+    with lf.run_scope("production"):
+        assert lf.prompt_text("p", "local") == "PROD TEXT"
+
+    # Staging exists, but a production run must not look at it at all.
+    assert [c[2] for c in client.calls] == ["production"]
+
+
+def test_staging_run_mixes_names_with_and_without_staging_versions(install_client) -> None:
+    install_client(
+        _FakeClient(
+            prompts={
+                "a": {"production": "A-PROD", "staging": "A-STAGE"},
+                "b": {"production": "B-PROD"},
+            }
+        )
+    )
+
+    with lf.run_scope("staging"):
+        assert lf.prompt_text("a", "local") == "A-STAGE"
+        assert lf.prompt_text("b", "local") == "B-PROD"
+
+
+# --------------------------------------------------------------------------- #
+# prompt_text_with_config: resolved text + its Langfuse config                #
+# --------------------------------------------------------------------------- #
+
+def test_prompt_text_with_config_returns_langfuse_config(install_client) -> None:
+    client = install_client(
+        _FakeClient(
+            prompts={"p": "from langfuse"},
+            configs={"p": {"prompt_experiment": "jinxed"}},
+        )
+    )
+
+    text, config = lf.prompt_text_with_config("p", "local")
+
+    assert text == "from langfuse"
+    assert config == {"prompt_experiment": "jinxed"}
+    assert client.calls == [("p", "text", "production")]
+
+
+def test_prompt_text_with_config_fallback_has_empty_config(install_client) -> None:
+    install_client(_FakeClient(prompts={}))
+
+    text, config = lf.prompt_text_with_config("p", "local")
+
+    assert text == "local"
+    assert config == {}
+
+
+def test_prompt_text_with_config_degrades_non_dict_config_to_empty(install_client) -> None:
+    install_client(_FakeClient(prompts={"p": "text"}, configs={"p": "not a dict"}))
+
+    text, config = lf.prompt_text_with_config("p", "local")
+
+    assert text == "text"
+    assert config == {}
+
+
+def test_staging_run_resolves_the_staging_label_config(install_client) -> None:
+    install_client(
+        _FakeClient(
+            prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}},
+            configs={
+                "p": {
+                    "production": {"prompt_experiment": "default"},
+                    "staging": {"prompt_experiment": "jinxed"},
+                }
+            },
+        )
+    )
+
+    with lf.run_scope("staging"):
+        text, config = lf.prompt_text_with_config("p", "local")
+
+    assert text == "STAGE TEXT"
+    assert config == {"prompt_experiment": "jinxed"}
+
+
+# --------------------------------------------------------------------------- #
+# trace_metadata: the A/B label + each prompt's experiment tag                #
+# --------------------------------------------------------------------------- #
+
+def test_trace_metadata_offline_defaults_every_prompt(offline) -> None:
+    # GIVEN Langfuse is off entirely, even with a staging env label set:
+    metadata = agent.trace_metadata("production")
+
+    # THEN the local-fallback path tags every prompt as "default":
+    assert metadata == {
+        "ab_label": "production",
+        "system": "default",
+        "retrieval-guidance": "default",
+        "extraction-json": "default",
+        "extraction-md": "default",
+    }
+
+
+def test_trace_metadata_production_run_tags_each_prompt_experiment(install_client) -> None:
+    install_client(
+        _FakeClient(
+            prompts={
+                "system": "system",
+                "retrieval-guidance": "guidance",
+                "extraction-json": "json",
+                # extraction-md is deliberately missing -> local fallback.
+            },
+            configs={
+                "system": {"prompt_experiment": "default"},
+                "retrieval-guidance": {"prompt_experiment": "tight-lens"},
+                "extraction-json": {"prompt_experiment": "tight-lens"},
+            },
+        )
+    )
+
+    metadata = agent.trace_metadata("production")
+
+    assert metadata["ab_label"] == "production"
+    assert metadata["system"] == "default"
+    assert metadata["retrieval-guidance"] == "tight-lens"
+    assert metadata["extraction-json"] == "tight-lens"
+    assert metadata["extraction-md"] == "default"
+
+
+def test_trace_metadata_staging_run_tags_the_staging_experiments(install_client) -> None:
+    install_client(
+        _FakeClient(
+            prompts={
+                "system": {"production": "PROD SYSTEM", "staging": "STAGE SYSTEM"},
+                "extraction-md": "MD",  # production only
+            },
+            configs={
+                "system": {
+                    "production": {"prompt_experiment": "default"},
+                    "staging": {"prompt_experiment": "jinxed"},
+                },
+            },
+        )
+    )
+
+    with lf.run_scope("staging"):
+        metadata = agent.trace_metadata("staging")
+
+    # The staging variant's tag wins for the system prompt...
+    assert metadata["system"] == "jinxed"
+    # ...while names without a staging version degrade to "default".
+    assert metadata["retrieval-guidance"] == "default"
+    assert metadata["extraction-json"] == "default"
+    assert metadata["extraction-md"] == "default"
+    assert metadata["ab_label"] == "staging"
+
+
+# --------------------------------------------------------------------------- #
+# Agent level: resolution order + one variant per run                         #
+# --------------------------------------------------------------------------- #
+
+def test_system_prompt_uses_local_prompts_when_offline(offline) -> None:
+    prompt = agent.system_prompt()
+
+    # Both segments are the local POC fallbacks:
+    assert "invoice desk assistant" in prompt  # the system fallback
+    assert "bm25_search" in prompt
+    assert "query_invoices" in prompt
+    assert "get_ground_truth" in prompt
+    assert "Tool mechanics" in prompt  # the retrieval-guidance fallback
+
+
+def test_env_var_override_wins_over_langfuse(monkeypatch, install_client) -> None:
+    """This project's added layer (env > Langfuse > fallback), pinned."""
+    install_client(_FakeClient(prompts={"system": "from langfuse"}))
+    monkeypatch.setenv("PROMPT_SYSTEM", "PROMPT FROM ENV")
+
+    assert prompts.system_prompt() == "PROMPT FROM ENV"
+
+
+def test_system_prompt_uses_the_langfuse_prompt_when_available(install_client) -> None:
+    install_client(_FakeClient(prompts={"system": "REMOTE BASE PROMPT"}))
+
+    prompt = agent.system_prompt()
+
+    assert "REMOTE BASE PROMPT" in prompt
+    # The local base prompt was replaced (not merely prefixed):
+    assert "invoice desk assistant" not in prompt
+    # Unregistered segments still fall back to their local text:
+    assert "Tool mechanics" in prompt
+
+
+def test_extraction_prompts_fall_back_to_the_local_constants(offline) -> None:
+    assert prompts.extraction_json_instruction() == prompts.EXTRACTION_JSON_FALLBACK
+    assert prompts.extraction_md_instruction() == prompts.EXTRACTION_MD_FALLBACK
+
+
+def test_extraction_md_prompt_resolves_from_langfuse(install_client) -> None:
+    install_client(_FakeClient(prompts={"extraction-md": "REMOTE EXTRACTION MD"}))
+    assert prompts.extraction_md_instruction() == "REMOTE EXTRACTION MD"
+
+
+def test_all_agent_prompts_share_one_variant_within_a_run(install_client) -> None:
+    install_client(
+        _FakeClient(
+            prompts={
+                "system": {"production": "BASE-PROD", "staging": "BASE-STAGE"},
+                "retrieval-guidance": {
+                    "production": "GUID-PROD", "staging": "GUID-STAGE",
+                },
+                "extraction-json": {"production": "JSON-PROD", "staging": "JSON-STAGE"},
+                "extraction-md": {"production": "MD-PROD", "staging": "MD-STAGE"},
+            }
+        )
+    )
+
+    with lf.run_scope("staging"):
+        # One draw per run: EVERY prompt of the turn is on the same variant –
+        # a staging base prompt with production guidance (or the reverse) is
+        # exactly the mix A/B testing must not produce.
+        system = agent.system_prompt()
+        assert "BASE-STAGE" in system
+        assert "GUID-STAGE" in system
+        assert prompts.extraction_json_instruction() == "JSON-STAGE"
+        assert prompts.extraction_md_instruction() == "MD-STAGE"
+
+    # ...and the variant resets after the run: production is served again.
+    system = agent.system_prompt()
+    assert "BASE-PROD" in system
+    assert prompts.extraction_md_instruction() == "MD-PROD"
+
+
+def test_run_scope_variant_does_not_leak_across_scopes(install_client) -> None:
+    install_client(
+        _FakeClient(prompts={"p": {"production": "P-TEXT", "staging": "S-TEXT"}})
+    )
+
+    with lf.run_scope("staging"):
+        assert lf.prompt_text("p", "local") == "S-TEXT"
+
+    # Nested scopes must never bleed the outer variant back in.
+    with lf.run_scope("production"):
+        assert lf.prompt_text("p", "local") == "P-TEXT"
+        with lf.run_scope("staging"):
+            assert lf.prompt_text("p", "local") == "S-TEXT"
+
+    assert lf.prompt_text("p", "local") == "P-TEXT"
+
+
+# --------------------------------------------------------------------------- #
+# Tracing: no-op without Langfuse, handler attached with it                   #
+# --------------------------------------------------------------------------- #
+
+def test_run_config_is_untouched_when_langfuse_is_off(offline) -> None:
+    base = {"configurable": {"thread_id": "t1"}}
+    config = lf.run_config(base)
+
+    assert config == base
+    assert "callbacks" not in config
+    assert "run_name" not in config
+
+
+def test_run_config_attaches_the_langfuse_handler(install_client) -> None:
+    install_client(_FakeClient())
+    base = {"configurable": {"thread_id": "t1"}}
+
+    config = lf.run_config(base, trace_name=lf.TRACE_NAME)
+
+    assert len(config["callbacks"]) == 1
+    assert config["run_name"] == lf.TRACE_NAME
+    # The base config is preserved.
+    assert config["configurable"] == {"thread_id": "t1"}
+
+
+def test_tracing_is_a_noop_context_when_langfuse_is_off(offline) -> None:
+    with lf.tracing(trace_name=lf.TRACE_NAME, session_id="s"):
+        assert True
+
+
+def test_reset_clears_caches(install_client) -> None:
+    client = install_client(_FakeClient(prompts={"p": "text"}))
+    lf.prompt_text("p", "local")
+    assert len(client.calls) == 1
+
+    # After reset() the caches are gone: the next lookup fetches again
+    # instead of serving the (expired-by-reset) cached text.
+    lf.reset()
+    client = install_client(_FakeClient(prompts={"p": "text v2"}))
+    assert lf.prompt_text("p", "local") == "text v2"
+    assert len(client.calls) == 1

@@ -18,11 +18,13 @@ Run one question end-to-end:
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 
+from rag_for_invoices import langfuse_integration as lf
 from rag_for_invoices import prompts
 from rag_for_invoices.config import Config, load_config
 
@@ -38,12 +40,31 @@ def make_model(cfg: Config | None = None) -> ChatOpenAI:
     )
 
 
-def system_prompt(cfg: Config | None = None) -> str:  # noqa: ARG001 - P7 seam
+def system_prompt(cfg: Config | None = None) -> str:  # noqa: ARG001 - reserved
     """The agent's role + retrieval contract, resolved through prompts.py.
 
-    The ``cfg`` parameter is P7's Langfuse seam: today it stays unused; P7
-    routes the same slot through ``langfuse_integration`` instead."""
+    Call-time resolution is the P7 seam: prompts.py routes a blank env var
+    through ``langfuse_integration.prompt_text`` (staging→production label
+    ordering, local fallback last). Call it inside ``lf.run_scope()`` so
+    the run's single A/B draw applies — ``chat`` guarantees this."""
     return prompts.system_prompt() + "\n" + prompts.retrieval_guidance()
+
+
+def trace_metadata(label: str) -> dict[str, Any]:
+    """The trace metadata for a Langfuse run under A/B label ``label``.
+
+    ``{"ab_label": <label>, <prompt_name>: <experiment tag or "default">}``
+    for all four registry prompts — each prompt's Langfuse
+    ``config["prompt_experiment"]`` when Langfuse served it, ``"default"``
+    when the local fallback text was used. Cheap: the lookups are
+    cache-served (the same calls the run already made). Never raises —
+    with Langfuse off every tag is ``"default"``."""
+    metadata: dict[str, Any] = {"ab_label": label}
+    for spec in prompts.prompt_specs():
+        _, config = lf.prompt_text_with_config(spec.name, spec.fallback)
+        tag = config.get("prompt_experiment")
+        metadata[spec.name] = tag if isinstance(tag, str) and tag.strip() else "default"
+    return metadata
 
 
 def build_agent(model: Any = None, tools: Any | None = None) -> Any:
@@ -65,21 +86,41 @@ def chat(
     question: str,
     model: Any = None,
     tools: Any | None = None,
-    cfg: Config | None = None,  # noqa: ARG001 - P7 seam (run_scope goes here)
+    cfg: Config | None = None,  # noqa: ARG001 - reserved
+    session_id: str | None = None,
 ) -> str:
     """Ask one question, return the agent's final answer text.
 
     Runs the compiled graph to completion (agent loop until it stops
     issuing tool calls) and takes the last message's content — the POC's
-    run pattern. ``cfg`` is reserved for P7's Langfuse run scope."""
-    agent = build_agent(model=model, tools=tools)
+    run pattern.
 
-    final_state = None
-    for state in agent.stream(
-        {"messages": [{"role": "user", "content": question}]},
-        stream_mode="values",
-    ):
-        final_state = state
+    P7: the whole run (prompt resolution + graph stream) is wrapped in
+    ``lf.run_scope()`` — one A/B draw per question, so system prompt,
+    retrieval guidance and any Langfuse prompt inside them share the same
+    variant — and in ``lf.tracing()`` with the ``CallbackHandler`` from
+    ``lf.run_config()`` attached to the stream config. With Langfuse off
+    both wrappers are no-ops and the stream config is ``{}``.
+    ``session_id`` (default: a fresh uuid per call) groups chat turns into
+    one Langfuse session; pass a stable id from a conversational CLI."""
+    with lf.run_scope() as label:
+        # build_agent resolves the system prompt INSIDE the run scope —
+        # same variant as everything else this run sees.
+        agent = build_agent(model=model, tools=tools)
+        graph_config = lf.run_config({})
+
+        final_state = None
+        with lf.tracing(
+            lf.TRACE_NAME,
+            session_id or uuid.uuid4().hex,
+            metadata=trace_metadata(label),
+        ):
+            for state in agent.stream(
+                {"messages": [{"role": "user", "content": question}]},
+                graph_config,
+                stream_mode="values",
+            ):
+                final_state = state
 
     if final_state is None:
         raise RuntimeError("agent produced no state at all — model misbehaved")
@@ -93,4 +134,4 @@ def chat(
     return content
 
 
-__all__ = ["make_model", "system_prompt", "build_agent", "chat"]
+__all__ = ["make_model", "system_prompt", "trace_metadata", "build_agent", "chat"]
