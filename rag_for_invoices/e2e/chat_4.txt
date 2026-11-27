@@ -1,0 +1,11 @@
+I found the invoice — **INV-2026-94085** (Acme Corporation → Peninsula Inc., dated 2026-11-21, total **$43,806.88**). Note: it's stored as **two** rows (two source images, `invoice9` and `invoice10`), both with identical content. Here are the files for each:
+
+**Copy 1 (invoice10)**
+- Original image: `/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice10_original.jpg`
+- Markdown: `/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice10_2026-11-27-121425_invoice.md`
+
+**Copy 2 (invoice9)**
+- Original image: `/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice9_original.jpg`
+- Markdown: `/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice9_2026-11-27-121425_invoice.md`
+
+Both extractions succeeded (status `SUCCESS`, best score 0.9). If you only need one, either pair is fine — they're the same invoice. Want me to open the markdown text for you?

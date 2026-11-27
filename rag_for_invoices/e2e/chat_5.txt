@@ -1,0 +1,6 @@
+The Acme Corporation invoice billed to Another Company Inc. is:
+
+- **Invoice number:** INV-2026-0465
+- **Total:** $4,475.63
+
+(Invoice date: 2026-11-21, due 2026-12-20, subtotal $4,125.00 + 8.5% tax of $811.75.)

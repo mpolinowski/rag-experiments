@@ -1,0 +1,10 @@
+I found it. Scanning all 15 stored invoices, only one has a total above 100,000:
+
+**Invoice INV-2026-0576** (row 7) — total **$142,016.88**
+- Invoice date: 2026-11-21
+- Billed by: Chie Yuan Inc. (144 Queens Road, Hongkong, Central Zone)
+- **Customer (bill-to): Murphy King**
+
+A note on that customer field: the stored record has the *name* field as "Murphy King" and the *address* field as "Chie Yuan Inc." — which is the reverse of the usual layout (and the raw text reads "bill chile yard inc … attn murphy king"). So the customer is most likely **Chie Yuan Inc.**, with **Murphy King** as the contact person. I'm reporting both exactly as stored rather than guessing which is which.
+
+Every other invoice in the store totals between $4,475.63 and $43,806.88, so this is the only one over one hundred thousand.
