@@ -158,12 +158,23 @@ def test_prompt_resolves_from_langfuse_with_the_production_label(install_client)
     assert client.calls == [("system", "text", "production")]
 
 
-def test_prompt_label_env_var_overrides_production(monkeypatch, install_client) -> None:
+def test_prompt_label_env_var_never_steers_the_run_label(monkeypatch, install_client) -> None:
+    """Regression (reviewed bug): the removed ``LANGFUSE_PROMPT_LABEL`` env
+    var used to re-resolve the ``production`` draw through the environment,
+    so a stray shell value silently corrupted A/B results. The run's label
+    now comes from ``lf.run_scope()`` ALONE: a production run must issue
+    exactly the ``production`` label, no matter what the legacy var says."""
     monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "staging")
-    client = install_client(_FakeClient(prompts={"p": "staging text"}))
+    client = install_client(
+        _FakeClient(prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}})
+    )
 
-    assert lf.prompt_text("p", "local") == "staging text"
-    assert client.calls == [("p", "text", "staging")]
+    with lf.run_scope("production"):
+        assert lf.prompt_text("p", "local") == "PROD TEXT"
+
+    # The env var did not leak in: exactly one lookup, with the run's label.
+    assert client.calls == [("p", "text", "production")]
+    assert not hasattr(lf, "prompt_label")
 
 
 def test_empty_prompt_from_langfuse_falls_back(install_client) -> None:

@@ -31,11 +31,14 @@ Configuration (environment / ``.env`` — all optional):
     LANGFUSE_PUBLIC_KEY             e.g. pk-lf-...
     LANGFUSE_SECRET_KEY             e.g. sk-lf-...
     LANGFUSE_TRACING_ENVIRONMENT    development / staging / production
-    LANGFUSE_PROMPT_LABEL           which registry label to resolve
-                                    (default: "production")
     LANGFUSE_AB_RATIO               fraction of runs that may get the
                                     "staging" variants (default 0.5;
                                     0.0 disables A/B)
+
+There is deliberately NO env var for pinning the registry label: the run's
+label comes from :func:`run_scope` alone. An env override that re-resolved
+the "production" draw to something else would silently corrupt A/B results
+(reviewed-and-rejected behavior).
 
 In-process caches bound the damage of an unreachable server: a successful
 fetch is served from memory, and a failed lookup is not retried for
@@ -61,9 +64,6 @@ logger = logging.getLogger(__name__)
 TRACE_NAME = "RAG for Invoices Agent"
 TRACE_TAGS = ("rag-for-invoices", "langgraph")
 
-DEFAULT_PROMPT_LABEL = "production"
-_PROMPT_LABEL_ENV = "LANGFUSE_PROMPT_LABEL"
-
 # A/B: fraction of runs that may be served the "staging" variants.
 DEFAULT_AB_RATIO = 0.5
 _AB_RATIO_ENV = "LANGFUSE_AB_RATIO"
@@ -86,14 +86,6 @@ _client: Any = None
 _client_failed = False
 _success: dict[tuple[str, str], tuple[float, str, dict[str, Any]]] = {}  # (name, label) -> (mono time, text, config)
 _failure: dict[tuple[str, str], float] = {}              # (name, label) -> last failed lookup
-
-
-def prompt_label() -> str:
-    """The registry label to resolve (default ``production``)."""
-    return (
-        os.environ.get(_PROMPT_LABEL_ENV, DEFAULT_PROMPT_LABEL).strip()
-        or DEFAULT_PROMPT_LABEL
-    )
 
 
 def is_configured() -> bool:
@@ -214,9 +206,7 @@ def _prompt_with_label(name: str, label: str) -> tuple[str, dict[str, Any]] | No
         return None
 
     try:
-        prompt = _get_client().get_prompt(
-            name=name, type="text", label=prompt_label() if label == "production" else label
-        )
+        prompt = _get_client().get_prompt(name=name, type="text", label=label)
         text = prompt.compile()
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Langfuse prompt compiled to an empty string")
@@ -339,13 +329,11 @@ def reset() -> None:
 
 __all__ = [
     "DEFAULT_AB_RATIO",
-    "DEFAULT_PROMPT_LABEL",
     "TRACE_NAME",
     "TRACE_TAGS",
     "ab_ratio",
     "flush",
     "is_configured",
-    "prompt_label",
     "prompt_text",
     "prompt_text_with_config",
     "reset",

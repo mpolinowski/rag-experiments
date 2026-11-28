@@ -14,12 +14,14 @@ worked around it). All we need anyway is ``list_tools`` + ``call_tool``.
 ``build_tool`` works sync and async: the coroutine runs in its own in
 process session per call (handshake is free in-process), and the sync
 ``func`` path uses ``asyncio.run`` — safe for the LangGraph worker-thread
-invocation that has no running event loop.
+invocation that has no running event loop. If a loop IS running, the sync
+path raises a clear RuntimeError pointing at the async path instead of
+dying with asyncio's bare error (``_run``).
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import pydantic
 from fastmcp import FastMCP
@@ -112,10 +114,11 @@ def _build_tool(tool_def: Any, mcp: FastMCP) -> StructuredTool:
 
     def func(**kwargs: Any) -> Any:
         # Sync entrypoint: LangGraph invokes sync tools from worker threads
-        # that have no running event loop, so asyncio.run is safe here.
-        import asyncio
-
-        return asyncio.run(_invoke(**kwargs))
+        # that have no running event loop, so asyncio.run is safe there.
+        # From inside a running loop the raw call would die with a bare
+        # "RuntimeError: asyncio.run() cannot be called from a running
+        # event loop" — _run names the tool and points at the coroutine.
+        return _run(lambda: _invoke(**kwargs), f"tool {name!r}")
 
     return StructuredTool(
         name=name,
@@ -126,11 +129,30 @@ def _build_tool(tool_def: Any, mcp: FastMCP) -> StructuredTool:
     )
 
 
-def build_tools(mcp: FastMCP) -> list[StructuredTool]:
-    """Bind every tool the server exposes to a LangChain StructuredTool."""
+def _run(factory: Callable[[], Any], context: str) -> Any:
+    """Run a coroutine factory in a fresh event loop — or fail loud.
+
+    ``asyncio.run`` is only legal when no loop is running (the LangGraph
+    worker-thread case both call sites rely on). If a loop IS running,
+    ``asyncio.run`` raises a bare RuntimeError with no hint that an async
+    path exists — so we raise a message that names what happened and where
+    to go instead.
+    """
     import asyncio
 
-    tool_defs = asyncio.run(_list(mcp))
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(factory())
+    raise RuntimeError(
+        f"sync call from inside a running event loop ({context}) — "
+        "await the async path (the tool's coroutine) instead"
+    ) from None
+
+
+def build_tools(mcp: FastMCP) -> list[StructuredTool]:
+    """Bind every tool the server exposes to a LangChain StructuredTool."""
+    tool_defs = _run(lambda: _list(mcp), "build_tools")
 
     return [_build_tool(tool_def, mcp) for tool_def in tool_defs]
 
@@ -140,4 +162,4 @@ async def _list(mcp: FastMCP) -> list[Any]:
         return await client.list_tools()
 
 
-__all__ = ["_py_type", "_schema_to_model", "_build_tool", "build_tools"]
+__all__ = ["_py_type", "_schema_to_model", "_build_tool", "_run", "build_tools"]

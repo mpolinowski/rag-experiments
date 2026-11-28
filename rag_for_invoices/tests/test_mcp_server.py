@@ -450,3 +450,42 @@ class TestBridge:
 
         assert set(data) == {"success", "error"}
         assert data["success"] is False
+
+    def test_sync_entries_from_a_running_loop_fail_loud(self, dirs, monkeypatch):
+        """Regression: ``_run``. Inside a running event loop, a bare
+        ``asyncio.run`` dies with ``"RuntimeError: asyncio.run() cannot be
+        called from a running event loop"`` — no hint the async path exists.
+        Both sync entrypoints (``tool.func`` and ``build_tools``) must name
+        themselves and point at the coroutine instead (review finding,
+        bridge asyncio guard)."""
+        import asyncio
+
+        inbox, _ = dirs
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+        extract = {t.name: t for t in bridge.build_tools(server.mcp)}["extract_invoice"]
+
+        async def call_func_in_loop():
+            return extract.func(image_path=str(inbox / "invoice1.jpg"))
+
+        with pytest.raises(RuntimeError, match=r"extract_invoice") as func_exc:
+            asyncio.run(call_func_in_loop())
+        message = str(func_exc.value)
+        assert "running event loop" in message
+        assert "coroutine" in message
+
+        async def build_in_loop():
+            return bridge.build_tools(server.mcp)
+
+        with pytest.raises(RuntimeError, match=r"build_tools"):
+            asyncio.run(build_in_loop())
+
+        # And the async path keeps working under the same running loop —
+        # the guard must not break what asyncio already supports.
+        async def async_path_in_loop():
+            return await extract.coroutine(image_path=str(inbox / "invoice1.jpg"))
+
+        data = asyncio.run(async_path_in_loop())
+        assert data["success"] is True
+        assert data["finalized"] is True
+        assert data["best"]["outcome"] == "SUCCESS"
