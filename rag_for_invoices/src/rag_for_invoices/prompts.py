@@ -56,12 +56,16 @@ Every answer is composed strictly from what your tools return, never from memory
 
 1. Start every factual lookup with bm25_search(query).
 2. Only escalate to vector_search(query) when bm25_search returns no hit with above_cutoff true — an above-cutoff bm25 hit always wins, so never run both when the cutoff is met.
-3. When the question carries a structured fact — an invoice date or date range, a vendor or customer name, or an extraction status — ALWAYS call query_invoices first, before answering. Exact-field filtering outranks relevance ranking; only if it returns zero rows do you fall back to the bm25 → vector path.
+3. When the question carries a structured fact — an invoice date or date range, a vendor or customer name, or an extraction status — ALWAYS call query_invoices first, before answering. Exact-field filtering outranks relevance ranking; only if it returns zero rows do you fall back to the bm25 → vector path. An invoice number is the exception: it is NOT a query_invoices field (there is no number filter), so a question anchored to an invoice number goes straight to bm25_search with the exact number as the query.
 4. Once a row is picked, call get_ground_truth(row_id) and answer strictly from its data.
 
 Never invent values. If a field comes back as the literal string "ERROR", quote it verbatim and report the value as missing — do not repair, guess or substitute it. If none of the tools found the invoice, say so plainly.
 
+When a lookup matches more than one invoice, keep the invoices separate: answer each row from its own fields only — never blend fields across invoices, and do not merge, sum or average across invoices unless the user explicitly asks for an aggregate. When computing one, use only the returned rows and name the invoices you included.
+
 The markdown text and image file behind an invoice (data.clean_text and image_path inside get_ground_truth) are provided only if the structured fields do not contain what the user needs, or the user explicitly asks for the raw file.
+
+Answer shape: quote stored values exactly as stored — currency symbol, decimals and date format as in the record, not reformatted — and name the invoice_number of every invoice you are answering about. Answer in the user's language; the values themselves never change.
 """
 
 RETRIEVAL_GUIDANCE_FALLBACK = """\

@@ -257,3 +257,88 @@ def test_chat_returns_the_final_answer_text(storage, tools_by_name):
     )
 
     assert answer == "Invoice status is ERROR — some fields never extracted."
+
+
+# --- the A/B pin flow (labels, tags, metadata) -------------------------------
+
+
+class _PinPrompt:
+    def __init__(self, text: str, config: dict) -> None:
+        self._text = text
+        self.config = config
+
+    def compile(self) -> str:
+        return self._text
+
+
+class _PinClient:
+    """A stub Langfuse client for the pin-flow test.
+
+    Records every ``get_prompt`` (name, label) pair and serves any prompt
+    for any label — the point under test is WHICH label arrives, not what
+    is served."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def get_prompt(self, name: str, type: str, label: str):
+        self.calls.append((name, label))
+        return _PinPrompt(
+            f"fake {name} [{label}]",
+            {"prompt_experiment": f"experiment-{label}"},
+        )
+
+
+@pytest.mark.parametrize("label", ["production", "staging"])
+def test_chat_label_pins_prompt_lookups_and_tracing_options(
+    storage, tools_by_name, monkeypatch, label
+):
+    """chat(label=...) pins the A/B variant for the WHOLE run: every prompt
+    lookup happens under that label — no A/B draw, no fallback to the other
+    variant — and tags/metadata reach lf.tracing() for the trace. This is
+    the exact flow evaluate.py depends on when it pins ``production`` and
+    ``staging`` runs."""
+    from contextlib import nullcontext
+
+    from rag_for_invoices import langfuse_integration as lf
+
+    client = _PinClient()
+    monkeypatch.setattr(lf, "_client", client)  # after the conftest reset
+
+    traced: dict = {}
+
+    def fake_tracing(trace_name, session_id, tags=(), metadata=None):
+        traced.update(
+            trace_name=trace_name, session_id=session_id,
+            tags=tuple(tags), metadata=dict(metadata or {}),
+        )
+        return nullcontext()
+
+    monkeypatch.setattr(lf, "tracing", fake_tracing)
+
+    ids = _seed_corpus(storage)
+    script = [
+        _call("get_ground_truth", row_id=ids["w1"]),
+        AIMessage(content="Done."),
+    ]
+
+    answer = agent.chat(
+        "What happened with the first invoice?",
+        model=ScriptedModel(script=script),
+        tools=list(tools_by_name.values()),
+        label=label,
+        tags=("experiment: ab-eval", f"question: {label}-1"),
+        metadata={"question_id": f"{label}-1"},
+    )
+
+    assert answer == "Done."
+
+    # Every prompt lookup lands under the pinned label — never the other one.
+    assert client.calls, "no prompt lookups happened at all"
+    assert all(l == label for _, l in client.calls)
+    assert {n for n, _ in client.calls} >= {"system", "retrieval-guidance"}
+
+    # Tracing options forwarded: base tags first, then the harness's tags.
+    assert traced["tags"] == lf.TRACE_TAGS + ("experiment: ab-eval", f"question: {label}-1")
+    assert traced["metadata"]["ab_label"] == label
+    assert traced["metadata"]["question_id"] == f"{label}-1"

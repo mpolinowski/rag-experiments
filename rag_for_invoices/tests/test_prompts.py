@@ -74,6 +74,14 @@ def test_system_fallback_pins_the_retrieval_contract():
     # raw file / markdown only when explicitly asked
     assert "explicitly asks for the raw file" in text
     assert "image_path" in text and "clean_text" in text
+    # invoice number is a bm25 token, not a query_invoices filter (there is none)
+    assert "invoice number" in text
+    # multiple matching invoices never get blended or merged silently
+    assert "never blend fields across invoices" in text
+    assert "unless the user explicitly asks for an aggregate" in text
+    # stored values survive verbatim, answers follow the user's language
+    assert "exactly as stored" in text
+    assert "user's language" in text
 
 
 def test_retrieval_guidance_fallback_documents_all_four_tools():

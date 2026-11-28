@@ -88,6 +88,9 @@ def chat(
     tools: Any | None = None,
     cfg: Config | None = None,  # noqa: ARG001 - reserved
     session_id: str | None = None,
+    label: str | None = None,
+    tags: tuple[str, ...] = (),
+    metadata: dict[str, Any] | None = None,
 ) -> str:
     """Ask one question, return the agent's final answer text.
 
@@ -102,8 +105,17 @@ def chat(
     ``lf.run_config()`` attached to the stream config. With Langfuse off
     both wrappers are no-ops and the stream config is ``{}``.
     ``session_id`` (default: a fresh uuid per call) groups chat turns into
-    one Langfuse session; pass a stable id from a conversational CLI."""
-    with lf.run_scope() as label:
+    one Langfuse session; pass a stable id from a conversational CLI.
+
+    ``label`` pins the A/B variant for the whole run (``"staging"`` or
+    ``"production"``); ``None`` (default) lets ``lf.run_scope`` draw one
+    variant per question. ``tags`` are extra Langfuse trace tags appended
+    to the trace's base tags — the A/B harness uses these to mark
+    ``experiment: ab-eval``, the variant and the question id. ``metadata``
+    is extra trace metadata merged over the default A/B/prompt metadata
+    (your keys win on collision); ``None`` (default) sends only the
+    default. All three are no-ops when Langfuse is off."""
+    with lf.run_scope(label) as run_label:
         # build_agent resolves the system prompt INSIDE the run scope —
         # same variant as everything else this run sees.
         agent = build_agent(model=model, tools=tools)
@@ -113,7 +125,8 @@ def chat(
         with lf.tracing(
             lf.TRACE_NAME,
             session_id or uuid.uuid4().hex,
-            metadata=trace_metadata(label),
+            tags=lf.TRACE_TAGS + tags,
+            metadata=trace_metadata(run_label) if metadata is None else {**trace_metadata(run_label), **metadata},
         ):
             for state in agent.stream(
                 {"messages": [{"role": "user", "content": question}]},
