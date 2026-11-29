@@ -55,15 +55,16 @@ into the agent-visible description.
         normal no-match, not an error.
 
     ``run_prompt_test()``
-        A/B comparison of the production vs testing prompt over the gold
-        dataset (``tests/ab_dataset.jsonl``), one pinned run per variant.
-        Refuses to run when any prompt lacks a ``testing`` version in
-        Langfuse (the testing side would silently serve production and the
-        number would be meaningless).
-        Returns ``{"experiment": "ab-test", "production": {"hits", "total",
-        "errors", "results": [{"id", "question", "matched", "answer"}, ...]},
-        "testing": {same shape}}`` — or a failure string (missing prompts,
-        dataset error, run error) instead of an exception.
+        A/B comparison of every prompt variant that exists in Langfuse
+        (production, testing, staging) over the gold dataset, one pinned
+        run per variant. Non-blocking: labels whose four prompts are not
+        all present are reported as ``"N/A"\u200b"`` — never a hard abort.
+        Dataset comes from the Langfuse dataset ``ab-gold-dataset`` when
+        available, otherwise falls back to ``tests/ab_dataset.jsonl``.
+        Returns a dict: ``{"experiment", "dataset_source", "production",
+        "testing", "staging", "tested": [...], "summary"}`` — each variant
+        key is either ``{"hits", "total", "errors", "results"}`` (ran) or
+        ``{"status": "na", "missing_prompts": [...]}`` (not available).
 
 The tools delegate straight to ``ingestion.loop`` — the same entry points the
 CLI and tests drive — with inbox/outbox defaulting to the config-bound dirs.
@@ -380,6 +381,7 @@ def query_invoices(
 #: evaluate.py lives at the project root (a POC outside the package).
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _AB_TEST_EXPERIMENT = "ab-test"
+_DATASET_LANGFUSE_NAME = "ab-gold-dataset"
 _EVALUATE_MODULE: Any | None = None
 
 
@@ -403,67 +405,126 @@ def _evaluate_module() -> Any:
     return _EVALUATE_MODULE
 
 
+def _load_gold_dataset() -> tuple[list[dict[str, Any]], str]:
+    """Load the gold dataset: Langfuse first, local JSONL fallback.
+
+    Returns ``(rows, source)`` where ``source`` identifies which store
+    served the rows (used in the response for transparency).
+    """
+    from . import langfuse_integration
+
+    rows = langfuse_integration.get_dataset_items(_DATASET_LANGFUSE_NAME)
+    if rows is not None:
+        return rows, f"langfuse:{_DATASET_LANGFUSE_NAME}"
+
+    evaluate = _evaluate_module()
+    rows = evaluate.load_dataset(evaluate.DEFAULT_DATASET)
+    return rows, f"local:{evaluate.DEFAULT_DATASET}"
+
+
 @mcp.tool
-def run_prompt_test() -> dict[str, Any] | str:
-    """A/B compare the production and testing prompt versions over the gold
-    dataset (``tests/ab_dataset.jsonl``), one pinned run per variant — no
-    coin flip, no LLM judge, hard-matched scores.
+def run_prompt_test() -> dict[str, Any]:
+    """Run the gold dataset against every prompt variant that exists in Langfuse.
 
-    Takes no arguments.
+    Always runs "production" (degrades to the hardcoded fallbacks if
+    Langfuse is off). Also runs "testing" and "staging" when all four
+    prompts carry those labels; otherwise that variant is reported as
+    ``"N/A"`` with the list of missing prompts — never a hard abort, so
+    the caller always gets a usable response.
 
-    Returns a dict: ``{"experiment": "ab-test", "production": {"hits",
-    "total", "errors", "results": [{"id", "question", "answer", "matched"},
-    ...]}, "testing": {same shape}}`` — per-question and per-variant numbers.
-    When a prompt lacks a ``testing`` version in Langfuse (the testing side
-    would silently serve production and the number would be meaningless), or
-    the dataset or a run fails, returns a failure string —
-    ``"ab-test aborted …"`` — instead of raising.
+    Dataset source: the Langfuse dataset ``ab-gold-dataset`` when it
+    exists and has items, otherwise the local ``tests/ab_dataset.jsonl``
+    fallback.
+
+    Returns a dict with keys:
+      - ``experiment``: ``"ab-test"``
+      - ``dataset_source``: which store served the gold rows
+      - ``production`` / ``testing`` / ``staging``: either
+        ``{"hits", "total", "errors", "results"}`` (ran) or
+        ``{"status": "na", "missing_prompts": [...]}`` (not available)
+      - ``tested``: list of labels that actually ran
+      - ``summary``: one-line human-readable recap
     """
     from . import langfuse_integration
     from .prompts import prompt_names
 
-    # Presence gate: a "testing" run silently falls back to the
-    # production prompt per name, so a testing side without a testing
-    # variant in Langfuse would score production against itself. Refuse
-    # to run that: the number would be meaningless, not interesting.
-    missing = [
-        name
-        for name in prompt_names()
-        if not langfuse_integration.prompt_exists(name, "testing")
-    ]
-    if missing:
-        return (
-            "ab-test aborted: no testing-labeled prompt in Langfuse for: "
-            f"{', '.join(missing)}. Either Langfuse is off/unreachable or the "
-            "testing variants were never created — create them (label each "
-            'a "testing" version) and re-run.'
-        )
-
-    evaluate = _evaluate_module()
+    # Load the dataset (Langfuse first, local fallback).
     try:
-        rows = evaluate.load_dataset(evaluate.DEFAULT_DATASET)
-        runs = {
-            label: evaluate.run_variant(
+        rows, dataset_source = _load_gold_dataset()
+    except Exception as exc:  # noqa: BLE001 — report the failure, never escape it
+        return {
+            "experiment": _AB_TEST_EXPERIMENT,
+            "status": "aborted",
+            "reason": f"dataset: {type(exc).__name__}: {exc}",
+        }
+
+    # Determine which variants to run. Production always runs (the prompt
+    # resolver degrades to the hardcoded fallback when Langfuse is off or
+    # the label is absent, which is a valid production configuration).
+    # Testing and staging must have ALL four prompts present under their
+    # label, or the run would silently fall back to production per name
+    # and the score would be meaningless.
+    names = prompt_names()
+    to_run: set[str] = {"production"}
+    not_tested: dict[str, list[str]] = {}
+
+    for label in ("testing", "staging"):
+        missing = [
+            n for n in names
+            if not langfuse_integration.prompt_exists(n, label)
+        ]
+        if missing:
+            not_tested[label] = missing
+        else:
+            to_run.add(label)
+
+    # Run each enabled variant.
+    evaluate = _evaluate_module()
+    results: dict[str, dict[str, Any]] = {}
+    for label in ("production", "testing", "staging"):
+        if label not in to_run:
+            continue
+        try:
+            res, errs = evaluate.run_variant(
                 label, rows, None, experiment=_AB_TEST_EXPERIMENT
             )
-            for label in ("production", "testing")
-        }
-    except evaluate.UsageError as exc:
-        return f"ab-test aborted (dataset): {exc}"
-    except Exception as exc:  # noqa: BLE001 — report the failure, never escape it
-        return f"ab-test aborted ({type(exc).__name__}): {exc}"
+            results[label] = {
+                "hits": sum(1 for r in res if r["matched"]),
+                "total": len(res),
+                "errors": list(errs),
+                "results": res,
+            }
+        except Exception as exc:  # noqa: BLE001 — report the failure, never escape it
+            results[label] = {
+                "status": "error",
+                "reason": f"{type(exc).__name__}: {exc}",
+            }
 
-    def _summary(label: str) -> dict[str, Any]:
-        results, errors = runs[label]
-        return {
-            "hits": sum(1 for r in results if r["matched"]),
-            "total": len(results),
-            "errors": list(errors),
-            "results": results,
-        }
-
-    return {
+    # Build the response: all three keys always present.
+    response: dict[str, Any] = {
         "experiment": _AB_TEST_EXPERIMENT,
-        "production": _summary("production"),
-        "testing": _summary("testing"),
+        "dataset_source": dataset_source,
     }
+    for label in ("production", "testing", "staging"):
+        if label in results:
+            response[label] = results[label]
+        elif label in not_tested:
+            response[label] = {
+                "status": "na",
+                "missing_prompts": not_tested[label],
+            }
+        else:
+            response[label] = {"status": "na", "reason": "not run"}
+
+    tested = [l for l in ("production", "testing", "staging") if l in results]
+    response["tested"] = tested
+
+    if not_tested:
+        parts = [f"{l} (missing: {', '.join(not_tested[l])})" for l in not_tested]
+        response["summary"] = (
+            f"Tested: {', '.join(tested)}. Not tested: {'; '.join(parts)}."
+        )
+    else:
+        response["summary"] = f"All 3 variants tested: {', '.join(tested)}."
+
+    return response

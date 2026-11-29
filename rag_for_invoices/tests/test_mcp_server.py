@@ -223,8 +223,8 @@ class TestToolSurface:
         # The agent must see the success AND failure shapes of the ab-test.
         prompt_tool = by_name["run_prompt_test"]
         assert "Returns" in prompt_tool.description
-        assert "failure string" in prompt_tool.description
-        assert 'ab-test' in prompt_tool.description
+        assert "ab-test" in prompt_tool.description
+        assert "staging" in prompt_tool.description
         assert "image_path" in by_name["extract_invoice"].description
         # The agent must know the knobs exist — they drive the retry path.
         assert "hint" in by_name["extract_invoice"].description
@@ -568,18 +568,18 @@ def evaluate_mod():
 
 
 class TestRunPromptTest:
-    def test_success_report_carries_per_question_and_per_variant_numbers(
-        self, monkeypatch, evaluate_mod
-    ):
+    # -- all-three happy path (real harness) ---------------------------------
+
+    def test_all_three_variants_run_when_all_present(self, monkeypatch, evaluate_mod):
+        """All 3 labels present → 3-way run, every key in the response dict."""
         chat = _FakeChat()
         monkeypatch.setattr(agent, "chat", chat.chat)
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate_mod)
 
-        def exists(name: str, label: str) -> bool:
-            assert label == "testing"
-            return True
-
-        monkeypatch.setattr(langfuse_integration, "prompt_exists", exists)
+        # No staging prompts in the test env → mock them all as present.
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        # No Langfuse dataset → fall back to local JSONL.
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
 
         data = _call("run_prompt_test")
 
@@ -588,7 +588,11 @@ class TestRunPromptTest:
         assert rows, "gold dataset is expected to be non-empty"
 
         assert data["experiment"] == "ab-test"
-        for label in ("production", "testing"):
+        assert data["dataset_source"].startswith("local:")
+        assert data["tested"] == ["production", "testing", "staging"]
+        assert "3 variants" in data["summary"]
+
+        for label in ("production", "testing", "staging"):
             block = data[label]
             assert block["total"] == len(rows)
             assert [r["id"] for r in block["results"]] == ids
@@ -598,14 +602,14 @@ class TestRunPromptTest:
             assert block["hits"] == expected_hits
             assert block["errors"] == []
             for r in block["results"]:
-                assert r["matched"] in (True, False)
                 assert r["answer"] == f"canned-{label}"
                 assert r["question"]
-                assert r["id"] in ids
 
-        # Production runs first, each variant pinned, every question asked.
+        # Production first, then testing, then staging — each variant pinned.
         assert [c["label"] for c in chat.calls] == (
-            ["production"] * len(rows) + ["testing"] * len(rows)
+            ["production"] * len(rows)
+            + ["testing"] * len(rows)
+            + ["staging"] * len(rows)
         )
         qid_by_question = {r["question"]: r["id"] for r in rows}
         for c in chat.calls:
@@ -618,43 +622,129 @@ class TestRunPromptTest:
             )
             assert c["metadata"] == {"experiment": "ab-test", "question_id": qid}
 
-    def test_missing_testing_prompt_aborts_before_any_run(self, monkeypatch):
+    # -- N/A paths -------------------------------------------------------------
+
+    def test_missing_testing_prompt_reports_na_and_still_runs_others(self, monkeypatch):
+        """testing missing → testing is N/A; production + staging still run."""
         evaluate = _FakeEvaluate()
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
 
+        # extraction-md lacks a "testing" label; everything else is present.
         def exists(name: str, label: str) -> bool:
-            assert label == "testing"
-            return name != "extraction-md"
+            if label == "testing":
+                return name != "extraction-md"
+            return True  # staging: all present
 
         monkeypatch.setattr(langfuse_integration, "prompt_exists", exists)
 
         result = _call("run_prompt_test")
 
-        assert isinstance(result, str)
-        assert "ab-test aborted" in result
-        assert "extraction-md" in result
-        assert "system" not in result
-        assert evaluate.loads == 0 and evaluate.runs == 0
+        assert isinstance(result, dict)
+        assert result["experiment"] == "ab-test"
+        assert result["tested"] == ["production", "staging"]
+        assert result["testing"]["status"] == "na"
+        assert "extraction-md" in result["testing"]["missing_prompts"]
+        assert "system" not in result["testing"]["missing_prompts"]
+        # production and staging actually ran (run_variant was called twice).
+        assert evaluate.runs == 2
 
-    def test_dataset_usage_error_comes_back_as_a_failure_string(self, monkeypatch):
-        evaluate = _FakeEvaluate(usage_error="dataset has no questions")
+    def test_missing_staging_prompt_reports_na_and_still_runs_others(self, monkeypatch):
+        """staging missing → staging is N/A; production + testing still run."""
+        evaluate = _FakeEvaluate()
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+
+        def exists(name: str, label: str) -> bool:
+            if label == "staging":
+                return name != "system"
+            return True  # testing: all present
+
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", exists)
+
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, dict)
+        assert result["tested"] == ["production", "testing"]
+        assert result["staging"]["status"] == "na"
+        assert "system" in result["staging"]["missing_prompts"]
+        assert evaluate.runs == 2
+
+    def test_both_testing_and_staging_missing_only_production_runs(self, monkeypatch):
+        """Both testing and staging absent → only production runs, both N/A."""
+        evaluate = _FakeEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+
+        # No experimental labels exist at all (Langfuse off, or never published).
+        monkeypatch.setattr(
+            langfuse_integration, "prompt_exists",
+            lambda n, l: l == "production",
+        )
+
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, dict)
+        assert result["tested"] == ["production"]
+        assert result["testing"]["status"] == "na"
+        assert result["staging"]["status"] == "na"
+        # All four prompts are missing for both labels.
+        assert len(result["testing"]["missing_prompts"]) == 4
+        assert len(result["staging"]["missing_prompts"]) == 4
+        assert evaluate.runs == 1  # only production ran
+
+    # -- dataset source --------------------------------------------------------
+
+    def test_dataset_from_langfuse_when_available(self, monkeypatch):
+        """get_dataset_items returns rows → those are used, local is skipped."""
+        evaluate = _FakeEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+
+        lf_rows = [{"id": "lf-1", "question": "Q?", "match": {"any": ["A"]}}]
+        monkeypatch.setattr(
+            langfuse_integration, "get_dataset_items",
+            lambda name: lf_rows if name == server._DATASET_LANGFUSE_NAME else None,
+        )
         monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
 
         result = _call("run_prompt_test")
 
-        assert isinstance(result, str)
-        assert "ab-test aborted (dataset)" in result
-        assert "no questions" in result
-        assert evaluate.loads == 1 and evaluate.runs == 0
+        assert isinstance(result, dict)
+        assert result["dataset_source"] == f"langfuse:{server._DATASET_LANGFUSE_NAME}"
+        # The local load_dataset was NOT called (no fallback needed).
+        assert evaluate.loads == 0
 
-    def test_runtime_failure_during_run_comes_back_as_a_string(self, monkeypatch):
+    def test_dataset_falls_back_to_local_when_langfuse_empty(self, monkeypatch):
+        """get_dataset_items returns None → local JSONL is used."""
         evaluate = _FakeEvaluate()
-        def load(path):
-            evaluate.loads += 1
-            return [{"id": "q1", "question": "Q?"}]
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
 
-        evaluate.load_dataset = load
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, dict)
+        assert result["dataset_source"].startswith("local:")
+        assert evaluate.loads == 1
+
+    def test_dataset_error_returns_aborted_dict(self, monkeypatch):
+        """Both Langfuse and local dataset fail → aborted dict, not a string."""
+        evaluate = _FakeEvaluate(usage_error="dataset has no questions")
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, dict)
+        assert result["status"] == "aborted"
+        assert "no questions" in result["reason"]
+
+    # -- runtime failure -------------------------------------------------------
+
+    def test_run_variant_error_returns_error_dict(self, monkeypatch):
+        """run_variant raises → per-variant error dict, not a string."""
+        evaluate = _FakeEvaluate()
 
         def boom(label, rows, limit, experiment="ab-eval"):
             evaluate.runs += 1
@@ -662,11 +752,13 @@ class TestRunPromptTest:
 
         evaluate.run_variant = boom
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
         monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
 
         result = _call("run_prompt_test")
 
-        assert isinstance(result, str)
-        assert "ab-test aborted (RuntimeError)" in result
-        assert "ollama exploded" in result
-        assert evaluate.loads == 1 and evaluate.runs == 1
+        assert isinstance(result, dict)
+        assert result["tested"] == ["production", "testing", "staging"]
+        for label in ("production", "testing", "staging"):
+            assert result[label]["status"] == "error"
+            assert "ollama exploded" in result[label]["reason"]

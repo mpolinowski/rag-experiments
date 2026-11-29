@@ -219,30 +219,43 @@ def print_report(label: str, results: list[dict[str, Any]]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="A/B evaluation: pin production/testing prompts, ask gold questions, hard-match the answers.",
+        description="A/B evaluation: pin production/testing/staging prompts, ask gold questions, hard-match the answers.",
     )
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET, help="gold dataset (JSONL)")
+    parser.add_argument(
+        "--langfuse-dataset",
+        default=None,
+        help="name of a Langfuse dataset to try first (falls back to --dataset)",
+    )
     parser.add_argument("--limit", type=int, default=None, help="only ask the first N questions")
     parser.add_argument(
         "--order",
         default="production,testing",
-        help="comma-separated variant order, e.g. 'testing,production' (default: production,testing)",
+        help="comma-separated variant order, e.g. 'testing,production,production' (default: production,testing)",
     )
     args = parser.parse_args(argv)
 
-    try:
-        rows = load_dataset(args.dataset)
-    except UsageError as exc:
-        print(f"usage error: {exc}", file=sys.stderr)
-        return 2
+    # Load dataset: Langfuse first if --langfuse-dataset is given.
+    rows: list[dict[str, Any]] | None = None
+    if args.langfuse_dataset:
+        from rag_for_invoices import langfuse_integration
+        rows = langfuse_integration.get_dataset_items(args.langfuse_dataset)
+
+    if rows is None:
+        try:
+            rows = load_dataset(args.dataset)
+        except UsageError as exc:
+            print(f"usage error: {exc}", file=sys.stderr)
+            return 2
     if args.limit is not None and args.limit < 1:
         print("usage error: --limit must be >= 1", file=sys.stderr)
         return 2
     order = [v.strip() for v in args.order.split(",") if v.strip()]
-    if sorted(order) != ["production", "testing"]:
+    valid_labels = {"production", "testing", "staging"}
+    if len(order) != len(set(order)) or not set(order) <= valid_labels or "production" not in order:
         print(
-            f"usage error: --order must name production and testing exactly once "
-            f"(got: {args.order!r})",
+            f"usage error: --order needs 'production' plus any of testing/staging "
+            f"(no duplicates) (got: {args.order!r})",
             file=sys.stderr,
         )
         return 2
@@ -256,29 +269,30 @@ def main(argv: list[str] | None = None) -> int:
     print(f"A/B evaluation — {len(rows)} gold question(s), order: {', '.join(order)}")
     for label in order:
         print()
-        print(f"== {label} ==")
+        print(f"== {label} ==".ljust(30))
         results, errors = reports[label]
         print_report(label, results)
         for msg in errors:
             print(f"  !! {msg}")
 
+    # Verdict: compare all variants against production.
     prod_hits = sum(1 for r in reports["production"][0] if r["matched"])
-    test_hits = sum(1 for r in reports["testing"][0] if r["matched"])
     print()
     print("Verdict:")
-    if test_hits > prod_hits:
-        print(
-            f"  testing {test_hits} > production {prod_hits}: testing looks better — "
-            "re-run with --order testing,production (perturbed order) before shipping."
-        )
-    elif test_hits == prod_hits:
-        print(f"  testing {test_hits} = production {prod_hits}: keep production.")
-    else:
-        print(
-            f"  testing {test_hits} < production {prod_hits}: testing is worse — "
-            "keep production and inspect the tagged traces in Langfuse "
-            "(experiment: ab-eval, variant: testing)."
-        )
+    for label in order:
+        if label == "production":
+            continue
+        hits = sum(1 for r in reports[label][0] if r["matched"])
+        if hits > prod_hits:
+            print(f"  {label} {hits} > production {prod_hits}: looks better — re-run before shipping.")
+        elif hits == prod_hits:
+            print(f"  {label} {hits} = production {prod_hits}: keep production.")
+        else:
+            print(
+                f"  {label} {hits} < production {prod_hits}: worse — "
+                f"keep production and inspect the tagged traces in Langfuse "
+                f"(experiment: ab-eval, variant: {label})."
+            )
 
     failed = sum(len(errs) for _, errs in reports.values())
     return 1 if failed else 0

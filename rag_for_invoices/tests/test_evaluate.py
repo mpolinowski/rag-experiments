@@ -225,7 +225,8 @@ class TestMain:
         out = capsys.readouterr().out
         assert rc == 0
         assert "testing 2 > production 0" in out
-        assert "--order testing,production" in out
+        assert "looks better" in out
+        assert "re-run before shipping" in out
 
     def test_testing_worse_tells_the_user_to_inspect_the_traces(
         self, evaluate_mod, capsys, monkeypatch, sample_dataset

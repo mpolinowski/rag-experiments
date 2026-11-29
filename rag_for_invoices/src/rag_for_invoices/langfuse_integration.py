@@ -157,12 +157,13 @@ def run_scope(label: str | None = None) -> Iterator[str]:
     With ``label=None`` (the normal path) the variant is drawn ONCE per run:
     with probability :func:`ab_ratio` the whole run is served ``testing``
     variants, otherwise ``production``. One draw per run keeps every prompt
-    of a turn on the SAME variant. An explicit ``"testing"`` /
-    ``"production"`` short-circuits the draw (tests, forced variants).
+    of a turn on the SAME variant. An explicit ``"testing"``,
+    ``"staging"``, or ``"production"`` short-circuits the draw (tests,
+    forced variants).
 
     Yields the variant that was chosen.
     """
-    if label not in ("testing", "production"):
+    if label not in ("production", "testing", "staging"):
         label = "testing" if random.random() < ab_ratio() else "production"
     token = _run_label.set(label)
     try:
@@ -172,15 +173,16 @@ def run_scope(label: str | None = None) -> Iterator[str]:
 
 
 def _labels_for_run() -> tuple[str, ...]:
-    """This run's label first; a testing run degrades to production per name.
+    """This run's label first; experimental labels degrade to production per name.
 
-    This is the "testing exists -> A/B, otherwise -> production" rule: a
-    testing run tries the testing variant first and only falls through to
-    production when that specific name has no testing version (or Langfuse
-    is unreachable).
+    This is the "variant exists -> use it, otherwise -> production" rule:
+    an experimental run (``testing`` or ``staging``) tries its own label
+    first and only falls through to production when that specific name has
+    no version under the experimental label (or Langfuse is unreachable).
     """
-    if _run_label.get() == "testing":
-        return ("testing", "production")
+    label = _run_label.get()
+    if label in ("testing", "staging"):
+        return (label, "production")
     return ("production",)
 
 
@@ -271,6 +273,62 @@ def prompt_exists(name: str, label: str) -> bool:
     return prompt is not None
 
 
+def get_dataset_items(name: str) -> list[dict[str, Any]] | None:
+    """Fetch a named dataset from Langfuse, mapped to gold-row format.
+
+    Returns a list of ``{"id", "question", "match"}`` dicts (the same shape
+    as the local ``ab_dataset.jsonl`` rows), or ``None`` when the dataset
+    doesn't exist, is empty, or Langfuse is unreachable. Never raises.
+
+    Expected Langfuse item shape:
+        input:         {"id": "...", "question": "..."}   (or a plain question string)
+        expected_output: {"match": {"any": [...]}}        (or a bare match dict)
+    """
+    client = _get_client()
+    if client is None:
+        return None
+    try:
+        deadline = time.monotonic() + 5
+        dataset = client.get_dataset(name=name)
+    except Exception:  # noqa: BLE001 - fail soft
+        logger.debug("get_dataset_items(%s) failed", name, exc_info=True)
+        return None
+    if dataset is None:
+        return None
+    data = getattr(dataset, "data", None)
+    if not data:
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for item in data:
+        row_input = getattr(item, "input", None)
+        expected = getattr(item, "expected_output", None)
+
+        # Parse input: dict with id+question, or a plain question string.
+        if isinstance(row_input, dict):
+            row_id = str(row_input.get("id") or getattr(item, "id", "") or f"item-{len(rows)}")
+            question = str(row_input.get("question", "")).strip()
+        elif isinstance(row_input, str) and row_input.strip():
+            row_id = str(getattr(item, "id", "") or f"item-{len(rows)}")
+            question = row_input.strip()
+        else:
+            continue  # skip malformed items
+
+        # Parse expected_output: {"match": {...}} or a bare match dict.
+        if isinstance(expected, dict) and "match" in expected:
+            match = expected["match"]
+        elif isinstance(expected, dict) and ("any" in expected or "all" in expected):
+            match = expected
+        else:
+            continue  # skip items with no usable match spec
+
+        if not question:
+            continue
+        rows.append({"id": row_id, "question": question, "match": match})
+
+    return rows if rows else None
+
+
 # --------------------------------------------------------------------------- #
 # Tracing                                                                      #
 # --------------------------------------------------------------------------- #
@@ -351,6 +409,7 @@ __all__ = [
     "TRACE_TAGS",
     "ab_ratio",
     "flush",
+    "get_dataset_items",
     "is_configured",
     "prompt_exists",
     "prompt_text",
