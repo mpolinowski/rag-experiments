@@ -4,13 +4,13 @@
 Runs the chat agent with the SAME gold question against both Langfuse
 prompt variants — pinned, no coin flip — and scores the answers with
 hard-match gold strings (no LLM judge, no fuzz). The point is to decide
-"ship staging or keep production" with a repeatable, offline-checkable
+"ship testing or keep production" with a repeatable, offline-checkable
 number instead of eyeballing traces.
 
 Usage:
-    python evaluate.py                     # production first, then staging
+    python evaluate.py                     # production first, then testing
     python evaluate.py --limit 3           # smoke run: first 3 questions
-    python evaluate.py --order staging,production   # perturbed order
+    python evaluate.py --order testing,production   # perturbed order
 
 The gold dataset lives in ``tests/ab_dataset.jsonl`` (one JSON object per
 line: ``id``, ``question``, and a ``match`` spec). Match semantics:
@@ -35,6 +35,7 @@ be read straight back from the dashboard.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import re
 import sys
@@ -134,14 +135,31 @@ def score_question(row: dict[str, Any], answer: str) -> bool:
 # --- variant runs (lazy agent import: --help and dataset checks stay light) -
 
 
-def run_variant(label: str, rows: list[dict[str, Any]], limit: int | None) -> tuple[list[dict[str, Any]], list[str]]:
+def run_variant(
+    label: str,
+    rows: list[dict[str, Any]],
+    limit: int | None,
+    experiment: str = "ab-eval",
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Ask every (up to ``limit``) gold question with the run pinned to
     ``label``. Returns (results, errors); errors are per-question
     exception messages — the run continues, the failing question counts
-    against the variant, and they surface in the report and stderr."""
-    from rag_for_invoices import agent  # lazy: heavy graph imports
+    against the variant, and they surface in the report and stderr.
 
-    session = f"ab-eval-{label}-{uuid.uuid4().hex[:8]}"
+    ``experiment`` names the trace tag / metadata axis
+    (``experiment: <name>``); the CLI harness runs ``"ab-eval"`` and the
+    MCP prompt-eval tool runs ``"ab-test"`` so the two kinds of runs stay
+    separable in Langfuse."""
+    from rag_for_invoices import agent  # lazy: heavy graph imports
+    from rag_for_invoices.config import load_config
+
+    # Disable guardrails for the A/B run: the measurement should reflect
+    # prompt quality, not an extra NeMo judge call on every gold question.
+    # In production (agent.chat called from chat.py / server.py) the guardrails
+    # are always active — this override is scoped to the evaluation harness.
+    rails_off_cfg = dataclasses.replace(load_config(), rails_enabled=False)
+
+    session = f"{experiment}-{label}-{uuid.uuid4().hex[:8]}"
     selected = rows if limit is None else rows[: max(limit, 0)]
     results: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -153,11 +171,12 @@ def run_variant(label: str, rows: list[dict[str, Any]], limit: int | None) -> tu
                 session_id=session,
                 label=label,
                 tags=(
-                    "experiment: ab-eval",
+                    f"experiment: {experiment}",
                     f"variant: {label}",
                     f"question: {qid}",
                 ),
-                metadata={"experiment": "ab-eval", "question_id": qid},
+                metadata={"experiment": experiment, "question_id": qid},
+                cfg=rails_off_cfg,
             )
         except Exception as exc:  # noqa: BLE001 — report continues; see exit codes
             print(f"[{label}] {qid}: agent raised {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -200,14 +219,14 @@ def print_report(label: str, results: list[dict[str, Any]]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="A/B evaluation: pin production/staging prompts, ask gold questions, hard-match the answers.",
+        description="A/B evaluation: pin production/testing prompts, ask gold questions, hard-match the answers.",
     )
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET, help="gold dataset (JSONL)")
     parser.add_argument("--limit", type=int, default=None, help="only ask the first N questions")
     parser.add_argument(
         "--order",
-        default="production,staging",
-        help="comma-separated variant order, e.g. 'staging,production' (default: production,staging)",
+        default="production,testing",
+        help="comma-separated variant order, e.g. 'testing,production' (default: production,testing)",
     )
     args = parser.parse_args(argv)
 
@@ -220,9 +239,9 @@ def main(argv: list[str] | None = None) -> int:
         print("usage error: --limit must be >= 1", file=sys.stderr)
         return 2
     order = [v.strip() for v in args.order.split(",") if v.strip()]
-    if sorted(order) != ["production", "staging"]:
+    if sorted(order) != ["production", "testing"]:
         print(
-            f"usage error: --order must name production and staging exactly once "
+            f"usage error: --order must name production and testing exactly once "
             f"(got: {args.order!r})",
             file=sys.stderr,
         )
@@ -244,21 +263,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  !! {msg}")
 
     prod_hits = sum(1 for r in reports["production"][0] if r["matched"])
-    stag_hits = sum(1 for r in reports["staging"][0] if r["matched"])
+    test_hits = sum(1 for r in reports["testing"][0] if r["matched"])
     print()
     print("Verdict:")
-    if stag_hits > prod_hits:
+    if test_hits > prod_hits:
         print(
-            f"  staging {stag_hits} > production {prod_hits}: staging looks better — "
-            "re-run with --order staging,production (perturbed order) before shipping."
+            f"  testing {test_hits} > production {prod_hits}: testing looks better — "
+            "re-run with --order testing,production (perturbed order) before shipping."
         )
-    elif stag_hits == prod_hits:
-        print(f"  staging {stag_hits} = production {prod_hits}: keep production.")
+    elif test_hits == prod_hits:
+        print(f"  testing {test_hits} = production {prod_hits}: keep production.")
     else:
         print(
-            f"  staging {stag_hits} < production {prod_hits}: staging is worse — "
+            f"  testing {test_hits} < production {prod_hits}: testing is worse — "
             "keep production and inspect the tagged traces in Langfuse "
-            "(experiment: ab-eval, variant: staging)."
+            "(experiment: ab-eval, variant: testing)."
         )
 
     failed = sum(len(errs) for _, errs in reports.values())

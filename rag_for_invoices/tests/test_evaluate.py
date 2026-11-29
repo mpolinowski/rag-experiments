@@ -187,7 +187,7 @@ class TestMain:
         monkeypatch.setattr(evaluate_mod, "run_variant", fake_run_variant)
 
     def test_bogus_order_is_a_usage_error(self, evaluate_mod, capsys, sample_dataset):
-        rc = evaluate_mod.main(["--dataset", str(sample_dataset), "--order", "staging,staging"])
+        rc = evaluate_mod.main(["--dataset", str(sample_dataset), "--order", "testing,testing"])
         captured = capsys.readouterr()
         assert rc == 2
         assert "usage error" in captured.err
@@ -206,7 +206,7 @@ class TestMain:
 
     def test_equal_scores_keep_production(self, evaluate_mod, capsys, monkeypatch, sample_dataset):
         # GIVEN both variants answer the same gold questions
-        self._fake_run_variant(evaluate_mod, monkeypatch, {"production", "staging"})
+        self._fake_run_variant(evaluate_mod, monkeypatch, {"production", "testing"})
 
         # WHEN the harness scores them
         rc = evaluate_mod.main(["--dataset", str(sample_dataset)])
@@ -214,20 +214,20 @@ class TestMain:
         # THEN the verdict keeps production (and the harness itself succeeded)
         out = capsys.readouterr().out
         assert rc == 0
-        assert "staging 2 = production 2" in out
+        assert "testing 2 = production 2" in out
         assert "keep production" in out
 
-    def test_staging_better_recommends_a_perturbed_re_run(self, evaluate_mod, capsys, monkeypatch, sample_dataset):
-        self._fake_run_variant(evaluate_mod, monkeypatch, {"staging"})
+    def test_testing_better_recommends_a_perturbed_re_run(self, evaluate_mod, capsys, monkeypatch, sample_dataset):
+        self._fake_run_variant(evaluate_mod, monkeypatch, {"testing"})
 
         rc = evaluate_mod.main(["--dataset", str(sample_dataset)])
 
         out = capsys.readouterr().out
         assert rc == 0
-        assert "staging 2 > production 0" in out
-        assert "--order staging,production" in out
+        assert "testing 2 > production 0" in out
+        assert "--order testing,production" in out
 
-    def test_staging_worse_tells_the_user_to_inspect_the_traces(
+    def test_testing_worse_tells_the_user_to_inspect_the_traces(
         self, evaluate_mod, capsys, monkeypatch, sample_dataset
     ):
         self._fake_run_variant(evaluate_mod, monkeypatch, {"production"})
@@ -236,7 +236,7 @@ class TestMain:
 
         out = capsys.readouterr().out
         assert rc == 0
-        assert "staging 0 < production 2" in out
+        assert "testing 0 < production 2" in out
         assert "Langfuse" in out
 
     def test_agent_failures_exit_one_but_the_report_still_prints(
@@ -245,11 +245,11 @@ class TestMain:
         failed_msgs = []
 
         def flaky_run_variant(label, rows, limit):
-            if label != "staging":
+            if label != "testing":
                 return [
                     {"id": r["id"], "question": r["question"], "answer": "42", "matched": True} for r in rows
                 ], []
-            # staging agent raised on every question — the harness keeps going:
+            # testing agent raised on every question — the harness keeps going:
             results = [
                 {"id": r["id"], "question": r["question"], "answer": None, "matched": False} for r in rows
             ]
@@ -264,7 +264,7 @@ class TestMain:
         assert rc == 1
         assert "ollama down" in out  # failure message still in the report
         assert "MISS q1" in out
-        assert "staging: 0/2 matched" in out
+        assert "testing: 0/2 matched" in out
         assert "production: 2/2 matched" in out
 
 
@@ -274,7 +274,7 @@ class TestRunVariantAgainstAgent:
 
         calls = []
 
-        def fake_chat(question, session_id=None, label=None, tags=(), metadata=None):
+        def fake_chat(question, session_id=None, label=None, tags=(), metadata=None, model=None, cfg=None):
             calls.append(
                 {"question": question, "session_id": session_id, "label": label, "tags": tags, "metadata": metadata}
             )
@@ -283,18 +283,18 @@ class TestRunVariantAgainstAgent:
         monkeypatch.setattr(agent, "chat", fake_chat)
         rows = evaluate_mod.load_dataset(sample_dataset)
 
-        results, errors = evaluate_mod.run_variant("staging", rows, None)
+        results, errors = evaluate_mod.run_variant("testing", rows, None)
 
         assert errors == []
         assert [r["id"] for r in results] == ["q1", "q2"]
         assert all(r["matched"] is False for r in results)
         for call, qid in zip(calls, ("q1", "q2"), strict=True):
-            assert call["label"] == "staging"
+            assert call["label"] == "testing"
             assert "experiment: ab-eval" in call["tags"]
-            assert "variant: staging" in call["tags"]
+            assert "variant: testing" in call["tags"]
             assert f"question: {qid}" in call["tags"]
             assert call["metadata"]["question_id"] == qid
-            assert call["session_id"].startswith("ab-eval-staging-")
+            assert call["session_id"].startswith("ab-eval-testing-")
 
     def test_a_raising_agent_counts_the_question_as_a_miss_keeps_going(
         self, evaluate_mod, monkeypatch, sample_dataset

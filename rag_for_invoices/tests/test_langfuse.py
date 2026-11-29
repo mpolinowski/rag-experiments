@@ -57,7 +57,7 @@ def _config_entry(entry: object, label: str) -> object:
 
     Grammar mirrors :func:`_prompt_entry`: a bare dict is the config for
     ANY label; a dict keyed by a run label
-    (``{"production": …, "staging": …}``) selects per label.
+    (``{"production": …, "testing": …}``) selects per label.
     """
     if entry is None:
         return {}
@@ -104,7 +104,7 @@ def offline(monkeypatch):
         "PROMPT_EXTRACTION_JSON", "PROMPT_EXTRACTION_MD",
     ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "staging")  # must not leak in
+    monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "testing")  # must not leak in
     monkeypatch.setattr(lf, "is_configured", lambda: False)
     yield
     lf.reset()
@@ -164,9 +164,9 @@ def test_prompt_label_env_var_never_steers_the_run_label(monkeypatch, install_cl
     so a stray shell value silently corrupted A/B results. The run's label
     now comes from ``lf.run_scope()`` ALONE: a production run must issue
     exactly the ``production`` label, no matter what the legacy var says."""
-    monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "staging")
+    monkeypatch.setenv("LANGFUSE_PROMPT_LABEL", "testing")
     client = install_client(
-        _FakeClient(prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}})
+        _FakeClient(prompts={"p": {"production": "PROD TEXT", "testing": "STAGE TEXT"}})
     )
 
     with lf.run_scope("production"):
@@ -180,6 +180,44 @@ def test_prompt_label_env_var_never_steers_the_run_label(monkeypatch, install_cl
 def test_empty_prompt_from_langfuse_falls_back(install_client) -> None:
     install_client(_FakeClient(prompts={"p": "   "}))
     assert lf.prompt_text("p", "local") == "local"
+
+
+# --------------------------------------------------------------------------- #
+# prompt_exists: fail-soft presence probing                                    #
+# --------------------------------------------------------------------------- #
+
+def test_prompt_exists_true_when_the_labeled_version_is_in_the_registry(install_client) -> None:
+    install_client(_FakeClient(prompts={"system": {"production": "P", "testing": "T"}}))
+    assert lf.prompt_exists("system", "testing") is True
+    assert lf.prompt_exists("system", "production") is True
+
+
+def test_prompt_exists_false_when_the_label_version_is_missing(install_client) -> None:
+    install_client(_FakeClient(prompts={"system": {"production": "P"}}))
+    assert lf.prompt_exists("system", "testing") is False
+
+
+def test_prompt_exists_false_when_langfuse_is_off(offline) -> None:
+    assert lf.prompt_exists("system", "testing") is False
+
+
+def test_prompt_exists_false_when_unreachable(install_client) -> None:
+    install_client(_FakeClient(error=ConnectionError("no route to host")))
+    assert lf.prompt_exists("system", "testing") is False
+
+
+def test_prompt_exists_probe_does_not_poison_a_later_fetch(install_client) -> None:
+    """A failed probe must not suppress a later ``prompt_text`` fetch within
+    the failure TTL: the probe records nothing in the cache, so once the
+    registry actually has the prompt the real fetch still reaches the
+    server and serves it."""
+    client = install_client(_FakeClient(prompts={}))
+
+    assert lf.prompt_exists("system", "production") is False
+
+    client.prompts["system"] = "from langfuse"
+    assert lf.prompt_text("system", "local") == "from langfuse"
+    assert ("system", "text", "production") in client.calls
 
 
 # --------------------------------------------------------------------------- #
@@ -206,11 +244,11 @@ def test_ab_ratio_parses_and_clamps_values(monkeypatch) -> None:
         assert lf.ab_ratio() == pytest.approx(expected), raw
 
 
-def test_run_scope_ratio_1_serves_staging_every_time(monkeypatch) -> None:
+def test_run_scope_ratio_1_serves_testing_every_time(monkeypatch) -> None:
     monkeypatch.setenv("LANGFUSE_AB_RATIO", "1.0")
     for _ in range(25):
         with lf.run_scope() as label:
-            assert label == "staging"
+            assert label == "testing"
 
 
 def test_run_scope_ratio_0_serves_production_every_time(monkeypatch) -> None:
@@ -220,33 +258,33 @@ def test_run_scope_ratio_0_serves_production_every_time(monkeypatch) -> None:
             assert label == "production"
 
 
-def test_staging_run_serves_the_staging_versions(install_client) -> None:
+def test_testing_run_serves_the_testing_versions(install_client) -> None:
     client = install_client(
-        _FakeClient(prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}})
+        _FakeClient(prompts={"p": {"production": "PROD TEXT", "testing": "STAGE TEXT"}})
     )
 
-    with lf.run_scope("staging"):
+    with lf.run_scope("testing"):
         assert lf.prompt_text("p", "local") == "STAGE TEXT"
 
     assert lf.prompt_text("p", "local") == "PROD TEXT"
-    assert [c[2] for c in client.calls] == ["staging", "production"]
+    assert [c[2] for c in client.calls] == ["testing", "production"]
 
 
-def test_staging_run_without_staging_version_degrades_to_production(install_client) -> None:
+def test_testing_run_without_testing_version_degrades_to_production(install_client) -> None:
     client = install_client(_FakeClient(prompts={"p": {"production": "PROD TEXT"}}))
 
-    with lf.run_scope("staging"):
+    with lf.run_scope("testing"):
         assert lf.prompt_text("p", "local") == "PROD TEXT"
-        # The failed staging lookup is cached too: second call does not retry it.
+        # The failed testing lookup is cached too: second call does not retry it.
         assert lf.prompt_text("p", "local") == "PROD TEXT"
 
-    # First the missing staging label, then production.
-    assert [c[2] for c in client.calls] == ["staging", "production"]
+    # First the missing testing label, then production.
+    assert [c[2] for c in client.calls] == ["testing", "production"]
 
 
-def test_production_run_never_fetches_the_staging_versions(install_client) -> None:
+def test_production_run_never_fetches_the_testing_versions(install_client) -> None:
     client = install_client(
-        _FakeClient(prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}})
+        _FakeClient(prompts={"p": {"production": "PROD TEXT", "testing": "STAGE TEXT"}})
     )
 
     with lf.run_scope("production"):
@@ -256,17 +294,17 @@ def test_production_run_never_fetches_the_staging_versions(install_client) -> No
     assert [c[2] for c in client.calls] == ["production"]
 
 
-def test_staging_run_mixes_names_with_and_without_staging_versions(install_client) -> None:
+def test_testing_run_mixes_names_with_and_without_testing_versions(install_client) -> None:
     install_client(
         _FakeClient(
             prompts={
-                "a": {"production": "A-PROD", "staging": "A-STAGE"},
+                "a": {"production": "A-PROD", "testing": "A-STAGE"},
                 "b": {"production": "B-PROD"},
             }
         )
     )
 
-    with lf.run_scope("staging"):
+    with lf.run_scope("testing"):
         assert lf.prompt_text("a", "local") == "A-STAGE"
         assert lf.prompt_text("b", "local") == "B-PROD"
 
@@ -308,20 +346,20 @@ def test_prompt_text_with_config_degrades_non_dict_config_to_empty(install_clien
     assert config == {}
 
 
-def test_staging_run_resolves_the_staging_label_config(install_client) -> None:
+def test_testing_run_resolves_the_testing_label_config(install_client) -> None:
     install_client(
         _FakeClient(
-            prompts={"p": {"production": "PROD TEXT", "staging": "STAGE TEXT"}},
+            prompts={"p": {"production": "PROD TEXT", "testing": "STAGE TEXT"}},
             configs={
                 "p": {
                     "production": {"prompt_experiment": "default"},
-                    "staging": {"prompt_experiment": "jinxed"},
+                    "testing": {"prompt_experiment": "jinxed"},
                 }
             },
         )
     )
 
-    with lf.run_scope("staging"):
+    with lf.run_scope("testing"):
         text, config = lf.prompt_text_with_config("p", "local")
 
     assert text == "STAGE TEXT"
@@ -333,7 +371,7 @@ def test_staging_run_resolves_the_staging_label_config(install_client) -> None:
 # --------------------------------------------------------------------------- #
 
 def test_trace_metadata_offline_defaults_every_prompt(offline) -> None:
-    # GIVEN Langfuse is off entirely, even with a staging env label set:
+    # GIVEN Langfuse is off entirely, even with a testing env label set:
     metadata = agent.trace_metadata("production")
 
     # THEN the local-fallback path tags every prompt as "default":
@@ -372,32 +410,32 @@ def test_trace_metadata_production_run_tags_each_prompt_experiment(install_clien
     assert metadata["extraction-md"] == "default"
 
 
-def test_trace_metadata_staging_run_tags_the_staging_experiments(install_client) -> None:
+def test_trace_metadata_testing_run_tags_the_testing_experiments(install_client) -> None:
     install_client(
         _FakeClient(
             prompts={
-                "system": {"production": "PROD SYSTEM", "staging": "STAGE SYSTEM"},
+                "system": {"production": "PROD SYSTEM", "testing": "STAGE SYSTEM"},
                 "extraction-md": "MD",  # production only
             },
             configs={
                 "system": {
                     "production": {"prompt_experiment": "default"},
-                    "staging": {"prompt_experiment": "jinxed"},
+                    "testing": {"prompt_experiment": "jinxed"},
                 },
             },
         )
     )
 
-    with lf.run_scope("staging"):
-        metadata = agent.trace_metadata("staging")
+    with lf.run_scope("testing"):
+        metadata = agent.trace_metadata("testing")
 
-    # The staging variant's tag wins for the system prompt...
+    # The testing variant's tag wins for the system prompt...
     assert metadata["system"] == "jinxed"
-    # ...while names without a staging version degrade to "default".
+    # ...while names without a testing version degrade to "default".
     assert metadata["retrieval-guidance"] == "default"
     assert metadata["extraction-json"] == "default"
     assert metadata["extraction-md"] == "default"
-    assert metadata["ab_label"] == "staging"
+    assert metadata["ab_label"] == "testing"
 
 
 # --------------------------------------------------------------------------- #
@@ -449,19 +487,19 @@ def test_all_agent_prompts_share_one_variant_within_a_run(install_client) -> Non
     install_client(
         _FakeClient(
             prompts={
-                "system": {"production": "BASE-PROD", "staging": "BASE-STAGE"},
+                "system": {"production": "BASE-PROD", "testing": "BASE-STAGE"},
                 "retrieval-guidance": {
-                    "production": "GUID-PROD", "staging": "GUID-STAGE",
+                    "production": "GUID-PROD", "testing": "GUID-STAGE",
                 },
-                "extraction-json": {"production": "JSON-PROD", "staging": "JSON-STAGE"},
-                "extraction-md": {"production": "MD-PROD", "staging": "MD-STAGE"},
+                "extraction-json": {"production": "JSON-PROD", "testing": "JSON-STAGE"},
+                "extraction-md": {"production": "MD-PROD", "testing": "MD-STAGE"},
             }
         )
     )
 
-    with lf.run_scope("staging"):
+    with lf.run_scope("testing"):
         # One draw per run: EVERY prompt of the turn is on the same variant –
-        # a staging base prompt with production guidance (or the reverse) is
+        # a testing base prompt with production guidance (or the reverse) is
         # exactly the mix A/B testing must not produce.
         system = agent.system_prompt()
         assert "BASE-STAGE" in system
@@ -477,16 +515,16 @@ def test_all_agent_prompts_share_one_variant_within_a_run(install_client) -> Non
 
 def test_run_scope_variant_does_not_leak_across_scopes(install_client) -> None:
     install_client(
-        _FakeClient(prompts={"p": {"production": "P-TEXT", "staging": "S-TEXT"}})
+        _FakeClient(prompts={"p": {"production": "P-TEXT", "testing": "S-TEXT"}})
     )
 
-    with lf.run_scope("staging"):
+    with lf.run_scope("testing"):
         assert lf.prompt_text("p", "local") == "S-TEXT"
 
     # Nested scopes must never bleed the outer variant back in.
     with lf.run_scope("production"):
         assert lf.prompt_text("p", "local") == "P-TEXT"
-        with lf.run_scope("staging"):
+        with lf.run_scope("testing"):
             assert lf.prompt_text("p", "local") == "S-TEXT"
 
     assert lf.prompt_text("p", "local") == "P-TEXT"

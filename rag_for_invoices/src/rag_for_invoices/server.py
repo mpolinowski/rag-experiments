@@ -1,7 +1,7 @@
 """FastMCP server: the extraction-side capabilities (P4) and the retrieval
 tools (P5) as one tool surface.
 
-Seven sync tools, JSON dict returns, documented args/returns. Tool
+Eight sync tools, JSON dict returns, documented args/returns. Tool
 descriptions are plain body prose on purpose: fastmcp 4.x runs the docstring
 through a Google-style parser and drops everything from ``Args:`` /
 ``Returns:`` onward — only text before the first section heading survives
@@ -54,6 +54,17 @@ into the agent-visible description.
         Returns ``{"count", "rows": [<full row dict>, ...]}``; zero rows is a
         normal no-match, not an error.
 
+    ``run_prompt_test()``
+        A/B comparison of the production vs testing prompt over the gold
+        dataset (``tests/ab_dataset.jsonl``), one pinned run per variant.
+        Refuses to run when any prompt lacks a ``testing`` version in
+        Langfuse (the testing side would silently serve production and the
+        number would be meaningless).
+        Returns ``{"experiment": "ab-test", "production": {"hits", "total",
+        "errors", "results": [{"id", "question", "matched", "answer"}, ...]},
+        "testing": {same shape}}`` — or a failure string (missing prompts,
+        dataset error, run error) instead of an exception.
+
 The tools delegate straight to ``ingestion.loop`` — the same entry points the
 CLI and tests drive — with inbox/outbox defaulting to the config-bound dirs.
 Stores come from the loop's module-level factories (``loop._sqlite_store`` /
@@ -67,13 +78,17 @@ a store other code still needs.
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
+from typing import Any
 
 from fastmcp import FastMCP
 
+from . import langfuse_integration
 from .config import load_config
 from .ingestion import loop
 from .ingestion.preprocessing.attempt_store import AttemptStore
+from .prompts import prompt_names
 from .storage import bm25_search as _bm25_rank
 from .storage import normalize_score as _confidence
 
@@ -358,3 +373,97 @@ def query_invoices(
     except ValueError as exc:
         return {"count": 0, "rows": [], "error": str(exc)}
     return {"count": len(rows), "rows": rows}
+
+
+# ── A/B prompt test ───────────────────────────────────────────────────
+
+#: evaluate.py lives at the project root (a POC outside the package).
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_AB_TEST_EXPERIMENT = "ab-test"
+_EVALUATE_MODULE: Any | None = None
+
+
+def _evaluate_module() -> Any:
+    """The ``evaluate.py`` harness loaded from the project root, once.
+
+    ``evaluate.py`` is a runnable script, not importable library surface,
+    so it is loaded by file path. It keeps no state (no clients, no
+    stores — ``run_variant`` imports the agent lazily per call), so one
+    module instance serves every call. Tests monkeypatch this seam.
+    """
+    global _EVALUATE_MODULE
+    if _EVALUATE_MODULE is None:
+        spec = importlib.util.spec_from_file_location(
+            "rag_for_invoices_evaluate", PROJECT_ROOT / "evaluate.py"
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _EVALUATE_MODULE = module
+    return _EVALUATE_MODULE
+
+
+@mcp.tool
+def run_prompt_test() -> dict[str, Any] | str:
+    """A/B compare the production and testing prompt versions over the gold
+    dataset (``tests/ab_dataset.jsonl``), one pinned run per variant — no
+    coin flip, no LLM judge, hard-matched scores.
+
+    Takes no arguments.
+
+    Returns a dict: ``{"experiment": "ab-test", "production": {"hits",
+    "total", "errors", "results": [{"id", "question", "answer", "matched"},
+    ...]}, "testing": {same shape}}`` — per-question and per-variant numbers.
+    When a prompt lacks a ``testing`` version in Langfuse (the testing side
+    would silently serve production and the number would be meaningless), or
+    the dataset or a run fails, returns a failure string —
+    ``"ab-test aborted …"`` — instead of raising.
+    """
+    from . import langfuse_integration
+    from .prompts import prompt_names
+
+    # Presence gate: a "testing" run silently falls back to the
+    # production prompt per name, so a testing side without a testing
+    # variant in Langfuse would score production against itself. Refuse
+    # to run that: the number would be meaningless, not interesting.
+    missing = [
+        name
+        for name in prompt_names()
+        if not langfuse_integration.prompt_exists(name, "testing")
+    ]
+    if missing:
+        return (
+            "ab-test aborted: no testing-labeled prompt in Langfuse for: "
+            f"{', '.join(missing)}. Either Langfuse is off/unreachable or the "
+            "testing variants were never created — create them (label each "
+            'a "testing" version) and re-run.'
+        )
+
+    evaluate = _evaluate_module()
+    try:
+        rows = evaluate.load_dataset(evaluate.DEFAULT_DATASET)
+        runs = {
+            label: evaluate.run_variant(
+                label, rows, None, experiment=_AB_TEST_EXPERIMENT
+            )
+            for label in ("production", "testing")
+        }
+    except evaluate.UsageError as exc:
+        return f"ab-test aborted (dataset): {exc}"
+    except Exception as exc:  # noqa: BLE001 — report the failure, never escape it
+        return f"ab-test aborted ({type(exc).__name__}): {exc}"
+
+    def _summary(label: str) -> dict[str, Any]:
+        results, errors = runs[label]
+        return {
+            "hits": sum(1 for r in results if r["matched"]),
+            "total": len(results),
+            "errors": list(errors),
+            "results": results,
+        }
+
+    return {
+        "experiment": _AB_TEST_EXPERIMENT,
+        "production": _summary("production"),
+        "testing": _summary("testing"),
+    }

@@ -17,12 +17,12 @@ missing, unconfigured, or unreachable:
    dependency, missing keys, unreachable server, unknown prompt, missing
    label.
 
-3. **A/B testing** — if a prompt also exists under the ``staging`` label,
+3. **A/B testing** — if a prompt also exists under the ``testing`` label,
    variants mix by run: each run is bucketed exactly ONCE (``run_scope``),
    with probability ``LANGFUSE_AB_RATIO`` (default 0.5) the whole run is
-   served the ``staging`` variants and otherwise ``production``. A name
-   that has no ``staging`` version transparently resolves to
-   ``production`` for that run, so "staging exists -> A/B, else ->
+   served the ``testing`` variants and otherwise ``production``. A name
+   that has no ``testing`` version transparently resolves to
+   ``production`` for that run, so "testing exists -> A/B, else ->
    production" holds per prompt without any pre-check against the API.
 
 Configuration (environment / ``.env`` — all optional):
@@ -32,7 +32,7 @@ Configuration (environment / ``.env`` — all optional):
     LANGFUSE_SECRET_KEY             e.g. sk-lf-...
     LANGFUSE_TRACING_ENVIRONMENT    development / staging / production
     LANGFUSE_AB_RATIO               fraction of runs that may get the
-                                    "staging" variants (default 0.5;
+                                    "testing" variants (default 0.5;
                                     0.0 disables A/B)
 
 There is deliberately NO env var for pinning the registry label: the run's
@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 TRACE_NAME = "RAG for Invoices Agent"
 TRACE_TAGS = ("rag-for-invoices", "langgraph")
 
-# A/B: fraction of runs that may be served the "staging" variants.
+# A/B: fraction of runs that may be served the "testing" variants.
 DEFAULT_AB_RATIO = 0.5
 _AB_RATIO_ENV = "LANGFUSE_AB_RATIO"
 
@@ -125,7 +125,7 @@ def _get_client() -> Any:
 # --------------------------------------------------------------------------- #
 
 def ab_ratio() -> float:
-    """Fraction of runs that may be served the ``staging`` variants.
+    """Fraction of runs that may be served the ``testing`` variants.
 
     Read from the environment at call time (tests can flip it); garbage or
     out-of-range values fall back to the 0.5 default rather than crashing a
@@ -155,15 +155,15 @@ def run_scope(label: str | None = None) -> Iterator[str]:
     """Bind this run's A/B variant for every prompt lookup inside the block.
 
     With ``label=None`` (the normal path) the variant is drawn ONCE per run:
-    with probability :func:`ab_ratio` the whole run is served ``staging``
+    with probability :func:`ab_ratio` the whole run is served ``testing``
     variants, otherwise ``production``. One draw per run keeps every prompt
-    of a turn on the SAME variant. An explicit ``"staging"`` /
+    of a turn on the SAME variant. An explicit ``"testing"`` /
     ``"production"`` short-circuits the draw (tests, forced variants).
 
     Yields the variant that was chosen.
     """
-    if label not in ("staging", "production"):
-        label = "staging" if random.random() < ab_ratio() else "production"
+    if label not in ("testing", "production"):
+        label = "testing" if random.random() < ab_ratio() else "production"
     token = _run_label.set(label)
     try:
         yield label
@@ -172,15 +172,15 @@ def run_scope(label: str | None = None) -> Iterator[str]:
 
 
 def _labels_for_run() -> tuple[str, ...]:
-    """This run's label first; a staging run degrades to production per name.
+    """This run's label first; a testing run degrades to production per name.
 
-    This is the "staging exists -> A/B, otherwise -> production" rule: a
-    staging run tries the staging variant first and only falls through to
-    production when that specific name has no staging version (or Langfuse
+    This is the "testing exists -> A/B, otherwise -> production" rule: a
+    testing run tries the testing variant first and only falls through to
+    production when that specific name has no testing version (or Langfuse
     is unreachable).
     """
-    if _run_label.get() == "staging":
-        return ("staging", "production")
+    if _run_label.get() == "testing":
+        return ("testing", "production")
     return ("production",)
 
 
@@ -244,13 +244,31 @@ def prompt_text(name: str, fallback: str) -> str:
     """Resolve a text prompt from Langfuse, with the local fallback.
 
     Resolution order: this run's A/B variant first (see :func:`run_scope`),
-    a staging run then degrades per name to ``production``, and the
+    a testing run then degrades per name to ``production``, and the
     ``fallback`` string is the last resort. Nothing ever raises, no matter
     what is missing (keys, server, prompt, label). Successful fetches are
     cached in-process (per name AND label), so steady-state cost is zero.
     """
     text, _config = prompt_text_with_config(name, fallback)
     return text
+
+
+def prompt_exists(name: str, label: str) -> bool:
+    """Whether the prompt registry currently serves ``name`` under ``label``.
+
+    Fail-soft in every direction: Langfuse off, unreachable, or the prompt
+    absent all yield ``False`` — this never raises. The probe deliberately
+    touches neither the success nor the failure cache, so probing for a
+    label's presence (e.g. before running an A/B evaluation) can neither
+    poison in-flight prompt fetches nor be answered stale from memory.
+    """
+    if _get_client() is None:
+        return False
+    try:
+        prompt = _get_client().get_prompt(name=name, type="text", label=label)
+    except Exception:  # noqa: BLE001 - presence is advisory, never fatal
+        return False
+    return prompt is not None
 
 
 # --------------------------------------------------------------------------- #
@@ -334,6 +352,7 @@ __all__ = [
     "ab_ratio",
     "flush",
     "is_configured",
+    "prompt_exists",
     "prompt_text",
     "prompt_text_with_config",
     "reset",

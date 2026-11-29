@@ -11,11 +11,15 @@ Covered:
       contract)
     * ``list_invoices`` / ``extract_invoice`` / ``process_inbox`` result
       shapes through a real client session
+    * ``run_prompt_test``: the ``testing`` presence gate, per-variant /
+      per-question numbers through the real ``evaluate.py`` harness with a
+      faked ``agent.chat``, and the fail-soft string paths
     * the bridge: ``build_tools`` args models + sync (``func``) and async
       (``coroutine``) call paths invoking real tool bodies
 """
 
 import base64
+import importlib.util
 import json
 from pathlib import Path
 
@@ -24,7 +28,7 @@ import requests
 from fastmcp.client import Client, FastMCPTransport
 
 import rag_for_invoices
-from rag_for_invoices import bridge, server
+from rag_for_invoices import agent, bridge, langfuse_integration, server
 from rag_for_invoices import config as config_mod
 from rag_for_invoices.config import Config
 from rag_for_invoices.ingestion import invoice_html, invoice_json, loop
@@ -36,6 +40,7 @@ from rag_for_invoices.ingestion.preprocessing.engine import (
 )
 
 INBOX = Path(rag_for_invoices.__file__).resolve().parent / "inbox"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Same payloads as P3 (deterministic scores: 1.0 / 0.4667 — passes/fails).
 GOOD_PAYLOAD = {
@@ -124,6 +129,7 @@ def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
         langfuse_secret_key=None,
         langfuse_tracing_environment="test",
         langfuse_ab_ratio=0.0,
+        rails_enabled=False,
     )
 
 
@@ -176,6 +182,7 @@ class TestToolSurface:
             "list_invoices",
             "process_inbox",
             "query_invoices",
+            "run_prompt_test",
             "vector_search",
         ]
 
@@ -213,6 +220,11 @@ class TestToolSurface:
         by_name = {t.name: t for t in asyncio.run(_list())}
         for name in ("list_invoices", "extract_invoice", "process_inbox"):
             assert "Returns" in by_name[name].description, name
+        # The agent must see the success AND failure shapes of the ab-test.
+        prompt_tool = by_name["run_prompt_test"]
+        assert "Returns" in prompt_tool.description
+        assert "failure string" in prompt_tool.description
+        assert 'ab-test' in prompt_tool.description
         assert "image_path" in by_name["extract_invoice"].description
         # The agent must know the knobs exist — they drive the retry path.
         assert "hint" in by_name["extract_invoice"].description
@@ -384,6 +396,7 @@ class TestBridge:
             "vector_search",
             "get_ground_truth",
             "query_invoices",
+            "run_prompt_test",
         }
         schema = by_name["extract_invoice"].args_schema
         assert "image_path" in schema.model_fields
@@ -489,3 +502,171 @@ class TestBridge:
         assert data["success"] is True
         assert data["finalized"] is True
         assert data["best"]["outcome"] == "SUCCESS"
+
+
+# -- run_prompt_test ----------------------------------------------------------------
+
+
+class _FakeChat:
+    """Records every ``agent.chat`` call; canned, variant-keyed answers."""
+
+    def __init__(self):
+        self.calls: list = []
+
+    def chat(
+        self,
+        question: str,
+        *,
+        session_id: str | None = None,
+        label: str | None = None,
+        tags: tuple = (),
+        metadata: dict | None = None,
+        model: object | None = None,
+        cfg: object | None = None,
+    ) -> str:
+        self.calls.append(
+            {
+                "question": question,
+                "session_id": session_id,
+                "label": label,
+                "tags": tuple(tags),
+                "metadata": metadata,
+            }
+        )
+        return f"canned-{label}"
+
+
+class _FakeEvaluate:
+    """Stand-in for the evaluate.py harness: counts calls, raises on cue."""
+
+    def __init__(self, usage_error: str | None = None):
+        self.UsageError = type("UsageError", (Exception,), {})
+        self.DEFAULT_DATASET = Path("/missing/ab_dataset.jsonl")
+        self.usage_error = usage_error
+        self.loads = 0
+        self.runs = 0
+
+    def load_dataset(self, path):
+        self.loads += 1
+        if self.usage_error is not None:
+            raise self.UsageError(self.usage_error)
+        return []
+
+    def run_variant(self, label, rows, limit, experiment="ab-eval"):
+        self.runs += 1
+        return [], []
+
+
+@pytest.fixture
+def evaluate_mod():
+    """The real evaluate.py, loaded by file — the same seam the server uses."""
+    spec = importlib.util.spec_from_file_location("evaluate_for_server_test", PROJECT_ROOT / "evaluate.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestRunPromptTest:
+    def test_success_report_carries_per_question_and_per_variant_numbers(
+        self, monkeypatch, evaluate_mod
+    ):
+        chat = _FakeChat()
+        monkeypatch.setattr(agent, "chat", chat.chat)
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate_mod)
+
+        def exists(name: str, label: str) -> bool:
+            assert label == "testing"
+            return True
+
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", exists)
+
+        data = _call("run_prompt_test")
+
+        rows = evaluate_mod.load_dataset(evaluate_mod.DEFAULT_DATASET)
+        ids = [r["id"] for r in rows]
+        assert rows, "gold dataset is expected to be non-empty"
+
+        assert data["experiment"] == "ab-test"
+        for label in ("production", "testing"):
+            block = data[label]
+            assert block["total"] == len(rows)
+            assert [r["id"] for r in block["results"]] == ids
+            expected_hits = sum(
+                evaluate_mod.score_question(row, f"canned-{label}") for row in rows
+            )
+            assert block["hits"] == expected_hits
+            assert block["errors"] == []
+            for r in block["results"]:
+                assert r["matched"] in (True, False)
+                assert r["answer"] == f"canned-{label}"
+                assert r["question"]
+                assert r["id"] in ids
+
+        # Production runs first, each variant pinned, every question asked.
+        assert [c["label"] for c in chat.calls] == (
+            ["production"] * len(rows) + ["testing"] * len(rows)
+        )
+        qid_by_question = {r["question"]: r["id"] for r in rows}
+        for c in chat.calls:
+            qid = qid_by_question[c["question"]]
+            assert c["session_id"].startswith(f"ab-test-{c['label']}-")
+            assert (
+                "experiment: ab-test" in c["tags"]
+                and f"variant: {c['label']}" in c["tags"]
+                and f"question: {qid}" in c["tags"]
+            )
+            assert c["metadata"] == {"experiment": "ab-test", "question_id": qid}
+
+    def test_missing_testing_prompt_aborts_before_any_run(self, monkeypatch):
+        evaluate = _FakeEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+
+        def exists(name: str, label: str) -> bool:
+            assert label == "testing"
+            return name != "extraction-md"
+
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", exists)
+
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, str)
+        assert "ab-test aborted" in result
+        assert "extraction-md" in result
+        assert "system" not in result
+        assert evaluate.loads == 0 and evaluate.runs == 0
+
+    def test_dataset_usage_error_comes_back_as_a_failure_string(self, monkeypatch):
+        evaluate = _FakeEvaluate(usage_error="dataset has no questions")
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, str)
+        assert "ab-test aborted (dataset)" in result
+        assert "no questions" in result
+        assert evaluate.loads == 1 and evaluate.runs == 0
+
+    def test_runtime_failure_during_run_comes_back_as_a_string(self, monkeypatch):
+        evaluate = _FakeEvaluate()
+        def load(path):
+            evaluate.loads += 1
+            return [{"id": "q1", "question": "Q?"}]
+
+        evaluate.load_dataset = load
+
+        def boom(label, rows, limit, experiment="ab-eval"):
+            evaluate.runs += 1
+            raise RuntimeError("ollama exploded")
+
+        evaluate.run_variant = boom
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+
+        result = _call("run_prompt_test")
+
+        assert isinstance(result, str)
+        assert "ab-test aborted (RuntimeError)" in result
+        assert "ollama exploded" in result
+        assert evaluate.loads == 1 and evaluate.runs == 1
