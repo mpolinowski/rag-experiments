@@ -265,6 +265,9 @@ class InvoiceStore:
         invoice_date: str | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
+        due_date: str | None = None,
+        due_date_from: str | None = None,
+        due_date_to: str | None = None,
         bill_from: str | None = None,
         bill_to: str | None = None,
         extraction_status: str | None = None,
@@ -297,6 +300,16 @@ class InvoiceStore:
         if date_to:
             clauses.append("invoice_date <= ?")
             params.append(str(date_to))
+
+        if due_date:
+            clauses.append("due_date = ?")
+            params.append(str(due_date))
+        if due_date_from:
+            clauses.append("due_date >= ?")
+            params.append(str(due_date_from))
+        if due_date_to:
+            clauses.append("due_date <= ?")
+            params.append(str(due_date_to))
 
         for prefix, term in (("bill_from", bill_from), ("bill_to", bill_to)):
             if not term:

@@ -236,12 +236,12 @@ def _vector_confidence(cosine_distance: float) -> float:
 
 
 @mcp.tool
-def bm25_search(query: str, k: int = 5) -> dict:
+def bm25_search(query: str, k: int = 8) -> dict:
     """Rank all ingested invoices by BM25 keyword similarity to a question.
 
     ``query`` is a natural-language question or a set of keywords (vendor
     name, invoice number, amounts, dates — whatever distinguishes one
-    invoice). ``k`` caps the number of hits (default 5).
+    invoice). ``k`` caps the number of hits (default 8).
 
     Every hit carries the SQLite ``row_id`` (use ``get_ground_truth`` with
     it), a ``confidence`` normalized to 0–1, and ``above_cutoff`` — whether
@@ -254,7 +254,7 @@ def bm25_search(query: str, k: int = 5) -> dict:
     a real "no match" answer, not an error.
     """
     cutoff = load_config().bm25_confidence_cutoff
-    k = _at_least_one(k, 5)
+    k = _at_least_one(k, 8)
     raw = _bm25_rank(loop._sqlite_store().all_rows(), query, k=k)
     hits = [
         {
@@ -268,12 +268,12 @@ def bm25_search(query: str, k: int = 5) -> dict:
 
 
 @mcp.tool
-def vector_search(query: str, k: int = 5) -> dict:
+def vector_search(query: str, k: int = 8) -> dict:
     """Semantic (embedding) search over the ingested invoices' markdown.
 
     The fallback when BM25 underperforms: matches on meaning, not just
     shared tokens, so paraphrases and near-miss spellings can still hit.
-    ``query`` is a natural-language question; ``k`` caps the hits (default 5).
+    ``query`` is a natural-language question; ``k`` caps the hits (default 8).
 
     Each hit carries the SQLite row id under ``invoice_id`` (same id space
     as ``bm25_search``, for ``get_ground_truth``), the matched chunk ``text``,
@@ -286,7 +286,7 @@ def vector_search(query: str, k: int = 5) -> dict:
     "confidence": float, "above_cutoff": bool, "text": str}, ...]}``.
     An empty ``hits`` list means nothing was ingested (or nothing matched).
     """
-    k = _at_least_one(k, 5)
+    k = _at_least_one(k, 8)
     raw = loop._chroma_store().search(query, k=k)
     hits = [
         {
@@ -338,6 +338,9 @@ def query_invoices(
     invoice_date: str | None = None,
     invoice_date_from: str | None = None,
     invoice_date_to: str | None = None,
+    due_date: str | None = None,
+    due_date_from: str | None = None,
+    due_date_to: str | None = None,
     bill_from: str | None = None,
     bill_to: str | None = None,
     extraction_status: str | None = None,
@@ -349,7 +352,9 @@ def query_invoices(
     All parameters are optional and combine with AND; pass only what the
     question actually constrains. ``invoice_date`` is an exact ISO date
     (``YYYY-MM-DD``); ``invoice_date_from`` / ``invoice_date_to`` bound an
-    inclusive range. ``bill_from`` / ``bill_to`` are case-insensitive
+    inclusive range. ``due_date`` is an exact ISO date for the payment
+    due date; ``due_date_from`` / ``due_date_to`` bound an inclusive range.
+    ``bill_from`` / ``bill_to`` are case-insensitive
     substring matches anywhere in that party's name, address, phone, email
     or contact (so a fragment of a vendor name works).
     ``extraction_status`` is an exact match — ``"ERROR"`` finds the
@@ -366,6 +371,9 @@ def query_invoices(
             invoice_date=invoice_date,
             date_from=invoice_date_from,
             date_to=invoice_date_to,
+            due_date=due_date,
+            due_date_from=due_date_from,
+            due_date_to=due_date_to,
             bill_from=bill_from,
             bill_to=bill_to,
             extraction_status=extraction_status,

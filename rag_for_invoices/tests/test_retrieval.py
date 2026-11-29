@@ -122,7 +122,7 @@ class TestBm25Search:
 
         assert set(data) == {"query", "k", "cutoff", "hits"}
         assert data["cutoff"] == CUTOFF
-        assert data["k"] == 5
+        assert data["k"] == 8
         assert data["hits"], "a real two-token match must score"
         top = data["hits"][0]
         assert top["row_id"] == ids["w1"]
@@ -370,6 +370,9 @@ class TestRetrievalToolsInBridge:
             "invoice_date",
             "invoice_date_from",
             "invoice_date_to",
+            "due_date",
+            "due_date_from",
+            "due_date_to",
             "bill_from",
             "bill_to",
             "extraction_status",

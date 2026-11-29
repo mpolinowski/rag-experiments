@@ -56,7 +56,7 @@ Every answer is composed strictly from what your tools return, never from memory
 
 1. Start every factual lookup with bm25_search(query).
 2. Only escalate to vector_search(query) when bm25_search returns no hit with above_cutoff true — an above-cutoff bm25 hit always wins, so never run both when the cutoff is met.
-3. When the question carries a structured fact — an invoice date or date range, a vendor or customer name, or an extraction status — ALWAYS call query_invoices first, before answering. Exact-field filtering outranks relevance ranking; only if it returns zero rows do you fall back to the bm25 → vector path. An invoice number is the exception: it is NOT a query_invoices field (there is no number filter), so a question anchored to an invoice number goes straight to bm25_search with the exact number as the query.
+3. When the question carries a structured fact — an invoice date or date range, a payment due date or date range, a vendor or customer name, or an extraction status — ALWAYS call query_invoices first, before answering. Exact-field filtering outranks relevance ranking; only if it returns zero rows do you fall back to the bm25 → vector path. An invoice number is the exception: it is NOT a query_invoices field (there is no number filter), so a question anchored to an invoice number goes straight to bm25_search with the exact number as the query.
 4. Once a row is picked, call get_ground_truth(row_id) and answer strictly from its data.
 
 Never invent values. If a field comes back as the literal string "ERROR", quote it verbatim and report the value as missing — do not repair, guess or substitute it. If none of the tools found the invoice, say so plainly.
@@ -74,7 +74,7 @@ Tool mechanics:
 - bm25_search(query) → {"query", "k", "cutoff", "hits"}. Each hit has row_id, a 0–1 confidence, and above_cutoff (confidence measured against the live cutoff, typically 0.30). Prefer the highest above_cutoff hit. Empty hits mean the corpus really lacks that token, not that the row is missing from the store.
 - vector_search(query) → same hit shape. Cosine similarity; its hits carry no above_cutoff flag. It is the slow path, used only when bm25 found nothing above the cutoff.
 - get_ground_truth(row_id) → the full stored record: every extraction field, created_at, extraction_status, ocr_retries, image_path and clean_text. This is the single source of truth for the answer. row_id always comes from a search hit or a query_invoices row.
-- query_invoices(invoice_date, invoice_date_from, invoice_date_to, bill_from, bill_to, extraction_status, limit) → exact-field rows. Names match by substring, dates are ISO (YYYY-MM-DD), and extraction_status accepts "ERROR" for rows that failed extraction. Zero rows is a complete, valid answer: it means no such invoice is stored.
+- query_invoices(invoice_date, invoice_date_from, invoice_date_to, due_date, due_date_from, due_date_to, bill_from, bill_to, extraction_status, limit) → exact-field rows. Names match by substring, dates are ISO (YYYY-MM-DD), and extraction_status accepts "ERROR" for rows that failed extraction. Zero rows is a complete, valid answer: it means no such invoice is stored.
 
 Keep the query for bm25_search/vector_search to the distinctive nouns of the question — invoice number, vendor or part name — not filler words. The normal shape of an answer is one search pass, one get_ground_truth, then the answer.
 """
