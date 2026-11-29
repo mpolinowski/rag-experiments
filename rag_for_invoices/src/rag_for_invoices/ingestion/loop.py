@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +40,7 @@ import requests
 from langchain_openai import OpenAIEmbeddings
 
 from ..config import load_config
+from ..guardrails import check_ingestion
 from ..storage import ChromaStore, InvoiceStore, clean_text
 from .invoice_html import extract_invoice, render_markdown
 from .invoice_json import extract_invoice_lenient
@@ -53,6 +55,8 @@ from .preprocessing.quality import (
     SUCCESS_THRESHOLD,
     assess,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # --- storage factories (config-bound; tests monkeypatch these) ------------------
@@ -374,21 +378,59 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
         "output_html": str(html_path) if html_path else None,
     }
 
-    # Ground truth: one row per invoice, upserted by the source image path.
-    inv_store = _sqlite_store()
-    row_id = inv_store.upsert_invoice(payload, str(image))
-    storage_report: dict = {
-        "row_id": row_id,
-        "image": str(image),
-        "disposition": "in-place",
-        "chunks": 0,
-    }
-    if md_path is not None and bool((markdown or "").strip()):
-        inv_store.set_clean_text(row_id, clean_text(markdown))
-        storage_report["chunks"] = _chroma_store().add_chunks(row_id, markdown)
+    # Guardrail gate on the untrusted OCR text, BEFORE any store write.
+    # A ``blocked`` verdict is data, not an exception: no ground-truth row,
+    # no clean_text, no chunks — zero store writes — and the cycle still
+    # closes below with the winning enhanced image promoted, exactly like a
+    # normal win. The JSON/MD/HTML files written above are artifacts, not
+    # store writes; they stay on disk.
+    decision = check_ingestion(markdown or "")
+    if decision.verdict == "error":
+        # Fail OPEN here (the chat seam fails closed — deliberately): a rail
+        # infrastructure outage is not a verdict about this text, and an
+        # unattended pipeline must not silently drop good extractions. The
+        # report keeps the failure so the batch stays auditable.
+        logger.error(
+            "guardrails ingestion gate error (rail=%r): %r",
+            decision.rail,
+            decision.reason,
+        )
+        report["guardrails"] = {
+            "verdict": decision.verdict,
+            "rail": decision.rail,
+            "reason": decision.reason,
+        }
+
+    if decision.verdict == "blocked":
+        report["extraction_status"] = "GUARDRAIL_BLOCKED"
+        report["guardrails"] = {
+            "verdict": decision.verdict,
+            "rail": decision.rail,
+            "reason": decision.reason,
+        }
+        report["storage"] = {
+            "row_id": None,
+            "image": str(image),
+            "disposition": "in-place",
+            "chunks": 0,
+            "reason": "blocked by the guardrail gate — no ground-truth row and no chunks",
+        }
     else:
-        storage_report["note"] = "clean_text/Chroma skipped (no non-empty markdown)"
-    report["storage"] = storage_report
+        # Ground truth: one row per invoice, upserted by the source image path.
+        inv_store = _sqlite_store()
+        row_id = inv_store.upsert_invoice(payload, str(image))
+        storage_report: dict = {
+            "row_id": row_id,
+            "image": str(image),
+            "disposition": "in-place",
+            "chunks": 0,
+        }
+        if md_path is not None and bool((markdown or "").strip()):
+            inv_store.set_clean_text(row_id, clean_text(markdown))
+            storage_report["chunks"] = _chroma_store().add_chunks(row_id, markdown)
+        else:
+            storage_report["note"] = "clean_text/Chroma skipped (no non-empty markdown)"
+        report["storage"] = storage_report
 
     # Promote the winning enhanced image beside the source; the losers
     # live only in the attempt table's BLOBs.
@@ -608,6 +650,40 @@ def _finalize_to_outbox(
         )
     processed_path.write_bytes(proc_bytes)
 
+    # Guardrail gate on the untrusted OCR text, BEFORE the store writes.
+    # Same fail policies as ``_finalize``: ``blocked`` → zero store writes
+    # (no row, no clean_text, no chunks, and NO tracking row — there is no
+    # row to point at, and writing one would clobber a re-ingest), the
+    # original still moves into the day dir, the cycle still closes.
+    # ``error`` → fail open, note it, proceed: an unattended scan must not
+    # silently drop good extractions over a rail outage.
+    decision = check_ingestion(markdown)
+    if decision.verdict == "error":
+        logger.error(
+            "guardrails ingestion gate error (rail=%r): %r",
+            decision.rail,
+            decision.reason,
+        )
+
+    if decision.verdict == "blocked":
+        moved = _move_original(image, day_dir)
+        store.finalize_best(image, cycle, best["id"], str(processed_path))
+        return {
+            **base,
+            "disposition": "outbox",
+            "extraction_status": "GUARDRAIL_BLOCKED",
+            "original_path": str(moved),
+            "processed_path": str(processed_path),
+            "markdown_path": str(md_path) if markdown.strip() else None,
+            "row_id": None,
+            "chunks": 0,
+            "guardrails": {
+                "verdict": decision.verdict,
+                "rail": decision.rail,
+                "reason": decision.reason,
+            },
+        }
+
     row_id = inv_store.upsert_invoice(payload, str(image))
     md_written = bool(markdown.strip())
     if md_written:
@@ -625,7 +701,7 @@ def _finalize_to_outbox(
         processed_path=str(processed_path),
     )
     store.finalize_best(image, cycle, best["id"], str(processed_path))
-    return {
+    result: dict = {
         **base,
         "disposition": "outbox",
         "extraction_status": best["outcome"],
@@ -635,6 +711,15 @@ def _finalize_to_outbox(
         "row_id": row_id,
         "chunks": chunks,
     }
+    if decision.verdict == "error":
+        # Failed-open: the row exists, but the batch must show the rail
+        # never got a verdict on this one.
+        result["guardrails"] = {
+            "verdict": decision.verdict,
+            "rail": decision.rail,
+            "reason": decision.reason,
+        }
+    return result
 
 
 def process_inbox(inbox, outbox, store: AttemptStore) -> dict:

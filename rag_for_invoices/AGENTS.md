@@ -9,13 +9,19 @@ values, never inventing them*. All local Ollama, no cloud calls.
 
 ## Ground rules
 
-- **Tests are the contract.** `uv run pytest` from the package root — 170
+- **Tests are the contract.** `uv run pytest` from the package root — 237
   tests, all green before a change ships. New behavior gets a test in the
   same change.
 - **The suite is fully offline** by design: `tests/conftest.py` swaps the
-  embedding seam for `FakeEmbeddings` and monkeypatches the loop's store
+  embedding seam for `FakeEmbeddings`, monkeypatches the loop's store
   factories (`loop._sqlite_store` / `loop._chroma_store`) to shared
-  per-test instances under `tmp_path`. Don't write tests that call Ollama.
+  per-test instances under `tmp_path`, and — via the autouse `langfuse_off`
+  and `rails_off` fixtures — strips the Langfuse keys and disables the
+  guardrails gate for every test. Guardrails tests exercise the contract
+  through seams only (`guardrails._get_rails`, `agent.check_query`,
+  `loop.check_ingestion`) and re-enable the flag explicitly; none of them
+  may reach a real `nemoguardrails` import (it patches asyncio on import).
+  Don't write tests that call Ollama or Langfuse.
 - **Error masking is a bug, not a feature.** `ChromaStore.search()` and
   `_existing_ids()` must let failures propagate; only an *empty collection*
   yields zero hits (via the `count() == 0` guard). Never re-introduce
@@ -29,6 +35,11 @@ values, never inventing them*. All local Ollama, no cloud calls.
   Errors go to stderr; stdout stays pipeline-clean.
 - **Config precedence:** process env > `<project>/.env` > defaults in
   `config.py`. `load_config()` runs at call time, so tests can re-resolve.
+- **`do_not_commit_this_file.md` never gets committed.** It's the working spec
+  behind the `run_prompt_test` tool; it lives untracked at the package root
+  and is listed in `.gitignore` so an accidental `git add -A` can't pick it
+  up. AGENTS.md and `.gitignore` may mention its *name* — no other repo file
+  may, and its *contents* must never enter a commit.
 
 ## Deliberate choices — don't "fix" these
 
@@ -51,6 +62,40 @@ values, never inventing them*. All local Ollama, no cloud calls.
   not real PII.
 - **Ollama is single-tenant.** OCR runs serially by design; don't parallelize
   extraction "for speed".
+- **The guardrails fail policy is asymmetric — deliberately.** The chat seam
+  (`agent.chat`) fails **closed**: an `error` verdict (the rail couldn't
+  produce a verdict at all) returns the fixed `_RAIL_ERROR_REPLY` and the
+  question is never answered — no verdict, nothing passes. The two ingestion
+  seams (`loop._finalize` / `_finalize_to_outbox`) fail **open**: a rail
+  infrastructure outage is not a verdict about *this* invoice, and an
+  unattended batch must not silently drop good extractions — but the
+  failure is recorded in the report so the batch stays auditable.
+  `blocked` is always `blocked` on both seams: zero store writes, cycle
+  still closes, and a fully-blocked batch exits 0. Don't "unify" these
+  policies or make ingestion close on rail errors.
+- **Blocked extraction is data, not an error.** The verdict lands as
+  `extraction_status: "GUARDRAIL_BLOCKED"` in the report, with **no row
+  written at all** (no ground-truth, no clean_text, no chunks — and no
+  tracking row in the inbox scan; one would clobber a re-ingest). It never
+  produces an `errors[]` entry: a block is a decision the system made, not
+  a thing that broke.
+- **`run_prompt_test` is built on a test seam — keep it.** The tool loads
+  `evaluate.py` *by file* through `server._evaluate_module()` (cached in
+  `_EVALUATE_MODULE`); tests shadow that module global with fakes, so the
+  file path is the real integration. The `prompt_exists` presence gate runs
+  **before** any dataset load or run: a "testing" side with no
+  `testing`-labeled variant in Langfuse would silently serve production,
+  scoring production against itself — a meaningless number, so the tool
+  refuses (zero runs) and lists only the missing prompt names. And the tool
+  returns failure **strings** (`"ab-test aborted …"`), never raises — the
+  MCP contract is "the tool's failure result is a clear string, never an
+  escape"; don't convert it to exceptions.
+- **`nemoguardrails` is imported lazily, by design.** The module import
+  (which patches asyncio) happens inside `guardrails._get_rails` on the
+  first *real* gate run, never at `rag_for_invoices` import time and never
+  in the test suite. The suite's `rails_off` fixture keeps
+  `RAILS_ENABLED` false so every gate short-circuits to "allowed" before
+  the factory is ever touched. Don't move the import to module top level.
 
 ## Known quirks
 

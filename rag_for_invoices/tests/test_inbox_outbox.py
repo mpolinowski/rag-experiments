@@ -21,6 +21,7 @@ exact bytes the model would have seen per (image, attempt) — so each of the
 
 import base64
 import json
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +30,7 @@ import pytest
 import requests
 
 import rag_for_invoices
+from rag_for_invoices.guardrails import GateDecision
 from rag_for_invoices.ingestion import invoice_html, invoice_json, loop
 from rag_for_invoices.ingestion.preprocessing.config import PreprocessConfig
 from rag_for_invoices.ingestion.preprocessing.engine import (
@@ -373,6 +375,108 @@ class TestProcessInbox:
         hist = store.cycle_history(inbox / "invoice1.jpg")
         assert hist["cycle"] == 2
         assert hist["best_processed_path"] is None
+
+
+class TestGuardrailGate:
+    """P3's finalize seam, where the OCR text lands in the stores.
+
+    Same policies as P2: ``blocked`` is data, not an error — zero store
+    writes, files already written and the cycle stay, no ``errors[]`` entry.
+    ``error`` fails OPEN — the row and chunks land, the rail failure is noted
+    in the result and logged for the operator."""
+
+    def _gate(self, monkeypatch, **kw):
+        monkeypatch.setattr(loop, "check_ingestion", lambda text: GateDecision(**kw))
+
+    def test_blocked_verdict_finalizes_the_files_but_writes_no_stores(
+        self, store, storage, tmp_path, monkeypatch
+    ):
+        inbox = tmp_path / "inbox"
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+        self._gate(
+            monkeypatch, verdict="blocked", rail="self-check",
+            reason="instruction injection in the invoice text",
+        )
+
+        report = loop.process_inbox(inbox, outbox, store)
+
+        # Data, not an error: counted as processed, absent from errors, and
+        # the batch stays auditable via the result, not an exception.
+        assert report["processed"] == 1
+        assert report["errors"] == []
+        result = report["results"][0]
+        assert result["disposition"] == "outbox"
+        assert result["extraction_status"] == "GUARDRAIL_BLOCKED"
+        assert result["guardrails"] == {
+            "verdict": "blocked",
+            "rail": "self-check",
+            "reason": "instruction injection in the invoice text",
+        }
+        assert result["row_id"] is None
+        assert result["chunks"] == 0
+
+        # The gate doesn't touch the scored attempt — the loop still saw a
+        # winning extraction; only the landing was vetoed.
+        assert result["best"]["outcome"] == OUTCOME_SUCCESS
+
+        # Files written before the gate stay in the day dir, and the original
+        # still moved in — nothing lost, nothing reprocessable.
+        day_dir = outbox / datetime.now().strftime("%Y-%m-%d")
+        assert Path(result["original_path"]) == day_dir / "invoice1_original.jpg"
+        assert Path(result["original_path"]).exists()
+        assert Path(result["processed_path"]).exists()
+        assert re.fullmatch(
+            r"invoice1_\d{4}-\d{2}-\d{2}-\d{6}_invoice\.md",
+            Path(result["markdown_path"]).name,
+        )
+
+        # Inbox emptied (moved, not deleted); the cycle closed like a normal win.
+        assert list(inbox.iterdir()) == []
+        assert store.cycle_is_closed(inbox / "invoice1.jpg") is True
+
+        # Zero store writes: no tracking row, no clean_text, no chunks.
+        assert storage.sqlite().get_by_image_path(inbox / "invoice1.jpg") is None
+        assert list(storage.sqlite().all_rows()) == []
+        assert storage.chroma().collection_count() == 0
+
+    def test_rail_error_fails_open_lands_the_row_and_notes_it(
+        self, store, storage, tmp_path, monkeypatch, caplog
+    ):
+        inbox = tmp_path / "inbox"
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+        self._gate(monkeypatch, verdict="error", rail=None, reason="OllamaDown: no route")
+
+        with caplog.at_level(logging.ERROR, logger="rag_for_invoices.ingestion.loop"):
+            report = loop.process_inbox(inbox, outbox, store)
+
+        assert report["processed"] == 1
+        assert report["errors"] == []
+        result = report["results"][0]
+
+        # Fail OPEN (the chat seam fails closed — deliberately): the winning
+        # extraction still lands, exactly like the allowed path.
+        assert result["extraction_status"] == OUTCOME_SUCCESS
+        assert result["row_id"] is not None
+        assert result["chunks"] >= 1
+        assert storage.sqlite().get_by_image_path(inbox / "invoice1.jpg")["clean_text"]
+        assert storage.chroma().collection_count() >= result["chunks"]
+
+        # The rail failure is kept in the result for an auditable batch, and
+        # the operator hears about it through the error log.
+        assert result["guardrails"] == {
+            "verdict": "error",
+            "rail": None,
+            "reason": "OllamaDown: no route",
+        }
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert any("guardrails ingestion gate error" in r.getMessage() for r in errors)
+        assert any("OllamaDown: no route" in r.getMessage() for r in errors)
 
 
 # -- set_tracking (the writer P3 adds to InvoiceStore) ------------------------

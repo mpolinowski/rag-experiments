@@ -18,12 +18,14 @@ mocked ``generate`` (the Ollama seam), a real ``AttemptStore``. Covers:
 """
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
 import requests
 
 import rag_for_invoices
+from rag_for_invoices.guardrails import GateDecision
 from rag_for_invoices.ingestion import invoice_html
 from rag_for_invoices.ingestion import invoice_json
 from rag_for_invoices.ingestion import loop
@@ -534,3 +536,96 @@ class TestHistory:
 
         hist = loop.get_attempt_history(image, store, max_attempts=2)
         assert [a["attempt"] for a in hist["attempts"]] == [2, 3]  # newest two
+
+
+class TestGuardrailGate:
+    """P2 finalize seam, where the OCR markdown hits the stores.
+
+    ``blocked`` is data, not an error: zero store writes, cycle still
+    closes, no errors[] entry. ``error`` is fail-OPEN (deliberate asymmetry
+    with the chat seam): the extraction still lands, the rail failure is
+    kept in the report and logged for the operator."""
+
+    def _gate(self, monkeypatch, **kw):
+        monkeypatch.setattr(loop, "check_ingestion", lambda text: GateDecision(**kw))
+
+    def test_blocked_verdict_writes_nothing_but_still_closes_the_cycle(
+        self, store, storage, tmp_path, monkeypatch
+    ):
+        image = _copy_image(tmp_path, "invoice1.jpg")
+        _mock_generate(monkeypatch, GOOD_PAYLOAD)
+        self._gate(
+            monkeypatch, verdict="blocked", rail="self-check",
+            reason="instruction injection in the invoice text",
+        )
+
+        report = loop.extract_invoice_from_image(image, store)
+
+        # Data, not an error: the report carries the verdict and the storage
+        # block, and there is no error entry — main.py exits 0 for this batch.
+        assert report["extraction_status"] == "GUARDRAIL_BLOCKED"
+        assert report["guardrails"] == {
+            "verdict": "blocked",
+            "rail": "self-check",
+            "reason": "instruction injection in the invoice text",
+        }
+        assert report["storage"] == {
+            "row_id": None,
+            "image": str(image),
+            "disposition": "in-place",
+            "chunks": 0,
+            "reason": "blocked by the guardrail gate — no ground-truth row and no chunks",
+        }
+
+        # The gate doesn't touch the scored attempt — the loop still saw a
+        # winning extraction; only the landing was vetoed.
+        assert report["best"]["outcome"] == OUTCOME_SUCCESS
+        assert report["json"]["success"] is True
+
+        # Artifacts beside the source are files, not store writes — they stay
+        # where the normal path would put them, and the source is untouched.
+        assert (tmp_path / "invoice1.json").exists()
+        assert (tmp_path / "invoice1.md").exists()
+        assert (tmp_path / "invoice1.html").exists()
+        assert image.exists()
+
+        # The cycle still closes the normal way: winner promoted from the
+        # attempt BLOB, finalization recorded.
+        winner = Path(report["winner_image"])
+        assert winner.exists()
+        assert winner.read_bytes() == store.enhanced_bytes(image, 1, 1)
+        assert store.cycle_is_closed(image) is True
+
+        # Zero store writes: no ground-truth row, no clean_text, no chunks.
+        assert list(storage.sqlite().all_rows()) == []
+        assert storage.chroma().collection_count() == 0
+
+    def test_rail_error_fails_open_writes_and_keeps_the_failure_in_the_report(
+        self, store, storage, tmp_path, monkeypatch, caplog
+    ):
+        image = _copy_image(tmp_path, "invoice1.jpg")
+        _mock_generate(monkeypatch, GOOD_PAYLOAD)
+        self._gate(monkeypatch, verdict="error", rail=None, reason="OllamaDown: no route")
+
+        with caplog.at_level(logging.ERROR, logger="rag_for_invoices.ingestion.loop"):
+            report = loop.extract_invoice_from_image(image, store)
+
+        # Fail OPEN (the chat seam fails closed — deliberately): the winning
+        # extraction still lands in both stores, exactly like the allowed path.
+        assert "extraction_status" not in report
+        row_id = report["storage"]["row_id"]
+        assert row_id >= 1
+        assert report["storage"]["chunks"] >= 1
+        assert dict(list(storage.sqlite().all_rows()))[row_id].strip()
+        assert storage.chroma().collection_count() == report["storage"]["chunks"]
+
+        # The rail failure is kept in the report for an auditable batch, and
+        # the operator hears about it through the error log.
+        assert report["guardrails"] == {
+            "verdict": "error",
+            "rail": None,
+            "reason": "OllamaDown: no route",
+        }
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert any("guardrails ingestion gate error" in r.getMessage() for r in errors)
+        assert any("OllamaDown: no route" in r.getMessage() for r in errors)

@@ -43,6 +43,19 @@ def _optional(name: str) -> str | None:
     return value if value.strip() else None
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean env var. Anything other than a clear negative (0/false/
+    off/no, case-insensitive) is treated as true — same spirit as the float
+    helper: a typo'd value should make itself felt, not silently disable a
+    feature that the operator expected to be on."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    if raw.strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class Config:
     """Resolved runtime configuration. Frozen: construct once, share freely."""
@@ -69,6 +82,11 @@ class Config:
     langfuse_tracing_environment: str
     langfuse_ab_ratio: float
 
+    # NeMo Guardrails gate on user queries and on OCR text at ingest time.
+    # ON by default: this is a security control, so the default position is
+    # "check, then answer", and opting out is the explicit act.
+    rails_enabled: bool
+
 
 def load_config() -> Config:
     """Read config from the environment. Call at runtime, not import time,
@@ -89,6 +107,7 @@ def load_config() -> Config:
         langfuse_secret_key=_optional("LANGFUSE_SECRET_KEY"),
         langfuse_tracing_environment=_env("LANGFUSE_TRACING_ENVIRONMENT", "development"),
         langfuse_ab_ratio=_env_float("LANGFUSE_AB_RATIO", 0.5),
+        rails_enabled=_env_bool("RAILS_ENABLED", True),
     )
 
 

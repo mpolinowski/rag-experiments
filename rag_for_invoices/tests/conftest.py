@@ -88,6 +88,25 @@ def langfuse_off(monkeypatch):
     lf.reset()
 
 
+@pytest.fixture(autouse=True)
+def rails_off(monkeypatch):
+    """P? guard: no test may talk to the live guardrails stack (Ollama, etc.).
+
+    ``rails_enabled`` defaults to True in production — the security control
+    is "on" out of the box — but the suite is fully offline, so every test
+    starts with the gate short-circuited and the client cache cleared. Tests
+    that exercise the gate itself (tests/test_guardrails.py, and the seam
+    tests below) patch ``guardrails._get_rails`` / ``agent.check_query`` /
+    ``loop.check_ingestion`` and re-enable the flag explicitly; none of them
+    can reach the real ``nemoguardrails`` import."""
+    from rag_for_invoices import guardrails
+
+    monkeypatch.setenv("RAILS_ENABLED", "false")
+    guardrails.reset()
+    yield
+    guardrails.reset()
+
+
 @pytest.fixture
 def store(tmp_path):
     # Deliberately a not-yet-existing path: the store is expected to create

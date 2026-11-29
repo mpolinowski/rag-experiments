@@ -61,6 +61,7 @@ cp .env.example .env             # .env.example documents every variable
 | `LANGFUSE_TRACING_ENVIRONMENT` | `development` | tag for Langfuse sessions |
 | `LANGFUSE_AB_RATIO` | `0.5` | A/B prompt-sampling ratio |
 | `PROMPT_SYSTEM` / `PROMPT_RETRIEVAL_GUIDANCE` / `PROMPT_EXTRACTION_JSON` / `PROMPT_EXTRACTION_MD` | empty | prompt overrides; empty = in-code POC text in `prompts.py` |
+| `RAILS_ENABLED` | `true` | the guardrails safety gate on chat questions and finalized OCR text (local Ollama judge + regex backstop); `false` bypasses the gate entirely |
 
 Directories (`inbox/`, `outbox/`, `chroma/`, `db/`) are created relative to
 the package; nothing to configure unless you relocate them.
@@ -87,8 +88,9 @@ pipelines (there, `2` means *Ollama API error*).
 
 The whole surface also ships as MCP tools (`server.py`) for agent clients:
 `list_invoices`, `extract_invoice`, `process_inbox`, `bm25_search`,
-`vector_search`, `get_ground_truth`, `query_invoices`. The CLI and the MCP
-server share the same code paths — the CLI is a thin shell.
+`vector_search`, `get_ground_truth`, `query_invoices`, and `run_prompt_test`
+(the A/B prompt comparison — see below). The CLI and the MCP server share
+the same code paths — the CLI is a thin shell.
 
 ### Scheduled runs (decision #2 — not wired up yet)
 

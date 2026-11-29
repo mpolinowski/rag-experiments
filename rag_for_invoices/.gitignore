@@ -6,3 +6,6 @@ src/rag_for_invoices/db/
 
 # Test tooling
 .pytest_cache/
+
+# Local working spec (see AGENTS.md) — must never be committed
+do_not_commit_this_file.md

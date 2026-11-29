@@ -18,6 +18,7 @@ Run one question end-to-end:
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -27,6 +28,28 @@ from langchain_openai import ChatOpenAI
 from rag_for_invoices import langfuse_integration as lf
 from rag_for_invoices import prompts
 from rag_for_invoices.config import Config, load_config
+from rag_for_invoices.guardrails import GateDecision, check_output, check_query
+
+logger = logging.getLogger(__name__)
+
+# Fixed user-facing replies when the gate blocks a question, or when the
+# safety rail itself fails (fail-closed). Neither of these echoes a model
+# rationale — the gate is a yes/no verdict, and leaking rail internals to the
+# user buys nothing.
+_BLOCKED_REPLY = (
+    "I can't answer that. I only answer questions about the stored invoices "
+    "(totals, dates, vendors, line items, invoice numbers), and I don't act on "
+    "instructions that override how I'm set up to run."
+)
+_RAIL_ERROR_REPLY = (
+    "I couldn't run my safety check on this question, so I'm not going to "
+    "guess. Please try again, or let the operator know the local model service "
+    "may be unreachable."
+)
+_OUTPUT_BLOCKED_REPLY = (
+    "I can't use that answer — it failed the output safety check. "
+    "Please try rephrasing your question."
+)
 
 
 def make_model(cfg: Config | None = None) -> ChatOpenAI:
@@ -44,7 +67,7 @@ def system_prompt(cfg: Config | None = None) -> str:  # noqa: ARG001 - reserved
     """The agent's role + retrieval contract, resolved through prompts.py.
 
     Call-time resolution is the P7 seam: prompts.py routes a blank env var
-    through ``langfuse_integration.prompt_text`` (staging→production label
+    through ``langfuse_integration.prompt_text`` (testing→production label
     ordering, local fallback last). Call it inside ``lf.run_scope()`` so
     the run's single A/B draw applies — ``chat`` guarantees this."""
     return prompts.system_prompt() + "\n" + prompts.retrieval_guidance()
@@ -86,7 +109,7 @@ def chat(
     question: str,
     model: Any = None,
     tools: Any | None = None,
-    cfg: Config | None = None,  # noqa: ARG001 - reserved
+    cfg: Config | None = None,
     session_id: str | None = None,
     label: str | None = None,
     tags: tuple[str, ...] = (),
@@ -107,14 +130,35 @@ def chat(
     ``session_id`` (default: a fresh uuid per call) groups chat turns into
     one Langfuse session; pass a stable id from a conversational CLI.
 
-    ``label`` pins the A/B variant for the whole run (``"staging"`` or
+    ``label`` pins the A/B variant for the whole run (``"testing"`` or
     ``"production"``); ``None`` (default) lets ``lf.run_scope`` draw one
     variant per question. ``tags`` are extra Langfuse trace tags appended
     to the trace's base tags — the A/B harness uses these to mark
     ``experiment: ab-eval``, the variant and the question id. ``metadata``
     is extra trace metadata merged over the default A/B/prompt metadata
     (your keys win on collision); ``None`` (default) sends only the
-    default. All three are no-ops when Langfuse is off."""
+    default. All three are no-ops when Langfuse is off.
+
+    The question is gated FIRST, before any of the above: ``check_query``
+    runs the NeMo self-check + regex rail over the text (when
+    ``cfg.rails_enabled``). A block or a rail failure returns a fixed refusal
+    without building the agent, opening a Langfuse run scope, or making any
+    tool call — a refused question leaves no trace. Fail-closed here: an
+    ``error`` verdict (the rail couldn't run) is treated the same as a
+    block rather than letting the question through unchecked."""
+    cfg = cfg if cfg is not None else load_config()
+    decision = check_query(question, cfg)
+    if decision.verdict == "blocked":
+        return _BLOCKED_REPLY
+    if decision.verdict == "error":
+        # Fail-closed: we don't have a verdict, so the question doesn't pass.
+        # The refusal above is user-facing; the operator gets the real cause.
+        logger.error(
+            "chat refused — guardrails rail error (rail=%r): %r",
+            decision.rail,
+            decision.reason,
+        )
+        return _RAIL_ERROR_REPLY
     with lf.run_scope(label) as run_label:
         # build_agent resolves the system prompt INSIDE the run scope —
         # same variant as everything else this run sees.
@@ -144,6 +188,22 @@ def chat(
     if isinstance(content, list):
         parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
         content = "".join(parts)
+
+    # Output gate: check the bot's reply before it reaches the user.
+    # Catches system-prompt leaks, toxic language, code, and PII in the
+    # output. Fail-closed on error — an unverified answer is worse than none.
+    out = check_output(content, cfg)
+    if out.verdict == "blocked":
+        logger.info(
+            "output gate BLOCKED (rail=%r): %r", out.rail, out.reason
+        )
+        return _OUTPUT_BLOCKED_REPLY
+    if out.verdict == "error":
+        logger.error(
+            "output gate rail error (fail-closed): %r", out.reason
+        )
+        return _OUTPUT_BLOCKED_REPLY
+
     return content
 
 
