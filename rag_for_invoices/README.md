@@ -1,10 +1,12 @@
-# rag-for-invoices
+# RAG Pipeline for Invoice ingestion and Agentic Retrieval
 
 Local RAG invoice assistant: unattended OCR extraction of invoice images,
 four-way storage, and a chat agent that answers questions about what was
 ingested — quoting stored values verbatim and never inventing ones.
 
 Built entirely on local Ollama models. No cloud LLM calls.
+
+![](./rag_invoice_architecture.png)
 
 ## How it works
 
