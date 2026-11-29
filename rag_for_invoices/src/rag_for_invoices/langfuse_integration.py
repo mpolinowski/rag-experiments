@@ -295,7 +295,7 @@ def get_dataset_items(name: str) -> list[dict[str, Any]] | None:
         return None
     if dataset is None:
         return None
-    data = getattr(dataset, "data", None)
+    data = getattr(dataset, "items", None)
     if not data:
         return None
 
