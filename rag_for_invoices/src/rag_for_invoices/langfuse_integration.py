@@ -64,6 +64,11 @@ logger = logging.getLogger(__name__)
 TRACE_NAME = "RAG for Invoices Agent"
 TRACE_TAGS = ("rag-for-invoices", "langgraph")
 
+# P1: name of the structured event emitted per extraction attempt — one
+# Langfuse Event observation whose metadata carries the per-field quality
+# breakdown, so an ingestion-quality drop is diagnosable by field.
+INGESTION_EVENT_NAME = "extraction_attempt"
+
 # A/B: fraction of runs that may be served the "testing" variants.
 DEFAULT_AB_RATIO = 0.5
 _AB_RATIO_ENV = "LANGFUSE_AB_RATIO"
@@ -393,6 +398,40 @@ def flush() -> None:
         logger.warning("Langfuse flush failed: %s", exc)
 
 
+def ingestion_event(
+    metrics: dict[str, Any] | None,
+    *,
+    image_path: str | None = None,
+    outcome: str | None = None,
+) -> None:
+    """Record one extraction attempt as a structured Langfuse event (P1).
+
+    The per-field score breakdown from ``quality.assess`` (``score``,
+    ``missing_fields``, ``hard_failures``, the line/total consistency
+    components, ...) lands as the event's metadata, so an ingestion-quality
+    drop shows in Langfuse *which fields fail*, not just the aggregate
+    score. The image path and the attempt's outcome live in the event's
+    input/output for easy filtering.
+
+    Same fail-soft contract as the rest of this module: a no-op when
+    Langfuse is unconfigured or the client failed to create, and failures
+    are logged, never raised — telemetry must not break an unattended
+    ingestion run.
+    """
+    client = _get_client()
+    if client is None:
+        return
+    try:
+        client.create_event(
+            name=INGESTION_EVENT_NAME,
+            input={"image_path": image_path},
+            output={"outcome": outcome},
+            metadata=metrics,
+        )
+    except Exception as exc:  # noqa: BLE001 - never lose an ingestion over telemetry
+        logger.warning("Langfuse ingestion event failed: %s", exc)
+
+
 def reset() -> None:
     """Drop the cached client and prompt caches (tests, and good hygiene)."""
     global _client, _client_failed
@@ -410,6 +449,7 @@ __all__ = [
     "ab_ratio",
     "flush",
     "get_dataset_items",
+    "ingestion_event",
     "is_configured",
     "prompt_exists",
     "prompt_text",

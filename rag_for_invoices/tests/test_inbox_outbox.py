@@ -218,8 +218,9 @@ class TestProcessInbox:
         md_text = Path(first["markdown_path"]).read_text(encoding="utf-8")
         assert "INV-2026-0042" in md_text
 
-        # Row is keyed by the ORIGINAL inbox path, tracking columns point at
-        # the outbox, and the cross-store id agrees.
+        # Row is keyed by the ORIGINAL inbox path (first good image processed
+        # in sorted inbox order), tracking columns point at the outbox, and
+        # the cross-store id agrees.
         row = storage.sqlite().get_by_image_path(inbox / "invoice1.jpg")
         assert row is not None
         assert row["id"] == first["row_id"]
@@ -233,20 +234,77 @@ class TestProcessInbox:
         assert first["chunks"] >= 1
         assert storage.chroma().collection_count() >= first["chunks"]
 
+        # --- identity: the other six "good" images carry the SAME payload
+        # (same invoice number, due date, total) as invoice1, so the P1
+        # invariant collapses them into the first row — one invoice, one row,
+        # stable id — instead of six copies. Sorted inbox order is what made
+        # invoice1's row win. ---
+        for name in (f"invoice{i}.jpg" for i in range(2, 8)):
+            twin = _by_name(report["results"], name)
+            assert twin["identity_action"] == "merged"
+            assert twin["row_id"] == first["row_id"]  # stable id across re-ingest
+            assert twin["chunks"] == 0  # stored row's text/chunks stay untouched
+            assert twin["extraction_status"] == OUTCOME_SUCCESS
+            # The duplicate's outputs still land in the day dir and its file
+            # still moves out — the merge is about the store, not the batch.
+            assert (day_dir / f"{name[:-4]}_original.jpg").exists()
+            assert (day_dir / f"{name[:-4]}_processed.jpg").exists()
+        # Every duplicate image is linked as a source on the kept row.
+        db = storage.sqlite()
+        sources = [
+            r["image_path"] for r in db._conn.execute(
+                "SELECT image_path FROM invoice_sources WHERE invoice_id=?",
+                (first["row_id"],),
+            )
+        ]
+        assert len(sources) == 6
+        assert all(Path(p).name == f"invoice{i}.jpg" for i, p in zip(range(2, 8), sorted(sources)))
+
         # --- partial: 4 attempts, best = attempt 1, kept as RETRYABLE. ---
-        part = _by_name(report["results"], "invoice8.jpg")
+        part = _by_name(report["results"], "invoice10.jpg")
+        assert part["identity_action"] == "created"
         assert part["extraction_status"] == OUTCOME_RETRYABLE
         assert part["ocr_retries"] == 4
         assert part["best_score"] == 0.4667
         assert part["best"]["attempt"] == 1
         assert part["best"]["outcome"] == OUTCOME_RETRYABLE
-        row8 = storage.sqlite().get_by_image_path(inbox / "invoice8.jpg")
-        assert row8["extraction_status"] == OUTCOME_RETRYABLE
-        assert row8["ocr_retries"] == 4
-        assert row8["best_score"] == 0.4667
-        assert row8["clean_text"]
-        assert (outbox / day / "invoice8_processed.jpg").exists()
-        assert (outbox / day / "invoice8_original.jpg").exists()
+        # invoice10 is the first partial in sorted inbox order — its row owns
+        # the partials' identity (created with this run's retry stats; the
+        # later quarantines only flip the flag, asserted below).
+        row10 = storage.sqlite().get_by_image_path(inbox / "invoice10.jpg")
+        assert row10["id"] == part["row_id"]
+        assert row10["ocr_retries"] == 4
+        assert row10["best_score"] == 0.4667
+        assert row10["clean_text"]
+        assert (outbox / day / "invoice10_processed.jpg").exists()
+        assert (outbox / day / "invoice10_original.jpg").exists()
+
+        # The other four partials share the identity with an *unverifiable*
+        # (ERROR) total — a conflict, not a merge: the stored row wins and is
+        # flagged for human review; the duplicate leaves no row of its own.
+        for name in ("invoice8.jpg", "invoice9.jpg", "invoice11.jpg", "invoice12.jpg"):
+            dup = _by_name(report["results"], name)
+            assert dup["identity_action"] == "quarantined"
+            assert dup["extraction_status"] == "MANUAL_REVIEW"
+            assert dup["row_id"] == part["row_id"]
+            assert dup["chunks"] == 0
+            assert "conflicting total" in dup["conflict"]
+            # The duplicate never gets its own row — the kept row wins.
+            assert storage.sqlite().get_by_image_path(inbox / name) is None
+        row10b = storage.sqlite().get(part["row_id"])
+        assert row10b["extraction_status"] == "MANUAL_REVIEW"
+        dup_sources = db._conn.execute(
+            "SELECT image_path, note FROM invoice_sources WHERE invoice_id=?",
+            (part["row_id"],),
+        ).fetchall()
+        assert len(dup_sources) == 4
+        assert all("conflicting total" in r["note"] for r in dup_sources)
+
+        # The whole store agrees with the invariant: 1 good identity row +
+        # 1 partial identity row + 3 path-keyed (unidentified) down rows
+        # = 5 rows, not 15.
+        count = db._conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0]
+        assert count == 5
 
         # The knob schedule actually ran, cumulative as promised.
         hist = store.cycle_history(inbox / "invoice8.jpg")
@@ -281,6 +339,81 @@ class TestProcessInbox:
         mds = [p.name for p in (outbox / day).iterdir() if p.name.endswith("_invoice.md")]
         assert len(mds) == len({p.name for p in (outbox / day).iterdir()
                                 if p.name.endswith("_invoice.md")}) == 12
+
+    def test_conflicting_total_is_quarantined_and_kept_row_flagged(
+        self, store, storage, tmp_path, monkeypatch
+    ):
+        """Two images, same invoice identity, *different* totals.
+
+        The P1 contract: the first row wins verbatim, the second is a
+        conflict — quarantine, not over-write. The report must carry the
+        conflict, the stored row must be flagged MANUAL_REVIEW, and the
+        duplicate must leave no row of its own behind."""
+        inbox = tmp_path / "inbox"
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        names = ["invoice1.jpg", "invoice2.jpg"]
+        _copy_images(inbox, names)
+
+        base = {
+            "invoice_number": "INV-QUAR",
+            "invoice_date": "2026-05-15",
+            "due_date": "2026-06-01",
+            "bill_from": {"name": "Alpha Supplies"},
+            "bill_to": {"name": "Beta Works"},
+            "line_items": [
+                {"description": "Line", "quantity": 2, "unit": "hour",
+                 "unit_price": 50.0, "amount": 100.0},
+            ],
+            "subtotal": 100.0,
+        }
+        payload_a = {**base, "total": 100.0}   # clean: line sum == total
+        payload_b = {**base, "total": 999.0}   # same identity, conflicting total
+
+        b64_to_kind: dict[str, str] = {}
+        for name, kind in zip(names, ("a", "b")):
+            attempts = 1 if kind == "a" else 4  # B hard-fails, runs the budget
+            for cfg in _attempt_configs(attempts):
+                image = inbox / name
+                data = encode_image(real_process(load_image(image), cfg), image)
+                b64_to_kind[base64.b64encode(data).decode()] = kind
+
+        def fake(prompt: str, b64: str) -> str:
+            payload = payload_a if b64_to_kind.get(b64) == "a" else payload_b
+            return json.dumps(payload, ensure_ascii=False)
+
+        monkeypatch.setattr(invoice_html, "generate", fake)
+        monkeypatch.setattr(invoice_json, "generate", fake)
+
+        report = loop.process_inbox(inbox, outbox, store)
+        assert report["processed"] == 2
+        assert report["errors"] == []
+
+        res_a = _by_name(report["results"], "invoice1.jpg")
+        res_b = _by_name(report["results"], "invoice2.jpg")
+        assert res_a["identity_action"] == "created"
+        assert res_a["extraction_status"] == OUTCOME_SUCCESS
+        assert res_b["identity_action"] == "quarantined"
+        assert res_b["extraction_status"] == "MANUAL_REVIEW"
+        assert "conflicting total" in res_b["conflict"]
+        # The duplicate resolves to the kept row — never its own line.
+        assert res_b["row_id"] == res_a["row_id"]
+        assert res_b["chunks"] == 0
+
+        db = storage.sqlite()
+        kept = db.get(res_a["row_id"])
+        assert kept["extraction_status"] == "MANUAL_REVIEW"  # flagged, auditable
+        assert kept["total"] == payload_a["total"]            # data untouched
+        assert kept["clean_text"]                              # text untouched
+        assert db.get_by_image_path(inbox / "invoice2.jpg") is None
+
+        sources = db._conn.execute(
+            "SELECT image_path, note FROM invoice_sources WHERE invoice_id=?",
+            (res_a["row_id"],),
+        ).fetchall()
+        assert len(sources) == 1
+        assert Path(sources[0][0]).name == "invoice2.jpg"
+        assert "conflicting total" in (sources[0][1] or "")
 
     def test_missing_inbox_dir_raises_file_not_found(self, store, tmp_path):
         with pytest.raises(FileNotFoundError):
@@ -524,3 +657,52 @@ class TestSetTracking:
             db.set_tracking(row_id, bogus_column="nope")
         with pytest.raises(ValueError):
             db.set_tracking(row_id)  # an empty update is a bug in the caller
+
+
+class TestDeleteChunksForRow:
+    """P1 dedupe seam: remove one row's chunks by id, leave the rest alone.
+
+    The dedupe script (``scripts/dedupe_existing.py``) is the consumer — these
+    tests pin the contract: targeted deletion, empty-set no-op, and failures
+    that propagate rather than reading as "nothing to delete"."""
+
+    _MD_A = "# Invoice A\n\nAcme Corp, one line for a hundred."
+    _MD_B = "# Invoice B\n\nGlobex Ltd, two lines for a couple."
+
+    def test_delete_chunks_for_row_with_no_chunks_returns_zero(self, storage):
+        c = storage.chroma()
+        assert c.collection_count() == 0
+        # Empty collection: the delete call must not run or raise.
+        assert c.delete_chunks_for_row(99) == 0
+
+    def test_delete_chunks_for_row_removes_only_that_row(self, storage):
+        db = storage.sqlite()
+        c = storage.chroma()
+        path_a = Path("/seed/invoice_a.png")
+        path_b = Path("/seed/invoice_b.png")
+        row_a = db.upsert_invoice(GOOD_PAYLOAD, str(path_a))
+        row_b = db.upsert_invoice(GOOD_PAYLOAD, str(path_b))
+        assert c.add_chunks(row_a, self._MD_A) >= 1
+        assert c.add_chunks(row_b, self._MD_B) >= 1
+        both = c.collection_count()
+        assert both >= 2
+
+        n_a = len(c._existing_ids(row_a))  # noqa: SLF001 -- test-only
+        assert n_a >= 1
+        removed = c.delete_chunks_for_row(row_a)
+        assert removed == n_a
+        # Row A's chunks are gone; row B's remain, untouched.
+        assert c.delete_chunks_for_row(row_a) == 0  # nothing left to remove
+        assert c.collection_count() == both - removed
+        assert c.delete_chunks_for_row(row_b) >= 1
+
+    def test_delete_chunks_for_row_propagates_store_failures(self, storage, monkeypatch):
+        c = storage.chroma()
+        monkeypatch.setattr(
+            c._store,
+            "get",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("chroma down")),
+        )
+        # A lookup failure must NOT be read as "no chunks" and silently no-op.
+        with pytest.raises(RuntimeError, match="chroma down"):
+            c.delete_chunks_for_row(1)

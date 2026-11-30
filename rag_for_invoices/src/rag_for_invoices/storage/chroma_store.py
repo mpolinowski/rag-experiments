@@ -86,6 +86,18 @@ class ChromaStore:
         result = self._store.get(where={"invoice_id": row_id}, include=[])
         return set(result.get("ids") or [])
 
+    def delete_chunks_for_row(self, row_id: int) -> int:
+        """Remove all of this row's chunks by id and return how many went.
+
+        Targeted deletion — the same discipline as ``add_chunks`` pruning stale
+        ids — never a collection reset. A lookup failure propagates instead of
+        reading as "nothing to delete": silently skipping cleanup would leave
+        orphan chunks behind with no trace in the report."""
+        ids = self._existing_ids(row_id)
+        if ids:
+            self._store.delete(ids=sorted(ids))
+        return len(ids)
+
     # -- reads -----------------------------------------------------------------
 
     def search(self, query: str, k: int = 5) -> list[dict]:

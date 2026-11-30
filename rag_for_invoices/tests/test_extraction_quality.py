@@ -139,3 +139,92 @@ def test_extraction_assess_never_raises_on_garbage():
 
     assert 0.0 <= report.score <= 1.0
     assert report.error_count == 4
+
+
+# --- P1 named hard checks -------------------------------------------------------
+
+def test_perfect_payload_passes_all_named_checks():
+    report = assess(GOOD_PAYLOAD, failed=[])
+
+    assert report.hard_failures == ()
+
+
+def test_role_swapped_bill_from_and_bill_to_is_flagged():
+    """The failure mode P1 exists for: both sides read as the same party."""
+    payload = {**GOOD_PAYLOAD, "bill_from": {"name": "Tech Solutions", "address": "1 Way"},
+               "bill_to": {"name": "Tech Solutions", "address": "1 Way"}}
+
+    assert assess(payload, []).hard_failures == ("bill_from_equals_bill_to",)
+
+
+def test_same_party_shared_object_is_flagged():
+    party = {"name": "Tech Solutions"}
+    payload = {**GOOD_PAYLOAD, "bill_from": party, "bill_to": party}
+
+    assert "bill_from_equals_bill_to" in assess(payload, []).hard_failures
+
+
+def test_distinct_parties_are_not_flagged():
+    assert "bill_from_equals_bill_to" not in assess(GOOD_PAYLOAD, []).hard_failures
+
+
+def test_error_marked_party_is_not_judged():
+    """Absent parties already pay the fields penalty — the check doesn't re-punish."""
+    payload = {**GOOD_PAYLOAD, "bill_to": "ERROR"}
+
+    assert "bill_from_equals_bill_to" not in assess(payload, failed=["bill_to"]).hard_failures
+
+
+def test_line_sum_mismatching_subtotal_is_flagged():
+    payload = {**GOOD_PAYLOAD, "subtotal": 40.0}  # lines sum to 80.0
+
+    assert assess(payload, []).hard_failures == ("line_sum_mismatch",)
+
+
+def test_line_sum_within_tolerance_is_not_flagged():
+    """Same rounding rule as the informational flag: 1% of the subtotal."""
+    payload = {**GOOD_PAYLOAD, "subtotal": 80.75}  # off by 0.75 <= 1% of 80.75
+
+    assert "line_sum_mismatch" not in assess(payload, []).hard_failures
+
+
+def test_line_sum_falls_back_to_total_when_subtotal_absent():
+    """No subtotal on the payload: check against the total instead."""
+    good = assess(GOOD_PAYLOAD, [])  # 8 lines x 10.0 = 80.0 = total
+    bad = assess({**GOOD_PAYLOAD, "total": 70.0}, [])  # off by 10 > 0.70
+
+    assert "line_sum_mismatch" not in good.hard_failures
+    assert "line_sum_mismatch" in bad.hard_failures
+
+
+def test_tax_math_mismatch_is_flagged():
+    payload = {**GOOD_PAYLOAD, "subtotal": 80.0, "tax_rate": 8.5, "total": 95.0}
+    # 80 * 1.085 = 86.8 — off by 8.2 > 0.895.
+
+    assert "tax_math_mismatch" in assess(payload, []).hard_failures
+
+
+def test_correct_tax_math_is_not_flagged():
+    payload = {**GOOD_PAYLOAD, "subtotal": 80.0, "tax_rate": 8.5, "total": 86.80}
+
+    assert assess(payload, []).hard_failures == ()
+
+
+def test_hard_checks_not_judged_without_their_fields():
+    """GOOD_PAYLOAD has no subtotal/tax fields at all: nothing to judge."""
+    no_parties = {k: v for k, v in GOOD_PAYLOAD.items() if k not in ("bill_from", "bill_to")}
+
+    assert assess(GOOD_PAYLOAD, []).hard_failures == ()
+    assert assess(no_parties, []).hard_failures == ()
+    assert assess(None, failed=["total"]).hard_failures == ()
+
+
+def test_hard_failures_do_not_change_the_score():
+    """Score is the leniency dial; the checks carry the verdict. Mirrors the
+    pinned informational-flag independence (score formula untouched)."""
+    clean = assess(GOOD_PAYLOAD, []).score
+    swapped = assess({**GOOD_PAYLOAD, "bill_to": {"name": "Acme"}}, []).score
+    bad_sum = assess({**GOOD_PAYLOAD, "subtotal": 40.0}, []).score
+
+    assert swapped == clean
+    assert bad_sum == clean

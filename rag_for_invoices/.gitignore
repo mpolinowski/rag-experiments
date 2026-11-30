@@ -1,6 +1,9 @@
 # Runtime artifacts — never commit extracted data or databases
 src/rag_for_invoices/outbox/
 src/rag_for_invoices/db/
+data/
+# P1 dedupe/merge evidence (live-store dump, gold run) — keep out of git
+p1_evidence/
 *.sqlite
 *.sqlite3
 

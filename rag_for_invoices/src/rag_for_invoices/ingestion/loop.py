@@ -39,6 +39,7 @@ from pathlib import Path
 import requests
 from langchain_openai import OpenAIEmbeddings
 
+from .. import langfuse_integration
 from ..config import load_config
 from ..guardrails import check_ingestion
 from ..storage import ChromaStore, InvoiceStore, clean_text
@@ -196,6 +197,20 @@ def _run_attempt(
 
     quality = assess(payload, failed)
     outcome = _outcome_for(payload, quality.score, attempt)
+    if quality.hard_failures and outcome == OUTCOME_SUCCESS:
+        # A high score on a self-contradictory payload is not a pass — the
+        # named checks are the verdict the score can't give. Downgrade to
+        # manual review; the attempt still counts toward the cycle, so the
+        # agent may retry with different knobs or the cycle finalizes with
+        # its budget spent.
+        outcome = OUTCOME_MANUAL_REVIEW
+    if quality.missing_fields and outcome == OUTCOME_SUCCESS:
+        # Same principle, weaker signal: a payload that failed to extract
+        # some of the six headline fields is not a pass, no matter how good
+        # its numbers look — a 5-of-6-fields payload can still score above
+        # 0.8, which the score formula cannot express. Downgrade to manual
+        # review so the missing field is visible before anything is stored.
+        outcome = OUTCOME_MANUAL_REVIEW
     config_dict = dataclasses.asdict(cfg)
     store.record_attempt(
         image,
@@ -208,6 +223,14 @@ def _run_attempt(
         enhanced_bytes if payload is not None else None,  # BLOB contract: NULL when extraction failed
         payload,
         html,
+    )
+    # P1: the per-field breakdown goes to Langfuse as structured metadata,
+    # so an ingestion-quality drop shows WHICH fields fail, not just the
+    # aggregate score. No-op (and failure-proof) when Langfuse is off.
+    langfuse_integration.ingestion_event(
+        quality.to_metrics_dict(),
+        image_path=str(image),
+        outcome=outcome,
     )
     return {
         "outcome": outcome,
@@ -222,7 +245,38 @@ def _run_attempt(
 def _attempt_report(image: Path, cycle: int, attempt: int, result: dict) -> dict:
     """Mid-cycle answer: the attempt's numbers + a hint steering the agent."""
     report: dict = {"image": str(image), "cycle": cycle, "attempt": attempt, **result}
-    if result["outcome"] == OUTCOME_RETRYABLE:
+    # Hard-check failures outrank every other hint: the fields may all be
+    # present but contradict each other, and 'metrics.hard_failures' names
+    # exactly which. (Pinned RETRYABLE text below stays untouched.)
+    hard_failures = result["metrics"].get("hard_failures") or []
+    if result["outcome"] != OUTCOME_SUCCESS and result["outcome"] != OUTCOME_ERROR and hard_failures:
+        report["hint"] = (
+            f"the payload passed scoring but failed the named consistency "
+            f"checks: {', '.join(hard_failures)} (see 'metrics.hard_failures'). "
+            "The fields it got contradict each other — a high score is not a "
+            f"pass. Attempt {attempt} of {MAX_ATTEMPTS} is recorded; retry with "
+            "different knobs while budget remains, or let the cycle finalize "
+            "for manual review."
+        )
+    elif (
+        result["outcome"] == OUTCOME_MANUAL_REVIEW
+        and result["metrics"].get("missing_fields")
+        and not hard_failures
+    ):
+        # The missing-field gate fired: the attempt scored as a pass but
+        # failed to extract some of the six headline fields, so it was held
+        # for manual review. (Only here — the hard-failures hint above keeps
+        # precedence, and the pinned RETRYABLE text below stays untouched.)
+        missing = result["metrics"]["missing_fields"]
+        report["hint"] = (
+            f"the payload scored {result['score']:.4f} but is missing the "
+            f"field(s) {', '.join(missing)} (see 'metrics.missing_fields'), so "
+            f"it was held for manual review instead of passing. Attempt "
+            f"{attempt} of {MAX_ATTEMPTS} is recorded; retry with different "
+            "knobs while budget remains, or let the cycle finalize for "
+            "manual review."
+        )
+    elif result["outcome"] == OUTCOME_RETRYABLE:
         report["hint"] = (
             f"score {result['score']:.4f} is below the {SUCCESS_THRESHOLD} pass "
             f"threshold; attempt {attempt} of {MAX_ATTEMPTS} is recorded. Inspect "
@@ -263,19 +317,19 @@ def _payload_failed_fields(payload: dict) -> list[str]:
 def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
     """Close the cycle.
 
-    Picks the best attempt of the cycle (max score, tie → earliest attempt),
-    refuses to clobber a better extraction kept by an earlier cycle, and — on
-    a win — writes the output files, upserts the ground-truth row, chunks the
-    markdown, and promotes the winning enhanced image. Legacy report shape is
-    preserved (``image/json/markdown/storage``) on top of the cycle keys.
+    Picks the cycle's best attempt — a consistent attempt beats a
+    contradictory one at a higher score (see ``_best_attempt``); attempt
+    order breaks score ties — refuses to clobber a better extraction kept by
+    an earlier cycle, and — on a win — writes the output files, upserts the
+    ground-truth row, chunks the markdown, and promotes the winning enhanced
+    image. Legacy report shape is preserved (``image/json/markdown/storage``)
+    on top of the cycle keys.
     The source image stays where it is (the POC moves it to ``outbox/`` at
     this step; here the disposition is ``"in-place"``)."""
     attempts = store.cycle_history(image).get("attempts", [])
     if not attempts:
         raise RuntimeError(f"cycle {cycle} for {image} has no attempts to finalize")
-    # attempts is attempt-ordered, so max(score, -attempt) = best score,
-    # earliest attempt wins ties.
-    best = max(attempts, key=lambda r: (r["score"], -r["attempt"]))
+    best = _best_attempt(attempts)
     best_score = best["score"]
 
     report: dict = {
@@ -416,18 +470,36 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
             "reason": "blocked by the guardrail gate — no ground-truth row and no chunks",
         }
     else:
-        # Ground truth: one row per invoice, upserted by the source image path.
+        # Ground truth: one row per invoice — keyed by the invoice *identity*
+        # (invoice_number, due_date), with the legacy path-keyed upsert as
+        # the fallback for identities the OCR couldn't resolve.
         inv_store = _sqlite_store()
-        row_id = inv_store.upsert_invoice(payload, str(image))
+        upsert = inv_store.upsert_invoice_by_identity(payload, str(image))
         storage_report: dict = {
-            "row_id": row_id,
+            "row_id": upsert.row_id,
+            "identity_action": upsert.action,
             "image": str(image),
             "disposition": "in-place",
             "chunks": 0,
         }
-        if md_path is not None and bool((markdown or "").strip()):
-            inv_store.set_clean_text(row_id, clean_text(markdown))
-            storage_report["chunks"] = _chroma_store().add_chunks(row_id, markdown)
+        if upsert.conflict:
+            # Quarantined: a stored row holds this identity with a
+            # different (or unverifiable) total. The stored row wins — its
+            # data, clean_text, and chunks all stay — and it was flagged
+            # MANUAL_REVIEW in the store. The contradiction survives in
+            # the report and the source link.
+            storage_report["conflict"] = upsert.conflict
+            report["extraction_status"] = "MANUAL_REVIEW"
+        elif upsert.action == "merged":
+            # Re-ingest of an already-stored identity whose total matches:
+            # the stored row stays verbatim; this image was linked as a
+            # source. Overwriting its text/chunks from a different run
+            # would violate the stored-row-untouched contract.
+            storage_report["note"] = "merged: identity and total match the stored row"
+        elif md_path is not None and bool((markdown or "").strip()):
+            # created / unidentified: a fresh row owns this run's text.
+            inv_store.set_clean_text(upsert.row_id, clean_text(markdown))
+            storage_report["chunks"] = _chroma_store().add_chunks(upsert.row_id, markdown)
         else:
             storage_report["note"] = "clean_text/Chroma skipped (no non-empty markdown)"
         report["storage"] = storage_report
@@ -545,9 +617,28 @@ def _move_original(image: Path, day_dir: Path) -> Path:
 
 
 def _best_attempt(attempts: list[dict]) -> dict:
-    """The cycle's winner: best score, earliest attempt on a tie (the schedule
-    is deterministic, so the first attempt to reach the score got there first)."""
-    return max(attempts, key=lambda r: (r["score"], -r["attempt"]))
+    """The cycle's winner.
+
+    A consistent attempt beats a contradictory one with a higher score —
+    MISSION's "verdict > score": a self-contradictory 1.0 must not displace
+    a consistent 0.9. An attempt is contradictory when its stored metrics
+    list a non-empty ``hard_failures``; pre-P1 rows lack the metric and read
+    as clean, so old history still orders by score. The pools fall back
+    (all-payload → all) only when nothing cleaner exists, so an all-failed
+    or all-no-payload cycle still hands *something* over for review."""
+    def _row_has_payload(row: dict) -> bool:
+        return row.get("payload") is not None
+
+    def _row_hard_fails(row: dict) -> bool:
+        metrics = row.get("metrics")
+        return bool(metrics and metrics.get("hard_failures"))
+
+    pool = [a for a in attempts if _row_has_payload(a) and not _row_hard_fails(a)]
+    if not pool:
+        pool = [a for a in attempts if _row_has_payload(a)]
+    if not pool:
+        pool = list(attempts)
+    return max(pool, key=lambda r: (r["score"], -r["attempt"]))
 
 
 def _finalize_to_outbox(
@@ -611,7 +702,9 @@ def _finalize_to_outbox(
         # Every attempt failed (e.g. Ollama was down the whole cycle): no
         # ground-truth payload to store, but the row exists so the tracking
         # book — and any re-scan — knows this invoice was seen and failed.
-        row_id = inv_store.upsert_invoice({}, str(image))
+        # Empty payload resolves no identity, so this is the ``unidentified``
+        # path-keyed branch of the identity upsert — same row as before.
+        row_id = inv_store.upsert_invoice_by_identity({}, str(image)).row_id
         moved = _move_original(image, day_dir)
         inv_store.set_tracking(
             row_id,
@@ -627,6 +720,7 @@ def _finalize_to_outbox(
             **base,
             "disposition": "outbox",
             "extraction_status": best["outcome"],
+            "identity_action": "unidentified",
             "original_path": str(moved),
             "processed_path": None,
             "markdown_path": None,
@@ -684,33 +778,52 @@ def _finalize_to_outbox(
             },
         }
 
-    row_id = inv_store.upsert_invoice(payload, str(image))
+    upsert = inv_store.upsert_invoice_by_identity(payload, str(image))
+    row_id = upsert.row_id
     md_written = bool(markdown.strip())
-    if md_written:
+    if md_written and upsert.action in ("created", "unidentified"):
+        # A fresh row owns this run's text; a stored row (merged or
+        # quarantined) wins verbatim — data, clean_text, and chunks all stay.
         inv_store.set_clean_text(row_id, clean_text(markdown))
-    chunks = _chroma_store().add_chunks(row_id, markdown) if md_written else 0
+        chunks = _chroma_store().add_chunks(row_id, markdown)
+    else:
+        chunks = 0
+    # Quarantined: the upsert already flagged the stored row MANUAL_REVIEW —
+    # the report below must agree; best["outcome"] must never clobber it.
+    quarantined = upsert.conflict is not None
 
     moved = _move_original(image, day_dir)
-    inv_store.set_tracking(
-        row_id,
-        extraction_status=best["outcome"],
-        ocr_retries=ocr_retries,
-        best_score=best_score,
-        markdown_path=str(md_path) if md_written else None,
-        original_path=str(moved),
-        processed_path=str(processed_path),
-    )
+    if upsert.action in ("created", "unidentified"):
+        # A fresh or path-keyed row is ours: record this run in the tracking
+        # book. A stored row (merged or quarantined) stays untouched — the
+        # first run's tracking book wins, so it keeps pointing at the
+        # original that created the row, not at whichever duplicate landed
+        # last.
+        inv_store.set_tracking(
+            row_id,
+            extraction_status=best["outcome"],
+            ocr_retries=ocr_retries,
+            best_score=best_score,
+            markdown_path=str(md_path) if md_written else None,
+            original_path=str(moved),
+            processed_path=str(processed_path),
+        )
     store.finalize_best(image, cycle, best["id"], str(processed_path))
     result: dict = {
         **base,
         "disposition": "outbox",
-        "extraction_status": best["outcome"],
+        "extraction_status": "MANUAL_REVIEW" if quarantined else best["outcome"],
+        "identity_action": upsert.action,
         "original_path": str(moved),
         "processed_path": str(processed_path),
         "markdown_path": str(md_path) if md_written else None,
         "row_id": row_id,
         "chunks": chunks,
     }
+    if quarantined:
+        # The stored row holds this identity; the stored extraction wins.
+        # The contradiction is data: it must read plainly out of the report.
+        result["conflict"] = upsert.conflict
     if decision.verdict == "error":
         # Failed-open: the row exists, but the batch must show the rail
         # never got a verdict on this one.

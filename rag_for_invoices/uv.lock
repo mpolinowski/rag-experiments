@@ -2924,9 +2924,13 @@ dependencies = [
     { name = "numpy" },
     { name = "openai" },
     { name = "opencv-python" },
-    { name = "pytest" },
     { name = "python-dotenv" },
     { name = "requests" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
 ]
 
 [package.metadata]
@@ -2948,10 +2952,12 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "openai", specifier = ">=3.58.0" },
     { name = "opencv-python", specifier = ">=5.1.0.95" },
-    { name = "pytest", specifier = ">=8.3.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "requests", specifier = ">=2.34.2" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8.3.0" }]
 
 [[package]]
 name = "referencing"

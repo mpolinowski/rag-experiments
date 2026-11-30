@@ -276,6 +276,78 @@ class TestExtract:
         )
 
 
+class TestHardGate:
+    """P1: the named consistency checks gate the outcome, not the score.
+    A full-score payload that contradicts itself must not succeed — and at
+    finalize it must not displace a consistent attempt either."""
+
+    def test_full_score_hard_failure_is_never_success(self, store, tmp_path, monkeypatch):
+        """Attempt 1, score 1.0, line sum 7200 misses the subtotal of 40:
+        MANUAL_REVIEW — and the cycle stays OPEN for a retry with different
+        knobs. The hint names the failing check."""
+        image = _copy_image(tmp_path, "invoice1.jpg")
+        _mock_generate(monkeypatch, {**GOOD_PAYLOAD, "subtotal": 40.0})
+
+        report = loop.extract_invoice_from_image(image, store)
+
+        assert report["score"] == 1.0
+        assert report["outcome"] == "MANUAL_REVIEW"
+        assert report["metrics"]["hard_failures"] == ["line_sum_mismatch"]
+        assert "line_sum_mismatch" in report["hint"]
+        assert "failed the named consistency checks" in report["hint"]
+        assert store.cycle_is_closed(image) is False
+        assert store.next_attempt(image) == (1, 2)
+
+    def test_verdict_beats_score_at_finalize(self, store, tmp_path, monkeypatch):
+        """Whole cycle contradictory: finalize still persists the
+        best-scoring contradiction for review (a payload is reviewable even
+        when wrong) — and the report doesn't pretend it passed."""
+        image = _copy_image(tmp_path, "invoice3.jpg")
+        _mock_generate(monkeypatch, {**GOOD_PAYLOAD, "subtotal": 40.0})
+
+        first = loop.extract_invoice_from_image(image, store)
+        r2 = loop.retry_preprocessing(image, store, {"clahe_clip": 3.0})
+        r3 = loop.retry_preprocessing(image, store, {"clahe_tile": 12})
+        final = loop.retry_preprocessing(image, store, {"sharpen_strength": 0.4})
+
+        assert (first["outcome"], r2["outcome"], r3["outcome"]) == (
+            "MANUAL_REVIEW", "MANUAL_REVIEW", "MANUAL_REVIEW",
+        )
+        # Attempt 4 finalizes: the highest contradiction (1.0, attempt 1)
+        # is the best available for review, and it is persisted.
+        assert final["best"]["attempt"] == 1
+        assert final["best"]["score"] == 1.0
+        assert final["best"]["outcome"] == "MANUAL_REVIEW"
+        assert final["storage"]["row_id"] >= 1
+        assert store.cycle_is_closed(image) is True
+
+    def test_consistent_attempt_beats_highbutcontradictory_at_finalize(
+        self, store, tmp_path, monkeypatch
+    ):
+        """Attempt 1 scores 1.0 but fails a named check; attempts 2..4 are
+        consistent at 0.4667 (RETRYABLE, budget ends on attempt 4). Finalize
+        must keep the *consistent* attempt 2 — a 0.9 with a straight
+        conscience outranks a 1.0 that lies."""
+        image = _copy_image(tmp_path, "invoice1.jpg")
+        _mock_generate(monkeypatch, {**GOOD_PAYLOAD, "subtotal": 40.0})
+        first = loop.extract_invoice_from_image(image, store)
+        assert first["outcome"] == "MANUAL_REVIEW"
+
+        _mock_generate(monkeypatch, PARTIAL_PAYLOAD)
+        r2 = loop.retry_preprocessing(image, store, {"clahe_clip": 3.0})
+        r3 = loop.retry_preprocessing(image, store, {"clahe_tile": 12})
+        final = loop.retry_preprocessing(image, store, {"sharpen_strength": 0.4})
+
+        assert (r2["outcome"], r3["outcome"]) == (OUTCOME_RETRYABLE, OUTCOME_RETRYABLE)
+        assert final["cycle"] == 1
+        assert final["best"]["attempt"] == 2
+        assert final["best"]["score"] == 0.4667
+        # The consistent attempt's payload is what lands in the store.
+        assert final["json"]["failed_fields"] == ["bill_to", "total"]
+        assert final["storage"]["row_id"] >= 1
+        assert store.cycle_is_closed(image) is True
+
+
 class TestRetry:
     def test_empty_changes_refused(self, store, tmp_path, monkeypatch):
         image = _copy_image(tmp_path, "invoice2.jpg")

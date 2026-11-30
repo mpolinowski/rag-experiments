@@ -18,6 +18,8 @@ Run with pytest::
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from rag_for_invoices import agent
@@ -72,11 +74,14 @@ class _FakeClient:
         prompts: dict[str, "str | dict[str, str]"] | None = None,
         error: Exception | None = None,
         configs: dict[str, object] | None = None,
+        event_error: Exception | None = None,
     ) -> None:
         self.prompts = prompts or {}
         self.configs = configs or {}
         self.error = error
+        self.event_error = event_error
         self.calls: list[tuple[str, str, str]] = []
+        self.events: list[dict] = []
 
     def get_prompt(self, name: str, type: str, label: str):
         self.calls.append((name, type, label))
@@ -89,6 +94,11 @@ class _FakeClient:
         if text is None:
             raise RuntimeError(f"no version of {name} labeled {label!r}")
         return _FakePrompt(text, _config_entry(self.configs.get(name), label))
+
+    def create_event(self, **kwargs) -> None:
+        if self.event_error is not None:
+            raise self.event_error
+        self.events.append(kwargs)
 
 
 @pytest.fixture
@@ -571,3 +581,53 @@ def test_reset_clears_caches(install_client) -> None:
     client = install_client(_FakeClient(prompts={"p": "text v2"}))
     assert lf.prompt_text("p", "local") == "text v2"
     assert len(client.calls) == 1
+
+
+# --------------------------------------------------------------------------- #
+# ingestion_event: per-attempt structured event (P1 gate)                      #
+# --------------------------------------------------------------------------- #
+
+def test_ingestion_event_records_the_attempt_shape(install_client) -> None:
+    client = install_client(_FakeClient())
+    metrics = {
+        "score": 0.85,
+        "hard_failures": [],
+        "missing_fields": ["total"],
+        "line_count": 8,
+    }
+
+    lf.ingestion_event(
+        metrics,
+        image_path="/tmp/inbox/invoice1.jpg",
+        outcome="SUCCESS",
+    )
+
+    assert len(client.events) == 1
+    event = client.events[0]
+    assert event["name"] == lf.INGESTION_EVENT_NAME
+    assert event["input"] == {"image_path": "/tmp/inbox/invoice1.jpg"}
+    assert event["output"] == {"outcome": "SUCCESS"}
+    assert event["metadata"] == metrics
+
+
+def test_ingestion_event_is_a_noop_when_langfuse_is_off(offline) -> None:
+    lf.ingestion_event(
+        {"score": 0.5},
+        image_path="/tmp/inbox/invoice1.jpg",
+        outcome="RETRYABLE",
+    )
+    assert lf._client is None
+
+
+def test_ingestion_event_failure_is_logged_never_raised(install_client, caplog) -> None:
+    client = install_client(_FakeClient(event_error=ConnectionError("boom")))
+
+    with caplog.at_level(logging.WARNING, logger="rag_for_invoices.langfuse_integration"):
+        lf.ingestion_event(
+            {"score": 0.5},
+            image_path="/tmp/inbox/invoice1.jpg",
+            outcome="MANUAL_REVIEW",
+        )
+
+    assert client.events == []
+    assert any("Langfuse ingestion event failed" in r.getMessage() for r in caplog.records)
