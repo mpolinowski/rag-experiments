@@ -1,0 +1,32 @@
+---
+name: rag-for-invoices
+description: "Use when working on the rag_for_invoices system (invoice OCR ingestion, RAG retrieval, or A/B testing) — the map of specialized sub-skills and which one to fetch for the task at hand."
+---
+
+# rag_for_invoices — skill map
+
+One system, three independent surfaces. Don't act from this file alone — **fetch the sub-skill that matches the task before doing it.** A sub-skill carries the grounded contract, the exact knobs/ranges, and the ground rules the code enforces; this index only routes you.
+
+This index exists because the source of the knowledge (AGENTS.md) is one monolith. Splitting it into small, independently-tracked skills means each area can be versioned, A/B-labelled, and retrieved on demand — the same way the system already does it with prompts.
+
+## Sub-skills — fetch the one you need
+
+| Fetch this Langfuse skill | Use it when |
+|---|---|
+| `rag-ingestion-ocr` | OCR is missing, wrong, or low-scoring on an image — the preprocessing knobs the agent may adjust, the best-of-4 retry policy, and what each failure signature means. |
+| `rag-retrieval` | Answering "which invoice / what value / list them" — the `bm25 → vector → ground truth` contract and the no-invention rules. |
+| `rag-ab-testing` | Setting up prompt/skill variants, running them through the gold dataset, reading the results, and writing the quality recap for the user. |
+
+**Each sub-skill is an *independent* Langfuse skill** — its own name, version, and its own `production` / `testing` / `staging` labels. So they can be A/B-tested separately: a run can have `rag-retrieval` on `testing` while the prompts stay on `production`. There is no Langfuse parent-child type; the main→sub link is a **name convention**: this index lists the sub-skill *names*, and the agent fetches one by name when it needs that specialization.
+
+## The three surfaces (what the agent needs to know up front)
+
+1. **OCR ingestion** — inbox image → best-of-4 preprocessing+extraction → scored → SQLite row + BM25 text + Chroma chunks. Adjustable knobs: `clahe_clip`, `clahe_tile`, `sharpen_strength`.
+2. **RAG retrieval** — answer a question strictly from tool returns: `query_invoices` (structured facts) → `bm25_search` (first) → `vector_search` (fallback) → `get_ground_truth` (answer source). Never invent.
+3. **A/B testing** — label a *full* variant (`production` / `testing` / `staging`), run it as one unit against the gold set, compare hit rates per prompt/skill.
+
+## Fail-soft (applies to every skill and prompt here)
+
+Every skill and prompt **degrades to a hardcoded fallback** when Langfuse is absent, unreachable, or the label is missing — the system behaves identically offline. A skill fetch must **never** hard-fail a run. The presence gate guarantees a "variant" only scores when *all* items under that label are present (no silent partial mixes).
+
+See `MISSION_LF.md` for the plan that adds skills to Langfuse as an exact mirror of prompt-management.
