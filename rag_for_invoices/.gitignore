@@ -6,7 +6,7 @@ data/
 p1_evidence/
 *.sqlite
 *.sqlite3
-
+MISSION*
 # Test tooling
 .pytest_cache/
 
