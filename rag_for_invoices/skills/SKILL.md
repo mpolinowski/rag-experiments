@@ -17,13 +17,13 @@ This index exists because the source of the knowledge (AGENTS.md) is one monolit
 | `rag-retrieval` | Answering "which invoice / what value / list them" — the `bm25 → vector → ground truth` contract and the no-invention rules. |
 | `rag-ab-testing` | Setting up prompt/skill variants, running them through the gold dataset, reading the results, and writing the quality recap for the user. |
 
-**Each sub-skill is an *independent* Langfuse skill** — its own name, version, and its own `production` / `testing` / `staging` labels. So they can be A/B-tested separately: a run can have `rag-retrieval` on `testing` while the prompts stay on `production`. There is no Langfuse parent-child type; the main→sub link is a **name convention**: this index lists the sub-skill *names*, and the agent fetches one by name when it needs that specialization.
+**Each sub-skill is an *independent* Langfuse skill** — its own name, version, and its own `production` / `staging` / `testing` labels, so it's versioned and A/B-resolved **independently of the prompts**: a drawn run can serve `rag-retrieval` under its `staging` canary while the prompts stay on `production`, and any skill can be pinned to the `testing` golden arm for scoring. There is no Langfuse parent-child type; the main→sub link is a **name convention**: this index lists the sub-skill *names*, and the agent fetches one by name when it needs that specialization.
 
 ## The three surfaces (what the agent needs to know up front)
 
 1. **OCR ingestion** — inbox image → best-of-4 preprocessing+extraction → scored → SQLite row + BM25 text + Chroma chunks. Adjustable knobs: `clahe_clip`, `clahe_tile`, `sharpen_strength`.
 2. **RAG retrieval** — answer a question strictly from tool returns: `query_invoices` (structured facts) → `bm25_search` (first) → `vector_search` (fallback) → `get_ground_truth` (answer source). Never invent.
-3. **A/B testing** — label a *full* variant (`production` / `testing` / `staging`), run it as one unit against the gold set, compare hit rates per prompt/skill.
+3. **A/B testing** — label a *full* variant (`production` / `staging` / `testing`), run it as one unit against the gold set, compare hit rates per prompt/skill.
 
 ## Fail-soft (applies to every skill and prompt here)
 

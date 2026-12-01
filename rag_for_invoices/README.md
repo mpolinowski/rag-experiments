@@ -61,7 +61,7 @@ cp .env.example .env             # .env.example documents every variable
 | `BM25_CONFIDENCE_CUTOFF` | `0.30` | raw BM25 score normalized to `[0,1)`; below this the agent skips the BM25 path and falls back to vector search |
 | `LANGFUSE_SECRET_KEY` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_BASE_URL` | empty | tracing (see below). **Leave empty to disable Langfuse entirely — the app runs fine without it.** |
 | `LANGFUSE_TRACING_ENVIRONMENT` | `development` | tag for Langfuse sessions |
-| `LANGFUSE_AB_RATIO` | `0.5` | A/B prompt-sampling ratio |
+| `LANGFUSE_AB_RATIO` | `0.5` | fraction of drawn runs served the `staging` canary (the rest get `production`); `testing` is pin-only and never drawn |
 | `PROMPT_SYSTEM` / `PROMPT_RETRIEVAL_GUIDANCE` / `PROMPT_EXTRACTION_JSON` / `PROMPT_EXTRACTION_MD` | empty | prompt overrides; empty = in-code POC text in `prompts.py` |
 | `RAILS_ENABLED` | `true` | the guardrails safety gate on chat questions and finalized OCR text (local Ollama judge + regex backstop); `false` bypasses the gate entirely |
 

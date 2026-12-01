@@ -9,11 +9,11 @@ The repo is **Langfuse-first, no-git**: versioning lives in Langfuse (prompt + s
 
 ## The labels
 
-- **`production`** — what ships. Because the fallback is hardcoded, `production` **always runs**, even with Langfuse off (then it silently uses the built-in fallbacks — a valid configuration).
-- **`testing`** — the candidate you're evaluating.
-- **`staging`** — (optional) a second candidate.
+- **`production`** — what ships. Because the fallback is hardcoded, `production` **always runs**, even with Langfuse off (then it silently uses the built-in fallbacks — a valid configuration). It's the floor for every name.
+- **`staging`** — the **live-traffic canary**. The A/B **draw** serves a run the `staging` variants and degrades *per name* to `production` whenever that name has no `staging` version. This is what the ratio turns up and down.
+- **`testing`** — the **pin-only golden arm**. It is *never* part of the live-traffic draw; you reach it only by an explicit pin — `run_scope("testing")`, `agent.chat(label="testing")`, or the harness/CLI `--label testing`. This is the arm the harness scores.
 
-Split: `LANGFUSE_AB_RATIO` (default 0.5) allocates agent traffic. **One label is drawn per *run*** (not per prompt/skill) via `run_scope()` — that's what makes a run an atomic unit and the test meaningful. No env-var override for the pin; the label comes from `run_scope` alone.
+The **draw**: `LANGFUSE_AB_RATIO` (default 0.5) is the fraction of *drawn runs* served the `staging` canary; the rest get `production`. **One label is drawn per *run*** (not per prompt/skill) via `run_scope()` — that's what makes a run an atomic unit and the test meaningful — and a drawn run never leaves `production`/`staging` and never reaches the fallback. `testing` is off the draw entirely: pinning it is an explicit choice, not a coin flip, and there is no env-var equivalent.
 
 ## The presence gate (how a variant becomes valid)
 
@@ -42,7 +42,7 @@ Two equivalent entry points:
 
 ## The structured response to the user (P7 contract)
 
-Lead with: does the candidate (`testing`) beat `production`, per prompt/skill? Then the per-prompt hit rates, the `dataset_source` (Langfuse vs local JSONL), which variants were `N/A` + why (the missing items), and **one recommendation** (promote / not yet / needs more gold examples). Be honest about confidence: one variant on a small gold set is a **signal, not a verdict** — name that.
+Lead with: does a candidate arm (`testing` and/or `staging`) beat `production`, per prompt/skill? Then the per-prompt hit rates, the `dataset_source` (Langfuse vs local JSONL), which variants were `N/A` + why (the missing items), and **one recommendation** (promote / not yet / needs more gold examples). Be honest about confidence: one variant on a small gold set is a **signal, not a verdict** — name that.
 
 ## Fail-soft + offline ground rules
 
