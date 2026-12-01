@@ -91,7 +91,7 @@ pipelines (there, `2` means *Ollama API error*).
 The whole surface also ships as MCP tools (`server.py`) for agent clients:
 `list_invoices`, `extract_invoice`, `process_inbox`, `bm25_search`,
 `vector_search`, `get_ground_truth`, `query_invoices`, and `run_prompt_test`
-(the A/B prompt comparison — see below). The CLI and the MCP server share
+(the A/B prompt comparison — see `skills/ab-testing/SKILL.md`). The CLI and the MCP server share
 the same code paths — the CLI is a thin shell.
 
 ### Scheduled runs (decision #2 — not wired up yet)
