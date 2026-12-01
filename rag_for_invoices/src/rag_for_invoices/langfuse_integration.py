@@ -17,13 +17,16 @@ missing, unconfigured, or unreachable:
    dependency, missing keys, unreachable server, unknown prompt, missing
    label.
 
-3. **A/B testing** — if a prompt also exists under the ``testing`` label,
-   variants mix by run: each run is bucketed exactly ONCE (``run_scope``),
-   with probability ``LANGFUSE_AB_RATIO`` (default 0.5) the whole run is
-   served the ``testing`` variants and otherwise ``production``. A name
-   that has no ``testing`` version transparently resolves to
-   ``production`` for that run, so "testing exists -> A/B, else ->
-   production" holds per prompt without any pre-check against the API.
+3. **A/B canary** — variants mix by run: each drawn run is bucketed
+   exactly ONCE (``run_scope``), with probability ``LANGFUSE_AB_RATIO``
+   (default 0.5) the whole run is served the ``staging`` (release-canary)
+   variants and otherwise ``production``. A name that has no ``staging``
+   version transparently resolves to ``production`` for that run, so a
+   drawn run never leaves production/staging and never reaches the
+   hard-coded fallback — no API pre-check, per name.
+   ``testing`` is the harness/developer golden arm, reachable ONLY by
+   explicit pin (``run_scope("testing")``, ``agent.chat(label="testing")``)
+   and never served by a draw.
 
 Configuration (environment / ``.env`` — all optional):
 
@@ -31,8 +34,8 @@ Configuration (environment / ``.env`` — all optional):
     LANGFUSE_PUBLIC_KEY             e.g. pk-lf-...
     LANGFUSE_SECRET_KEY             e.g. sk-lf-...
     LANGFUSE_TRACING_ENVIRONMENT    development / staging / production
-    LANGFUSE_AB_RATIO               fraction of runs that may get the
-                                    "testing" variants (default 0.5;
+    LANGFUSE_AB_RATIO               fraction of drawn runs that may get the
+                                    "staging" canary variants (default 0.5;
                                     0.0 disables A/B)
 
 There is deliberately NO env var for pinning the registry label: the run's
@@ -69,7 +72,7 @@ TRACE_TAGS = ("rag-for-invoices", "langgraph")
 # breakdown, so an ingestion-quality drop is diagnosable by field.
 INGESTION_EVENT_NAME = "extraction_attempt"
 
-# A/B: fraction of runs that may be served the "testing" variants.
+# A/B: fraction of drawn runs that may be served the "staging" canary variant.
 DEFAULT_AB_RATIO = 0.5
 _AB_RATIO_ENV = "LANGFUSE_AB_RATIO"
 
@@ -130,7 +133,7 @@ def _get_client() -> Any:
 # --------------------------------------------------------------------------- #
 
 def ab_ratio() -> float:
-    """Fraction of runs that may be served the ``testing`` variants.
+    """Fraction of drawn runs that may be served the ``staging`` canary variant.
 
     Read from the environment at call time (tests can flip it); garbage or
     out-of-range values fall back to the 0.5 default rather than crashing a
@@ -159,17 +162,18 @@ def ab_ratio() -> float:
 def run_scope(label: str | None = None) -> Iterator[str]:
     """Bind this run's A/B variant for every prompt lookup inside the block.
 
-    With ``label=None`` (the normal path) the variant is drawn ONCE per run:
-    with probability :func:`ab_ratio` the whole run is served ``testing``
-    variants, otherwise ``production``. One draw per run keeps every prompt
-    of a turn on the SAME variant. An explicit ``"testing"``,
-    ``"staging"``, or ``"production"`` short-circuits the draw (tests,
-    forced variants).
+    With ``label=None`` (the normal live path) the variant is drawn ONCE
+    per run: with probability :func:`ab_ratio` the whole run is served the
+    ``staging`` canary variants, otherwise ``production``. One draw per run
+    keeps every prompt of a turn on the SAME variant. An explicit
+    ``"testing"`` (the harness/developer golden arm), ``"staging"``, or
+    ``"production"`` short-circuits the draw (harness arms, tests, forced
+    variants) — a drawn run never serves ``testing``.
 
     Yields the variant that was chosen.
     """
     if label not in ("production", "testing", "staging"):
-        label = "testing" if random.random() < ab_ratio() else "production"
+        label = "staging" if random.random() < ab_ratio() else "production"
     token = _run_label.set(label)
     try:
         yield label
@@ -250,8 +254,8 @@ def prompt_text_with_config(name: str, fallback: str) -> tuple[str, dict[str, An
 def prompt_text(name: str, fallback: str) -> str:
     """Resolve a text prompt from Langfuse, with the local fallback.
 
-    Resolution order: this run's A/B variant first (see :func:`run_scope`),
-    a testing run then degrades per name to ``production``, and the
+    Resolution order: this run's A/B variant first (see :func:`run_scope`).
+    A testing or staging run degrades per name to ``production``, and the
     ``fallback`` string is the last resort. Nothing ever raises, no matter
     what is missing (keys, server, prompt, label). Successful fetches are
     cached in-process (per name AND label), so steady-state cost is zero.

@@ -137,6 +137,13 @@ def install_client(monkeypatch):
     return _install
 
 
+def install_client_ab_ratio(monkeypatch, raw: str) -> None:
+    """Set the A/B ratio AFTER ``install_client``: the fixture strips
+    ``LANGFUSE_AB_RATIO`` (a developer's shell must not steer a random draw),
+    so re-set it deliberately inside the test."""
+    monkeypatch.setenv("LANGFUSE_AB_RATIO", raw)
+
+
 # --------------------------------------------------------------------------- #
 # prompt_text: Langfuse first, local fallback always                           #
 # --------------------------------------------------------------------------- #
@@ -254,11 +261,51 @@ def test_ab_ratio_parses_and_clamps_values(monkeypatch) -> None:
         assert lf.ab_ratio() == pytest.approx(expected), raw
 
 
-def test_run_scope_ratio_1_serves_testing_every_time(monkeypatch) -> None:
+def test_run_scope_ratio_1_serves_staging_every_time(monkeypatch) -> None:
+    """The drawn run is the canary, not the golden arm: at ratio 1 the
+    draw MUST serve ``staging`` — never the ``testing`` harness variant."""
     monkeypatch.setenv("LANGFUSE_AB_RATIO", "1.0")
     for _ in range(25):
         with lf.run_scope() as label:
-            assert label == "testing"
+            assert label == "staging"
+
+
+def test_drawn_run_without_staging_version_degrades_to_production(install_client, monkeypatch) -> None:
+    """(a) Non-blocking per name: a drawn run at ratio 1 still serves a name
+    that has no ``staging`` version as ``production`` — it never fails,
+    never falls to the hard-coded fallback, never leaks ``testing``."""
+    client = install_client(_FakeClient(prompts={"p": {"production": "PROD TEXT"}}))
+    install_client_ab_ratio(monkeypatch, "1.0")
+
+    with lf.run_scope():
+        assert lf.prompt_text("p", "local") == "PROD TEXT"
+
+    # First the missing staging label, then the production degradation.
+    assert [c[2] for c in client.calls] == ["staging", "production"]
+
+
+def test_drawn_run_mixed_staged_and_unstaged_names(install_client, monkeypatch) -> None:
+    """(b) Deliberate chimera, one drawn run: a staged name gets ``staging``
+    while an unstaged name degrades to ``production`` — and ``testing``
+    (the golden arm) is never fetched even though it exists for both."""
+    client = install_client(
+        _FakeClient(
+            prompts={
+                "staged": {"production": "S-PROD", "staging": "S-CANARY", "testing": "S-GOLD"},
+                "unstaged": {"production": "U-PROD", "testing": "U-GOLD"},
+            }
+        )
+    )
+    install_client_ab_ratio(monkeypatch, "1.0")
+
+    with lf.run_scope():
+        assert lf.prompt_text("staged", "fallback") == "S-CANARY"
+        assert lf.prompt_text("unstaged", "FALLBACK") == "U-PROD"
+
+    labels_requested = [c[2] for c in client.calls]
+    assert "staging" in labels_requested      # the staged name is canary
+    assert "production" in labels_requested   # the unstaged one degrades
+    assert "testing" not in labels_requested  # the golden arm is pin-only
 
 
 def test_run_scope_ratio_0_serves_production_every_time(monkeypatch) -> None:

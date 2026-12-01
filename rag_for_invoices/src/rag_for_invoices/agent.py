@@ -67,9 +67,9 @@ def system_prompt(cfg: Config | None = None) -> str:  # noqa: ARG001 - reserved
     """The agent's role + retrieval contract, resolved through prompts.py.
 
     Call-time resolution is the P7 seam: prompts.py routes a blank env var
-    through ``langfuse_integration.prompt_text`` (testing→production label
-    ordering, local fallback last). Call it inside ``lf.run_scope()`` so
-    the run's single A/B draw applies — ``chat`` guarantees this."""
+    through ``langfuse_integration.prompt_text`` (the run's label first,
+    ``production`` next, local fallback last). Call it inside
+    ``lf.run_scope()`` so the run's single A/B draw applies — ``chat`` guarantees it."""
     return prompts.system_prompt() + "\n" + prompts.retrieval_guidance()
 
 
@@ -130,9 +130,11 @@ def chat(
     ``session_id`` (default: a fresh uuid per call) groups chat turns into
     one Langfuse session; pass a stable id from a conversational CLI.
 
-    ``label`` pins the A/B variant for the whole run (``"testing"`` or
-    ``"production"``); ``None`` (default) lets ``lf.run_scope`` draw one
-    variant per question. ``tags`` are extra Langfuse trace tags appended
+    ``label`` pins the A/B variant for the whole run (``"production"``,
+    ``"testing"`` or ``"staging"``); ``None`` (default) lets
+    ``lf.run_scope`` draw one variant per question — ``"staging"`` or
+    ``"production"``, never the ``"testing"`` golden arm. ``tags`` are extra
+    Langfuse trace tags appended
     to the trace's base tags — the A/B harness uses these to mark
     ``experiment: ab-eval``, the variant and the question id. ``metadata``
     is extra trace metadata merged over the default A/B/prompt metadata
