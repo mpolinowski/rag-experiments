@@ -140,6 +140,7 @@ def run_variant(
     rows: list[dict[str, Any]],
     limit: int | None,
     experiment: str = "ab-eval",
+    skills_label: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ask every (up to ``limit``) gold question with the run pinned to
     ``label``. Returns (results, errors); errors are per-question
@@ -149,7 +150,13 @@ def run_variant(
     ``experiment`` names the trace tag / metadata axis
     (``experiment: <name>``); the CLI harness runs ``"ab-eval"`` and the
     MCP prompt-eval tool runs ``"ab-test"`` so the two kinds of runs stay
-    separable in Langfuse."""
+    separable in Langfuse.
+
+    ``skills_label`` (default ``None`` = today's behavior) pins the
+    ``rag-retrieval`` skill TEXT for the R3 golden A/B: both arms run under
+    the SAME prompt ``label`` (pinned and identical), only the skill text
+    injected into the system prompt differs per arm. It is passed straight
+    through to ``agent.chat`` / ``build_agent`` — never a draw."""
     from rag_for_invoices import agent  # lazy: heavy graph imports
     from rag_for_invoices.config import load_config
 
@@ -176,6 +183,7 @@ def run_variant(
                     f"question: {qid}",
                 ),
                 metadata={"experiment": experiment, "question_id": qid},
+                skills_label=skills_label,
                 cfg=rails_off_cfg,
             )
         except Exception as exc:  # noqa: BLE001 — report continues; see exit codes

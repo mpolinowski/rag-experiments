@@ -68,6 +68,63 @@ def _config_entry(entry: object, label: str) -> object:
     return entry
 
 
+class _FakeSkillFile:
+    def __init__(self, path: str, content: str | None) -> None:
+        self.path = path
+        self.content = content
+
+
+class _FakeSkillVersion:
+    def __init__(self, files: list[_FakeSkillFile]) -> None:
+        self.files = files
+
+
+class _FakeSkillsApi:
+    """Fake surface of ``client.api.skills.get``.
+
+    ``skills`` maps ``skill_name -> {label: version}``, where a version is a
+    :class:`_FakeSkillVersion` (or an Exception instance, which is raised
+    instead — models a server error on that exact label). A missing skill
+    or missing label raises, like the real "not found" path.
+    """
+
+    def __init__(
+        self,
+        skills: dict[str, dict[str, object]],
+        error: Exception | None = None,
+    ) -> None:
+        self._skills = skills
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    def get(
+        self,
+        skill_name: str,
+        label: str,
+        include_content: bool = True,
+    ) -> _FakeSkillVersion:
+        del include_content  # the fake always inlines content
+        self.calls.append((skill_name, label))
+        if self.error is not None:
+            raise self.error
+        entry = self._skills.get(skill_name)
+        if entry is None:
+            raise RuntimeError(f"skill not found: {skill_name}")
+        version = entry.get(label)
+        if version is None:
+            raise RuntimeError(f"skill {skill_name!r} has no version labeled {label!r}")
+        if isinstance(version, BaseException):
+            raise version
+        return version
+
+
+class _FakeApi:
+    """``client.api`` — the skills endpoint lives under ``.skills``."""
+
+    def __init__(self, skills: _FakeSkillsApi) -> None:
+        self.skills = skills
+
+
 class _FakeClient:
     def __init__(
         self,
@@ -75,6 +132,8 @@ class _FakeClient:
         error: Exception | None = None,
         configs: dict[str, object] | None = None,
         event_error: Exception | None = None,
+        skills: dict[str, dict[str, object]] | None = None,
+        skill_error: Exception | None = None,
     ) -> None:
         self.prompts = prompts or {}
         self.configs = configs or {}
@@ -82,6 +141,7 @@ class _FakeClient:
         self.event_error = event_error
         self.calls: list[tuple[str, str, str]] = []
         self.events: list[dict] = []
+        self.api = _FakeApi(_FakeSkillsApi(skills or {}, error=skill_error))
 
     def get_prompt(self, name: str, type: str, label: str):
         self.calls.append((name, type, label))
@@ -678,3 +738,135 @@ def test_ingestion_event_failure_is_logged_never_raised(install_client, caplog) 
 
     assert client.events == []
     assert any("Langfuse ingestion event failed" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# skill_text / skill_exists: the R3 skill-registry seams (fail-soft)          #
+# --------------------------------------------------------------------------- #
+
+def _skill_md(text: str) -> _FakeSkillVersion:
+    return _FakeSkillVersion([_FakeSkillFile("SKILL.md", text)])
+
+
+def test_skill_text_serves_the_langfuse_version_for_explicit_label(install_client) -> None:
+    client = install_client(_FakeClient(skills={
+        "rag-retrieval": {"staging": _skill_md("langfuse staging text")},
+    }))
+
+    assert lf.skill_text(
+        "rag-retrieval", label="staging", fallback_text="LOCAL"
+    ) == "langfuse staging text"
+
+    # Second call within the success TTL is served from the cache: the
+    # registry is hit exactly once, and the fallback is never consulted.
+    assert lf.skill_text(
+        "rag-retrieval", label="staging", fallback_text="LOCAL"
+    ) == "langfuse staging text"
+    assert client.api.skills.calls == [("rag-retrieval", "staging")]
+
+
+def test_skill_text_missing_version_falls_back_and_caches_the_failure(install_client) -> None:
+    """A skill without a ``staging`` version degrades to the local fallback;
+    the failure is cached, so it isn't re-probed on every question."""
+    client = install_client(_FakeClient(skills={
+        "rag-retrieval": {"production": _skill_md("prod text")},
+    }))
+
+    assert lf.skill_text("rag-retrieval", label="staging", fallback_text="LOCAL") == "LOCAL"
+    # Within the failure TTL: served from the failure cache, no second probe.
+    assert lf.skill_text("rag-retrieval", label="staging", fallback_text="LOCAL") == "LOCAL"
+    assert client.api.skills.calls == [("rag-retrieval", "staging")]
+
+
+def test_skill_text_server_error_falls_back_without_raising(install_client) -> None:
+    client = install_client(_FakeClient(
+        skills={"rag-retrieval": {"staging": _skill_md("never served")}},
+        skill_error=ConnectionError("no route to host"),
+    ))
+
+    assert lf.skill_text("rag-retrieval", label="staging", fallback_text="LOCAL") == "LOCAL"
+    assert client.api.skills.calls == [("rag-retrieval", "staging")]
+
+
+def test_skill_text_version_without_usable_content_falls_back(install_client) -> None:
+    """A version that exists but carries no inlined content is a failure
+    for retrieval purposes: local fallback, never an empty string."""
+    client = install_client(_FakeClient(skills={
+        "rag-retrieval": {"staging": _FakeSkillVersion([_FakeSkillFile("SKILL.md", "   ")])},
+    }))
+
+    assert lf.skill_text("rag-retrieval", label="staging", fallback_text="LOCAL") == "LOCAL"
+
+
+def test_skill_text_client_off_returns_fallback(offline) -> None:
+    assert lf.skill_text("rag-retrieval", label="staging", fallback_text="LOCAL") == "LOCAL"
+    assert lf.skill_text("rag-retrieval", fallback_text="LOCAL") == "LOCAL"
+
+
+def test_skill_text_without_label_degrades_staging_then_production(install_client) -> None:
+    """The unlabeled path (agent.chat with a run label) tries the run's
+    label first and degrades per name to production — a skill missing its
+    experimental version stays on production text, not the local file."""
+    client = install_client(_FakeClient(skills={
+        "rag-ingestion-ocr": {
+            "staging": _skill_md("STAGING OCR"),
+            "production": _skill_md("PROD OCR"),
+        },
+        "rag-retrieval": {  # intentional: no staging version
+            "production": _skill_md("PROD RETRIEVAL"),
+        },
+    }))
+
+    with lf.run_scope(label="staging"):
+        assert lf.skill_text("rag-ingestion-ocr", fallback_text="LOCAL") == "STAGING OCR"
+        assert lf.skill_text("rag-retrieval", fallback_text="LOCAL") == "PROD RETRIEVAL"
+
+
+def test_skill_exists_reports_presence_and_stays_out_of_the_caches(install_client) -> None:
+    client = install_client(_FakeClient(skills={
+        "rag-retrieval": {"staging": _skill_md("text")},
+        "rag-ab-testing": {"staging": _FakeSkillVersion([_FakeSkillFile("SKILL.md", "")])},
+    }))
+
+    assert lf.skill_exists("rag-retrieval", "staging") is True
+    # Missing skill, missing label, or no usable content: all "absent".
+    assert lf.skill_exists("rag-ingestion-ocr", "staging") is False
+    assert lf.skill_exists("rag-ab-testing", "production") is False
+    assert lf.skill_exists("rag-ab-testing", "staging") is False
+    # The probes must not poison the caches: rag-retrieval/staging has only
+    # been PROBED so far, and the first real fetch still hits the registry.
+    assert [c for c in client.api.skills.calls if c[0] == "rag-retrieval"] \
+        == [("rag-retrieval", "staging")]
+    assert lf.skill_text("rag-retrieval", label="staging", fallback_text="") == "text"
+    assert [c for c in client.api.skills.calls if c[0] == "rag-retrieval"] \
+        == [("rag-retrieval", "staging"), ("rag-retrieval", "staging")]
+
+
+def test_skill_exists_returns_false_when_langfuse_is_off(offline) -> None:
+    assert lf.skill_exists("rag-retrieval", "staging") is False
+
+
+def test_extract_skill_md_prefers_the_root_skill_md_over_first_inlined() -> None:
+    """The skill entry point wins: SKILL.md beats an inlined helper file
+    that merely happens to come first in the file list."""
+    files = [
+        _FakeSkillFile("notes/readme.md", "NOTES"),
+        _FakeSkillFile("SKILL.md", "SKILL BODY"),
+        _FakeSkillFile("refs/guide.md", "   "),  # not usable (blank)
+    ]
+    assert lf._extract_skill_md(files) == "SKILL BODY"
+
+
+def test_extract_skill_md_falls_back_to_first_file_with_inlined_content() -> None:
+    files = [
+        _FakeSkillFile("refs/guide.md", "GUIDE"),
+        _FakeSkillFile("notes/notes.md", "NOTES"),
+    ]
+    assert lf._extract_skill_md(files) == "GUIDE"
+
+
+def test_extract_skill_md_raises_on_non_list_inputs() -> None:
+    with pytest.raises(RuntimeError, match="no files"):
+        lf._extract_skill_md(None)
+    with pytest.raises(RuntimeError, match="no files"):
+        lf._extract_skill_md([])

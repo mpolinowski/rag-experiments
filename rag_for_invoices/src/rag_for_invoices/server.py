@@ -390,6 +390,14 @@ def query_invoices(
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _AB_TEST_EXPERIMENT = "ab-test"
 _DATASET_LANGFUSE_NAME = "ab-gold-dataset"
+#: The R3 gold arm pair: skill text is the ONLY thing that differs.
+_AB_SKILL_ARMS = ("production", "staging")
+#: R3 injects exactly ONE skill into the system prompt (the retrieval
+#: path is what is being scored). Spec §5 per-arm gate: the production
+#: arm always runs (skills degrade per name to the local fallback); the
+#: staging arm runs IFF a staging version exists for EVERY registered
+#: skill — a half-staging skill set is not a controlled comparison.
+_AB_INJECTED_SKILL = "rag-retrieval"
 _EVALUATE_MODULE: Any | None = None
 
 
@@ -430,31 +438,200 @@ def _load_gold_dataset() -> tuple[list[dict[str, Any]], str]:
     return rows, f"local:{evaluate.DEFAULT_DATASET}"
 
 
+def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
+    """The R3 gold A/B: same pinned prompt on both arms, skills differ.
+
+    Per-arm gate (spec §5): the ``production`` arm **always runs** — a
+    skill without a ``production`` version, or a Langfuse outage, degrades
+    that skill to its local ``skills/`` fallback. A valid config, not an
+    error. The ``staging`` arm runs only when *every* registered skill
+    carries a ``staging`` version; otherwise it is reported as
+    ``{"status": "na", "missing_skills": [...], "prompt": <pin>}`` and
+    production still runs.
+
+    The one remaining zero-run shape is the prompt-pin failure: no label
+    with ALL prompts present → ``{"status": "aborted", "reason"}`` (a
+    per-name-degraded pin would make the arms differ in what R3 is not
+    measuring).
+    """
+    from . import langfuse_integration
+    from . import skills as skills_mod
+
+    # ── 1) Pin the prompt: first label with ALL prompts present. ──
+    # Unlike R1/R2, "production" here is not a free-ride fallback: a pin
+    # that had to degrade a name per prompt would make the two arms
+    # differ in things R3 is not measuring. Offline (Langfuse off) this
+    # rejects — R3 is a live-Langfuse harness, like the skill gate below.
+    pin: str | None = None
+    missing_by_label: dict[str, list[str]] = {}
+    for label in ("production", "testing", "staging"):
+        missing = [
+            n for n in prompt_names
+            if not langfuse_integration.prompt_exists(n, label)
+        ]
+        if missing:
+            missing_by_label[label] = missing
+        else:
+            pin = label
+            break
+    if pin is None:
+        detail = "; ".join(
+            f"{label}: missing {', '.join(missing)}"
+            for label, missing in missing_by_label.items()
+        )
+        return {
+            "experiment": _AB_TEST_EXPERIMENT,
+            "status": "aborted",
+            "reason": f"no fully-present prompt label to pin — {detail}",
+        }
+
+    # ── 2) Per-arm skill gates (spec §5). ──
+    # Production always runs: a skill without a ``production`` version
+    # (or a Langfuse outage) degrades per name to the local ``skills/``
+    # fallback — a valid config, not an error. Staging runs only when the
+    # WHOLE registry carries its label: a half-staging skill set means
+    # one arm is served production text on some skill while the other is
+    # served staging — not "the skills are the thing under test", just
+    # confounded. Staying out is a report, not an abort.
+    missing_staging_skills = [
+        name for name in skills_mod.skill_names()
+        if not langfuse_integration.skill_exists(name, "staging")
+    ]
+    arms_to_run = ["production"]
+    if not missing_staging_skills:
+        arms_to_run.append("staging")
+
+    # ── 3) Dataset (Langfuse first, local fallback). ──
+    try:
+        rows, dataset_source = _load_gold_dataset()
+    except Exception as exc:  # noqa: BLE001 — report, never escape
+        return {
+            "experiment": _AB_TEST_EXPERIMENT,
+            "status": "aborted",
+            "reason": f"dataset: {type(exc).__name__}: {exc}",
+        }
+
+    # ── 4) Arms: identical prompt pin & rows, skill text is the variable.
+    evaluate = _evaluate_module()
+    response: dict[str, Any] = {
+        "experiment": _AB_TEST_EXPERIMENT,
+        "dataset_source": dataset_source,
+        "prompt": pin,
+    }
+    if missing_staging_skills:
+        response["staging"] = {
+            "status": "na",
+            "missing_skills": missing_staging_skills,
+            "prompt": pin,
+        }
+    for arm in arms_to_run:
+        try:
+            res, errs = evaluate.run_variant(
+                pin,
+                rows,
+                None,
+                experiment=f"{_AB_TEST_EXPERIMENT}-{arm}",
+                skills_label=arm,
+            )
+            response[arm] = {
+                "hits": sum(1 for r in res if r["matched"]),
+                "total": len(res),
+                "errors": list(errs),
+                "results": res,
+                # Causality marker: the exact skill text this arm's chat
+                # path ran with — the response itself proves what text each
+                # arm scored under. It may equal the production arm's text
+                # only if the staged version is a zero-delta copy; with the
+                # staging arm N/A (gate above), a production value equal to
+                # the local fallback is simply the degraded-but-valid config.
+                "served_skills": {
+                    _AB_INJECTED_SKILL: langfuse_integration.skill_text(
+                        _AB_INJECTED_SKILL,
+                        label=arm,
+                        fallback_text=skills_mod.local_skill_text(_AB_INJECTED_SKILL),
+                    )
+                },
+            }
+        except Exception as exc:  # noqa: BLE001 — report, never escape
+            response[arm] = {
+                "status": "error",
+                "reason": f"{type(exc).__name__}: {exc}",
+            }
+
+    tested = [
+        arm for arm in _AB_SKILL_ARMS if "status" not in response.get(arm, {})
+    ]
+    response["tested"] = tested
+    if len(tested) == len(_AB_SKILL_ARMS):
+        response["summary"] = (
+            f"R3 skills A/B: tested {', '.join(tested)} under pinned prompt "
+            f"{pin!r}; compare served_skills for the causal delta."
+        )
+    else:
+        parts = []
+        for arm in _AB_SKILL_ARMS:
+            if arm in tested:
+                continue
+            entry = response.get(arm, {})
+            if entry.get("status") == "na" and "missing_skills" in entry:
+                parts.append(
+                    f"{arm} N/A (staging missing for: "
+                    f"{', '.join(entry['missing_skills'])})"
+                )
+            elif "reason" in entry:
+                parts.append(f"{arm}: {entry['reason']}")
+        response["summary"] = f"R3 skills A/B: {', '.join(parts)}"
+    return response
+
+
 @mcp.tool
-def run_prompt_test() -> dict[str, Any]:
-    """Run the gold dataset against every prompt variant that exists in Langfuse.
+def run_prompt_test(skills: bool = False) -> dict[str, Any]:
+    """Run the gold dataset against every variant that exists in Langfuse.
 
-    Always runs "production" (degrades to the hardcoded fallbacks if
-    Langfuse is off). Also runs "testing" and "staging" when all four
-    prompts carry those labels; otherwise that variant is reported as
-    ``"N/A"`` with the list of missing prompts — never a hard abort, so
-    the caller always gets a usable response.
+    ``skills=False`` (default) — the classic R1/R2 prompt A/B: always
+    runs "production" (degrades to the hardcoded fallbacks if Langfuse
+    is off). Also runs "testing" and "staging" when all four prompts
+    carry those labels; otherwise that variant is reported as ``"N/A"``
+    with the list of missing prompts — never a hard abort, so the
+    caller always gets a usable response.
 
-    Dataset source: the Langfuse dataset ``ab-gold-dataset`` when it
-    exists and has items, otherwise the local ``tests/ab_dataset.jsonl``
-    fallback.
+    ``skills=True`` — the R3 gold A/B, treating skills like prompts:
+    production vs staging are the two arms and the ONLY thing that may
+    differ is the skill text served to the chat path. The prompt label
+    is pinned (first label with all four prompts present) and identical
+    for both arms. Per-arm skill gates (spec §5): production **always**
+    runs — skills degrade per name to their local ``skills/`` fallback,
+    which is a valid config, not an error. Staging runs only when every
+    registered skill carries a ``staging`` version; otherwise that arm
+    is reported N/A while production still runs::
+
+        {"status": "na", "missing_skills": [...], "prompt": "<pin>"}
+
+    Each arm that ran carries ``served_skills`` — the exact skill text
+    that arm's system prompt was built with, so the response itself is
+    the causality marker: what text each arm scored under.
+
+    Dataset source (both modes): the Langfuse dataset
+    ``ab-gold-dataset`` when it exists and has items, otherwise the
+    local ``tests/ab_dataset.jsonl`` fallback.
 
     Returns a dict with keys:
       - ``experiment``: ``"ab-test"``
       - ``dataset_source``: which store served the gold rows
       - ``production`` / ``testing`` / ``staging``: either
-        ``{"hits", "total", "errors", "results"}`` (ran) or
-        ``{"status": "na", "missing_prompts": [...]}`` (not available)
+        ``{"hits", "total", "errors", "results"}`` (ran; R3 arms also
+        carry ``served_skills``) or
+        ``{"status": "na", "missing_prompts": [...]}`` (R1/R2) /
+        ``{"status": "na", "missing_skills": [...], "prompt": <pin>}``
+        (R3, staging arm not gated in)
       - ``tested``: list of labels that actually ran
       - ``summary``: one-line human-readable recap
     """
     from . import langfuse_integration
     from .prompts import prompt_names
+
+    if skills:
+        return _run_skill_gold_ab(prompt_names())
 
     # Load the dataset (Langfuse first, local fallback).
     try:

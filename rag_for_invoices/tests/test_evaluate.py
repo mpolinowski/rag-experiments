@@ -275,9 +275,16 @@ class TestRunVariantAgainstAgent:
 
         calls = []
 
-        def fake_chat(question, session_id=None, label=None, tags=(), metadata=None, model=None, cfg=None):
+        def fake_chat(question, session_id=None, label=None, tags=(), metadata=None, model=None, cfg=None, skills_label=None):
             calls.append(
-                {"question": question, "session_id": session_id, "label": label, "tags": tags, "metadata": metadata}
+                {
+                    "question": question,
+                    "session_id": session_id,
+                    "label": label,
+                    "tags": tags,
+                    "metadata": metadata,
+                    "skills_label": skills_label,
+                }
             )
             return "the answer is 42"  # deliberately not in the gold strings
 
@@ -313,3 +320,49 @@ class TestRunVariantAgainstAgent:
         assert [r["id"] for r in results] == ["q1"]
         assert results[0]["matched"] is False
         assert errors == ["production/q1: RuntimeError: ollama down"]
+
+    def test_default_run_passes_no_skills_pin_to_chat(self, evaluate_mod, monkeypatch, sample_dataset):
+        from rag_for_invoices import agent
+
+        calls = []
+
+        def fake_chat(question, **kwargs):
+            calls.append(kwargs)
+            return "no"
+
+        monkeypatch.setattr(agent, "chat", fake_chat)
+        rows = evaluate_mod.load_dataset(sample_dataset)
+
+        # WHEN we do not name an R3 arm:
+        results, errors = evaluate_mod.run_variant("testing", rows, None)
+
+        # THEN the skill pin is off (None) but the prompt label is still pinned:
+        assert errors == []
+        assert results
+        assert all(call["skills_label"] is None for call in calls)
+        assert all(call["label"] == "testing" for call in calls)
+
+    def test_r3_arm_threads_skills_label_to_chat_without_touching_prompt_label(
+        self, evaluate_mod, monkeypatch, sample_dataset
+    ):
+        from rag_for_invoices import agent
+
+        calls = []
+
+        def fake_chat(question, **kwargs):
+            calls.append(kwargs)
+            return "no"
+
+        monkeypatch.setattr(agent, "chat", fake_chat)
+        rows = evaluate_mod.load_dataset(sample_dataset)
+
+        # WHEN an R3 arm pins the skill text:
+        results, errors = evaluate_mod.run_variant(
+            "production", rows, None, skills_label="staging"
+        )
+
+        # THEN the skill pin is the arm and the prompt label stays the pin:
+        assert errors == []
+        assert results
+        assert all(call["skills_label"] == "staging" for call in calls)
+        assert all(call["label"] == "production" for call in calls)

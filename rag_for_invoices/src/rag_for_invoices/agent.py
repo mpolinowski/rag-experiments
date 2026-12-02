@@ -90,19 +90,41 @@ def trace_metadata(label: str) -> dict[str, Any]:
     return metadata
 
 
-def build_agent(model: Any = None, tools: Any | None = None) -> Any:
+def build_agent(
+    model: Any = None,
+    tools: Any | None = None,
+    skills_label: str | None = None,
+) -> Any:
     """Compile the react agent.
 
     ``model`` and ``tools`` default to the Ollama model and the
     server's tools via bridge (tests inject scripted doubles for both).
     Returns langchain's compiled agent graph — ``stream``/``invoke`` it
     with ``{"messages": [...]}`` exactly like the POC did.
+
+    ``skills_label`` (default ``None`` = today's behavior, byte-identical
+    system prompt): when set (R3 harness arm) the ``rag-retrieval``
+    skill text resolved under EXACTLY that label is appended to the
+    system prompt — an explicit pin, never a draw. Resolution happens
+    inside the caller's ``lf.run_scope`` (``chat`` guarantees it), and
+    the fallback is the local ``skills/retrieval/SKILL.md`` body.
+    Nothing else changes: the skill is text, not a tool.
     """
     from rag_for_invoices import bridge, server  # lazy: keep agent importable w/o FastMCP
+    from rag_for_invoices import skills  # lazy: never force it on bare imports
 
     model = model if model is not None else make_model()
     tools = tools if tools is not None else bridge.build_tools(server.mcp)
-    return create_agent(model, tools, system_prompt=system_prompt())
+    prompt = system_prompt()
+    if skills_label is not None:
+        body = lf.skill_text(
+            "rag-retrieval",
+            label=skills_label,
+            fallback_text=skills.local_skill_text("rag-retrieval"),
+        )
+        if body.strip():
+            prompt = prompt + "\n\n" + body
+    return create_agent(model, tools, system_prompt=prompt)
 
 
 def chat(
@@ -114,6 +136,7 @@ def chat(
     label: str | None = None,
     tags: tuple[str, ...] = (),
     metadata: dict[str, Any] | None = None,
+    skills_label: str | None = None,
 ) -> str:
     """Ask one question, return the agent's final answer text.
 
@@ -128,18 +151,31 @@ def chat(
     ``lf.run_config()`` attached to the stream config. With Langfuse off
     both wrappers are no-ops and the stream config is ``{}``.
     ``session_id`` (default: a fresh uuid per call) groups chat turns into
-    one Langfuse session; pass a stable id from a conversational CLI.
+    one Langfuse session; pass a stable id from a conversational CLI. A
+    stable id is also the per-session canary SEAL key: with ``label=None``
+    and a non-empty ``session_id``, the first question of the session draws
+    the A/B label ONCE and every later question of that session is served
+    the SAME label (a fresh per-call uuid seals nothing — the seal applies
+    only to a caller-supplied id).
 
     ``label`` pins the A/B variant for the whole run (``"production"``,
     ``"testing"`` or ``"staging"``); ``None`` (default) lets
-    ``lf.run_scope`` draw one variant per question — ``"staging"`` or
-    ``"production"``, never the ``"testing"`` golden arm. ``tags`` are extra
+    ``lf.run_scope`` draw one variant per question (or remember one per
+    session) — ``"staging"`` or ``"production"``, never the
+    ``"testing"`` golden arm. ``tags`` are extra
     Langfuse trace tags appended
     to the trace's base tags — the A/B harness uses these to mark
     ``experiment: ab-eval``, the variant and the question id. ``metadata``
     is extra trace metadata merged over the default A/B/prompt metadata
     (your keys win on collision); ``None`` (default) sends only the
     default. All three are no-ops when Langfuse is off.
+
+    ``skills_label`` (default ``None`` = no skill text at all, exactly
+    today's prompt) — when set to an arm (``"production"``/``"staging"``,
+    R3), the ``rag-retrieval`` skill text resolved under that label is
+    appended to the system prompt inside the run scope (see
+    :func:`build_agent`). It does not affect the A/B draw of the prompt
+    labels; it is an explicit text pin for the scored comparison.
 
     The question is gated FIRST, before any of the above: ``check_query``
     runs the NeMo self-check + regex rail over the text (when
@@ -161,10 +197,12 @@ def chat(
             decision.reason,
         )
         return _RAIL_ERROR_REPLY
-    with lf.run_scope(label) as run_label:
+    # session_id is the per-session canary seal key (a uuid4 fallback seals
+    # nothing: the seal stores only caller-supplied ids).
+    with lf.run_scope(label, session_id=session_id) as run_label:
         # build_agent resolves the system prompt INSIDE the run scope —
         # same variant as everything else this run sees.
-        agent = build_agent(model=model, tools=tools)
+        agent = build_agent(model=model, tools=tools, skills_label=skills_label)
         graph_config = lf.run_config({})
 
         final_state = None

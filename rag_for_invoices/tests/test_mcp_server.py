@@ -523,6 +523,7 @@ class _FakeChat:
         metadata: dict | None = None,
         model: object | None = None,
         cfg: object | None = None,
+        skills_label: str | None = None,
     ) -> str:
         self.calls.append(
             {
@@ -531,6 +532,7 @@ class _FakeChat:
                 "label": label,
                 "tags": tuple(tags),
                 "metadata": metadata,
+                "skills_label": skills_label,
             }
         )
         return f"canned-{label}"
@@ -545,6 +547,8 @@ class _FakeEvaluate:
         self.usage_error = usage_error
         self.loads = 0
         self.runs = 0
+        # (label, experiment, skills_label) per run_variant call — order kept.
+        self.run_calls: list[tuple[str, str, str | None]] = []
 
     def load_dataset(self, path):
         self.loads += 1
@@ -552,8 +556,9 @@ class _FakeEvaluate:
             raise self.UsageError(self.usage_error)
         return []
 
-    def run_variant(self, label, rows, limit, experiment="ab-eval"):
+    def run_variant(self, label, rows, limit, experiment="ab-eval", skills_label=None):
         self.runs += 1
+        self.run_calls.append((label, experiment, skills_label))
         return [], []
 
 
@@ -762,3 +767,157 @@ class TestRunPromptTest:
         for label in ("production", "testing", "staging"):
             assert result[label]["status"] == "error"
             assert "ollama exploded" in result[label]["reason"]
+
+
+# -- run_prompt_test(skills=True): the R3 skills A/B -----------------------------
+
+
+class TestRunSkillGoldAb:
+    """R3 (spec §5): ONE pinned prompt on both arms, the injected skill
+    text is the variable. Production always runs; staging only when the
+    WHOLE registry carries a staging version.
+
+    Note: unlike R1/R2 (where ``run_prompt_test()`` without ``skills``),
+    R3 pins one label shared by both arms — so the response shape is
+    different too: top-level ``prompt`` is the pin, and each ran arm
+    carries its ``served_skills`` causality marker.
+    """
+
+    @staticmethod
+    def _arm_text(monkeypatch, by_arm: dict[str, str]) -> None:
+        """skill_text seam: arm-keyed text when the label matches, else
+        whatever local fallback the caller passed (the production path)."""
+
+        def skill_text(
+            name: str, label: str | None = None, fallback_text: str | None = None
+        ) -> str:
+            if label is not None and label in by_arm:
+                return by_arm[label]
+            return fallback_text if fallback_text is not None else ""
+
+        monkeypatch.setattr(langfuse_integration, "skill_text", skill_text)
+
+    def test_both_arms_run_under_one_pin_with_distinct_skill_texts(self, monkeypatch):
+        """Happy path: both arms ran, same pin, distinct service text,
+        chat call carries per-arm skills_label with the chat prompt label
+        equal to the SAME pin."""
+        evaluate = _FakeEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "skill_exists", lambda n, l: True)
+        self._arm_text(
+            monkeypatch, {"production": "PROD_SKILL_TEXT", "staging": "STAG_SKILL_TEXT"}
+        )
+
+        data = _call("run_prompt_test", skills=True)
+
+        # Pin = first label that has all prompts → with everything present,
+        # that's "production". Both arms run under the SAME pin label.
+        assert data["prompt"] == "production"
+        assert data["tested"] == ["production", "staging"]
+        assert len(evaluate.run_calls) == 2
+        assert all(label == "production" for label, _, _ in evaluate.run_calls)
+        assert [skills_label for _, _, skills_label in evaluate.run_calls] == [
+            "production",
+            "staging",
+        ]
+        assert [experiment for _, experiment, _ in evaluate.run_calls] == [
+            f"{server._AB_TEST_EXPERIMENT}-production",
+            f"{server._AB_TEST_EXPERIMENT}-staging",
+        ]
+        # The service text distinguishes the arms by the label pin — this IS
+        # the causal delta.
+        assert data["production"]["served_skills"] == {
+            server._AB_INJECTED_SKILL: "PROD_SKILL_TEXT"
+        }
+        assert data["staging"]["served_skills"] == {
+            server._AB_INJECTED_SKILL: "STAG_SKILL_TEXT"
+        }
+        assert "tested production, staging" in data["summary"]
+
+    def test_staging_arm_na_when_any_skill_missing_but_production_runs(self, monkeypatch):
+        """One skill without a staging label → staging stays out (reported
+        as ``na``), production still runs with the degraded local fallback
+        text for that skill."""
+        from rag_for_invoices import skills as skills_mod
+
+        evaluate = _FakeEvaluate()
+        missing_name = skills_mod.skill_names()[-1]  # pick one skill to be "missing"
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+
+        def skill_exists(name: str, label: str) -> bool:
+            if label == "staging":
+                return name != missing_name
+            return True  # production: all present
+
+        monkeypatch.setattr(langfuse_integration, "skill_exists", skill_exists)
+        # Production-only text (staging unavailable); production arm degrades
+        # per-skill to local — here "local" is the fallback we return.
+        self._arm_text(monkeypatch, {"production": "LOCAL_FALLBACK_TEXT"})
+
+        data = _call("run_prompt_test", skills=True)
+
+        assert data["tested"] == ["production"]
+        assert data["prompt"] == "production"
+        assert data["staging"] == {
+            "status": "na",
+            "missing_skills": [missing_name],
+            "prompt": "production",
+        }
+        # Production ran with the local fallback as service text.
+        assert data["production"]["served_skills"] == {
+            server._AB_INJECTED_SKILL: "LOCAL_FALLBACK_TEXT"
+        }
+        # Only production ran.
+        assert [skills_label for _, _, skills_label in evaluate.run_calls] == [
+            "production"
+        ]
+        assert "staging N/A" in data["summary"]
+        assert missing_name in data["summary"]
+
+    def test_pin_failure_aborts_even_when_all_skills_present(self, monkeypatch):
+        """No label with all prompts → ``aborted`` (zero-run shape), even
+        when the skill registry is fully present."""
+        evaluate = _FakeEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: False)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "skill_exists", lambda n, l: True)
+        self._arm_text(monkeypatch, {"production": "PROD", "staging": "STAG"})
+
+        data = _call("run_prompt_test", skills=True)
+
+        assert data["experiment"] == server._AB_TEST_EXPERIMENT
+        assert data["status"] == "aborted"
+        assert "no fully-present prompt label" in data["reason"]
+        # Zero runs: neither the harness nor the chat was ever invoked.
+        assert evaluate.run_calls == []
+        assert evaluate.runs == 0
+
+    def test_default_run_never_touches_skill_seams(self, monkeypatch, evaluate_mod):
+        """Isolation: a plain ``run_prompt_test()`` (R1/R2 path) never calls
+        ``skill_exists`` / ``skill_text`` — those are R3 seams only.
+
+        Patch both to raise, and if they get called the assertion propagates
+        through the real evaluate module's run (which calls agent.chat)."""
+        chat = _FakeChat()
+        monkeypatch.setattr(agent, "chat", chat.chat)
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate_mod)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+
+        def explode(*args, **kwargs):
+            raise AssertionError("skill seam touched by a non-R3 run")
+
+        monkeypatch.setattr(langfuse_integration, "skill_exists", explode)
+        monkeypatch.setattr(langfuse_integration, "skill_text", explode)
+
+        data = _call("run_prompt_test")  # default: skills=False
+
+        # The R1/R2 3-way run still happens.
+        assert data["tested"] == ["production", "testing", "staging"]
+        # No skills_label on any of the chat calls (they should be None).
+        assert all(c["skills_label"] is None for c in chat.calls)

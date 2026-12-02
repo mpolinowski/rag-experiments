@@ -426,3 +426,123 @@ def test_chat_label_pins_prompt_lookups_and_tracing_options(
     assert traced["tags"] == lf.TRACE_TAGS + ("experiment: ab-eval", f"question: {label}-1")
     assert traced["metadata"]["ab_label"] == label
     assert traced["metadata"]["question_id"] == f"{label}-1"
+
+
+# --- skill injection: the R3 arm prompts against the skill text ---------------
+
+
+class _SkillTextRecorder:
+    """The ``lf.skill_text`` seam: records calls, serves canned text."""
+
+    def __init__(self, text: str = "SKILL BODY") -> None:
+        self.text = text
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def __call__(self, name: str, **kwargs) -> str:
+        self.calls.append((name, dict(kwargs)))
+        return self.text
+
+
+def test_build_agent_appends_skill_text_resolved_under_the_pinned_label(monkeypatch):
+    """``skills_label="staging"`` appends the rag-retrieval skill served under
+    EXACTLY that label, as base prompt + "\n\n" + body — the explicit R3 pin."""
+    from rag_for_invoices import langfuse_integration as lf
+    from rag_for_invoices import skills
+
+    recorder = _SkillTextRecorder("LANGFUSE STAGING SKILL")
+    monkeypatch.setattr(lf, "skill_text", recorder)
+
+    captured: dict = {}
+
+    def fake_create_agent(model, tools, system_prompt=None):
+        captured.update(model=model, tools=tools, system_prompt=system_prompt)
+        return "compiled-agent"
+
+    monkeypatch.setattr(agent, "create_agent", fake_create_agent)
+
+    base = agent.system_prompt()
+    result = agent.build_agent(model="m", tools=[], skills_label="staging")
+
+    assert result == "compiled-agent"
+    assert captured["model"] == "m"
+    assert captured["tools"] == []
+    assert captured["system_prompt"] == base + "\n\n" + "LANGFUSE STAGING SKILL"
+    # One call, pinned to the arm — with the local SKILL.md as the fallback:
+    assert recorder.calls == [("rag-retrieval", {
+        "label": "staging",
+        "fallback_text": skills.local_skill_text("rag-retrieval"),
+    })]
+
+
+def test_build_agent_without_skills_label_leaves_the_prompt_exact(monkeypatch):
+    """``skills_label=None`` is today's behavior: the prompt is byte-identical
+    and the skill seam is never even consulted."""
+    from rag_for_invoices import langfuse_integration as lf
+
+    def boom(*a, **k):
+        pytest.fail("skill_text must not be consulted without a skills_label")
+
+    monkeypatch.setattr(lf, "skill_text", boom)
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent, "create_agent",
+        lambda model, tools, system_prompt=None: captured.update(
+            system_prompt=system_prompt
+        ) or "compiled-agent",
+    )
+
+    assert agent.build_agent(model="m", tools=[]) == "compiled-agent"
+    assert captured["system_prompt"] == agent.system_prompt()
+
+
+def test_build_agent_skips_blank_skill_text(monkeypatch):
+    """An all-blank resolved body must not be appended — the prompt stays
+    byte-identical to the no-skill one (a trailing newline pair would count
+    as 'served', which it was not)."""
+    from rag_for_invoices import langfuse_integration as lf
+
+    monkeypatch.setattr(lf, "skill_text", _SkillTextRecorder("   \n\t "))
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent, "create_agent",
+        lambda model, tools, system_prompt=None: captured.update(
+            system_prompt=system_prompt
+        ) or "compiled-agent",
+    )
+
+    agent.build_agent(model="m", tools=[], skills_label="staging")
+    assert captured["system_prompt"] == agent.system_prompt()
+
+
+class _StreamStub:
+    """A compiled-agent double that streams exactly one final state."""
+
+    def __init__(self, content: str) -> None:
+        self._content = content
+
+    def stream(self, input_, config, stream_mode="values"):
+        yield {"messages": [AIMessage(content=self._content)]}
+
+
+def test_chat_threads_skills_label_into_build_agent(monkeypatch):
+    """The seam R3 scores through: chat(skills_label=...) pins the arm onto
+    build_agent — never a draw, never None — and the agent still runs."""
+    captured: dict = {}
+
+    def fake_build_agent(model=None, tools=None, skills_label=None):
+        captured["skills_label"] = skills_label
+        return _StreamStub("Answered from the arm.")
+
+    monkeypatch.setattr(agent, "build_agent", fake_build_agent)
+
+    answer = agent.chat(
+        "What happened with the first invoice?",
+        model="m",
+        tools=[],
+        skills_label="production",
+    )
+
+    assert answer == "Answered from the arm."
+    assert captured["skills_label"] == "production"

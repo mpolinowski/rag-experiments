@@ -28,6 +28,24 @@ missing, unconfigured, or unreachable:
    explicit pin (``run_scope("testing")``, ``agent.chat(label="testing")``)
    and never served by a draw.
 
+   **Per-session seal** — with a non-empty ``session_id`` and no canonical
+   pin, the canary draw happens ONCE PER SESSION (on the session's first
+   unlabeled question) and the result is remembered: every later question
+   with the same ``session_id`` sees the SAME label for the lifetime of
+   the process, including questions that a per-run draw would not have
+   sampled (see :func:`session_seal`). A canonical pin (``production`` /
+   ``testing`` / ``staging``) is authoritative: it is served as-is and
+   neither reads nor writes the seal. An explicitly *un*canonical label is
+   treated as "no decision": the session's seal decides.
+
+4. **Skill management** — the pipeline skills (see ``skills.py``) come from
+   the Langfuse skill registry on the same fail-soft terms:
+   ``client.api.skills.get(skill_name=..., label=..., include_content=True)``,
+   then per-skill degradation ``<drawn label> -> production -> local file``
+   (``skills/<dir>/SKILL.md``). A skill with no ``staging`` version stays
+   on its ``production`` text; a fully missing skill resolves to the local
+   file. Nothing raises.
+
 Configuration (environment / ``.env`` — all optional):
 
     LANGFUSE_BASE_URL               e.g. http://localhost:3000
@@ -158,22 +176,75 @@ def ab_ratio() -> float:
     return value
 
 
+_CANONICAL_LABELS = ("production", "testing", "staging")
+
+# Per-session canary seals, in insertion order (used for eviction). The
+# cap keeps a long-lived, unattended process from growing the dict without
+# bound; an evicted session simply draws again on its next question, so the
+# canary bucket can flip exactly once after very heavy churn.
+_SESSION_SEALS: dict[str, str] = {}
+_SESSION_SEAL_CAP = 10_000
+
+
+def session_seal(session_id: str) -> str:
+    """The label sealed for ``session_id``, or ``""`` when none yet.
+
+    Read-only view of the per-session canary seal (see :func:`run_scope`):
+    the session's first unlabeled question draws the label and remembers
+    it; every later question with the same ``session_id`` is served the
+    SAME label. ``""`` means "not sealed yet" (or no session id given).
+    """
+    sid = (session_id or "").strip()
+    if not sid:
+        return ""
+    with _lock:
+        return _SESSION_SEALS.get(sid, "")
+
+
+def _store_seal(session_id: str, label: str) -> None:  # pragma: no branch
+    with _lock:
+        _SESSION_SEALS[session_id] = label
+        while len(_SESSION_SEALS) > _SESSION_SEAL_CAP:
+            _SESSION_SEALS.pop(next(iter(_SESSION_SEALS)), None)
+
+
 @contextmanager
-def run_scope(label: str | None = None) -> Iterator[str]:
+def run_scope(label: str | None = None,
+              session_id: str | None = None) -> Iterator[str]:
     """Bind this run's A/B variant for every prompt lookup inside the block.
 
-    With ``label=None`` (the normal live path) the variant is drawn ONCE
-    per run: with probability :func:`ab_ratio` the whole run is served the
-    ``staging`` canary variants, otherwise ``production``. One draw per run
-    keeps every prompt of a turn on the SAME variant. An explicit
-    ``"testing"`` (the harness/developer golden arm), ``"staging"``, or
-    ``"production"`` short-circuits the draw (harness arms, tests, forced
-    variants) — a drawn run never serves ``testing``.
+    With ``label=None`` (the normal live path) the variant is decided once,
+    then bound: with probability :func:`ab_ratio` the whole run is served
+    the ``staging`` canary variants, otherwise ``production``. One draw per
+    run (or per session, see below) keeps every prompt of a turn on the
+    SAME variant. An explicit ``"testing"`` (the harness/developer golden
+    arm), ``"staging"``, or ``"production"`` short-circuits the decision
+    (harness arms, tests, forced variants) — a drawn run never serves
+    ``testing``.
+
+    Per-session seal: with a non-empty ``session_id`` and no canonical pin,
+    the decision happens ONCE PER SESSION — on the session's first
+    unlabeled question — and is remembered (see :func:`session_seal`);
+    every later question with the same ``session_id`` is served the SAME
+    label, including questions a per-run draw would not have sampled. A
+    canonical pin is authoritative on its own: it neither reads nor writes
+    the seal. An explicitly *un*canonical label is treated as "no
+    decision": the session's seal decides (the explicit string is
+    discarded, as it always was).
+
+    Deliberately there is NO env-var pin for the label (reviewed and
+    rejected): an env pin re-buckets traffic silently and corrupts the A/B
+    numbers exactly as a broken draw would.
 
     Yields the variant that was chosen.
     """
-    if label not in ("production", "testing", "staging"):
-        label = "staging" if random.random() < ab_ratio() else "production"
+    if label not in _CANONICAL_LABELS:
+        sid = (session_id or "").strip()
+        label = session_seal(sid) if sid else ""
+        if not label:
+            label = "staging" if random.random() < ab_ratio() else "production"
+            if sid:
+                _store_seal(sid, label)
     token = _run_label.set(label)
     try:
         yield label
@@ -280,6 +351,119 @@ def prompt_exists(name: str, label: str) -> bool:
     except Exception:  # noqa: BLE001 - presence is advisory, never fatal
         return False
     return prompt is not None
+
+
+def _extract_skill_md(files: Any) -> str:
+    """The usable ``SKILL.md`` body from a ``SkillVersion``'s file list.
+
+    Prefers the file whose path is (or ends with) ``SKILL.md`` — the root
+    file is the skill's entry point; falls back to the first file with
+    non-blank inlined content. Raises ``RuntimeError`` when the version
+    carries no usable file (no files, none inlined) — the caller decides
+    the fallback.
+    """
+    if not isinstance(files, (list, tuple)) or not files:
+        raise RuntimeError("skill version has no files")
+    usable = [f for f in files if (getattr(f, "content", None) or "").strip()]
+    if not usable:
+        raise RuntimeError("skill version has no file with inlined content")
+    for f in usable:
+        path = str(getattr(f, "path", "") or "")
+        if path == "SKILL.md" or path.endswith("/SKILL.md"):
+            return f.content
+    return usable[0].content
+
+
+def _skill_with_label(name: str, label: str) -> str:
+    """One label-specific skill lookup, cached — RAISES on any failure.
+
+    Mirror of :func:`_prompt_with_label` for the skill registry
+    (``client.api.skills.get(skill_name=..., label=..., include_content=
+    True)``): a missing name/label, an unreachable server, or a version
+    with no usable file is a failure; the caller degrades per name.
+    Success AND failure are cached exactly like prompts (per name AND
+    label, same TTLs, same ``_success``/``_failure`` maps, so ``reset()``
+    clears both), which keeps an unreachable registry from being re-probed
+    on every question.
+    """
+    key = (name, label)
+    now = time.monotonic()
+    with _lock:
+        cached = _success.get(key)
+        if cached is not None and now - cached[0] < _SUCCESS_TTL_SECONDS:
+            return cached[1]
+        if _failure.get(key) is not None and now - _failure[key] < _FAILURE_TTL_SECONDS:
+            raise RuntimeError(f"Langfuse skill {name!r} (label {label!r}) recently failed")
+
+    if _get_client() is None:
+        raise RuntimeError("langfuse is not active")
+
+    try:
+        version = _get_client().api.skills.get(
+            skill_name=name, label=label, include_content=True
+        )
+        text = _extract_skill_md(version.files)
+    except Exception as exc:  # noqa: BLE001 - any failure is a fallback
+        logger.info(
+            "Langfuse skill %r (label %r) unavailable (%s)", name, label, exc
+        )
+        with _lock:
+            _failure[key] = time.monotonic()
+        raise RuntimeError(
+            f"Langfuse skill {name!r} (label {label!r}) unavailable: {exc}"
+        ) from exc
+
+    with _lock:
+        _success[key] = (time.monotonic(), text, {})
+    return text
+
+
+def skill_text(name: str, label: str | None = None, fallback_text: str = "") -> str:
+    """Resolve the ``SKILL.md`` text of a skill from Langfuse, fail-soft.
+
+    Resolution order: this run's A/B variant first (see :func:`run_scope`)
+    — a ``testing``/``staging`` run degrades per name to ``production``
+    (a skill with no ``staging`` version stays on production text, not on
+    the local file) — and ``fallback_text`` (the local
+    ``skills/<dir>/SKILL.md`` body, see ``skills.py``) is the last resort.
+    Nothing ever raises, no matter what is missing.
+    """
+    if label is not None:
+        try:
+            return _skill_with_label(name, label)
+        except Exception as exc:  # noqa: BLE001 - fail soft, fall back
+            logger.info("skill_text(%r, %r): %s", name, label, exc)
+            return fallback_text
+    for lbl in _labels_for_run():
+        try:
+            return _skill_with_label(name, lbl)
+        except Exception:  # noqa: BLE001 - per-name degradation
+            continue
+    return fallback_text
+
+
+def skill_exists(name: str, label: str) -> bool:
+    """Whether the skill registry currently serves ``name`` under ``label``.
+
+    The ``prompt_exists`` contract, verbatim, against the skill registry —
+    R3's presence gate depends on exactly this shape (one skill without a
+    staging version => that skill stays in production, all three missing
+    => N/A, never a half-mixed arm). The probe touches neither cache, so a
+    gate can neither poison in-flight fetches nor be answered stale.
+    Fail-soft: Langfuse off or unreachable => ``False`` (the registry
+    cannot serve anything anyway).
+    """
+    client = _get_client()
+    if client is None:
+        return False
+    try:
+        version = client.api.skills.get(
+            skill_name=name, label=label, include_content=True
+        )
+        _extract_skill_md(version.files)
+    except Exception:  # noqa: BLE001 - presence is advisory, never fatal
+        return False
+    return True
 
 
 def get_dataset_items(name: str) -> list[dict[str, Any]] | None:
@@ -444,6 +628,7 @@ def reset() -> None:
         _client_failed = False
         _success.clear()
         _failure.clear()
+        _SESSION_SEALS.clear()
 
 
 __all__ = [
@@ -461,5 +646,8 @@ __all__ = [
     "reset",
     "run_config",
     "run_scope",
+    "session_seal",
+    "skill_exists",
+    "skill_text",
     "tracing",
 ]
