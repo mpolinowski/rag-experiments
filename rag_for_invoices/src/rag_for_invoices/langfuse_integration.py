@@ -307,6 +307,31 @@ def _prompt_with_label(name: str, label: str) -> tuple[str, dict[str, Any]] | No
     return text, config
 
 
+def _first_present(labels, fetch, fallback_text):
+    """Try ``fetch(label)`` for each label in turn (in this exact order) and
+    return the first non-``None`` result; ``fallback_text`` if it yields none.
+
+    One seam for the two "resolve under the run's labels in order (or a
+    pinned single label), else the fallback" loops that used to be
+    copy-pasted — the prompt path (:func:`prompt_text_with_config`) and the
+    skill path (:func:`skill_text`). The two resolvers disagree on the
+    failure signal — ``_prompt_with_label`` returns ``None`` on a miss, while
+    ``_skill_with_label`` raises on one — so a caller may do EITHER, and the
+    helper treats both as "not this label": any exception is swallowed and
+    the loop moves to the next label, and a ``None`` result is skipped.
+    ``fetch`` stays a closure so a call site that wants to log its own failure
+    reason can still do so inside it.
+    """
+    for lbl in labels:
+        try:
+            resolved = fetch(lbl)
+        except Exception:  # noqa: BLE001 - one resolver's failure is a skip
+            continue
+        if resolved is not None:
+            return resolved
+    return fallback_text
+
+
 def prompt_text_with_config(name: str, fallback: str) -> tuple[str, dict[str, Any]]:
     """Resolve a text prompt from Langfuse, with its ``config`` alongside.
 
@@ -315,11 +340,11 @@ def prompt_text_with_config(name: str, fallback: str) -> tuple[str, dict[str, An
     (e.g. ``{"prompt_experiment": "jinxed"}``), or ``{}`` when the local
     ``fallback`` string is what gets used. Nothing ever raises.
     """
-    for label in _labels_for_run():
-        resolved = _prompt_with_label(name, label)
-        if resolved is not None:
-            return resolved
-    return fallback, {}
+    return _first_present(
+        _labels_for_run(),
+        lambda lbl: _prompt_with_label(name, lbl),
+        (fallback, {}),
+    )
 
 
 def prompt_text(name: str, fallback: str) -> str:
@@ -367,11 +392,28 @@ def _extract_skill_md(files: Any) -> str:
     usable = [f for f in files if (getattr(f, "content", None) or "").strip()]
     if not usable:
         raise RuntimeError("skill version has no file with inlined content")
+    # Serve ONE entry point: the file named SKILL.md if present, else the
+    # first inlined file. (The injection contract — and R3's served_skills
+    # marker — key off a single SKILL.md body, so we do not concatenate.)
+    served = usable[0]
     for f in usable:
         path = str(getattr(f, "path", "") or "")
         if path == "SKILL.md" or path.endswith("/SKILL.md"):
-            return f.content
-    return usable[0].content
+            served = f
+            break
+    # A skill version can bundle several inlined files; we only ever serve one.
+    # That is the signature of a re-upload that renamed or added the entry file,
+    # so it is a real misconfiguration signal, not routine noise — flag at
+    # warning (finding #3) instead of dropping the rest silently.
+    if len(usable) > 1:
+        ignored = [
+            str(getattr(f, "path", "")) for f in usable if f is not served
+        ]
+        logger.warning(
+            "skill version served %s only — %d other inlined file(s) ignored: %s",
+            str(getattr(served, "path", "")), len(usable) - 1, ", ".join(ignored),
+        )
+    return served.content
 
 
 def _skill_with_label(name: str, label: str) -> str:
@@ -428,18 +470,49 @@ def skill_text(name: str, label: str | None = None, fallback_text: str = "") -> 
     ``skills/<dir>/SKILL.md`` body, see ``skills.py``) is the last resort.
     Nothing ever raises, no matter what is missing.
     """
-    if label is not None:
-        try:
-            return _skill_with_label(name, label)
-        except Exception as exc:  # noqa: BLE001 - fail soft, fall back
-            logger.info("skill_text(%r, %r): %s", name, label, exc)
-            return fallback_text
-    for lbl in _labels_for_run():
-        try:
-            return _skill_with_label(name, lbl)
-        except Exception:  # noqa: BLE001 - per-name degradation
-            continue
-    return fallback_text
+    labels = _labels_for_run() if label is None else (label,)
+    return _first_present(
+        labels, lambda lbl: _skill_with_label(name, lbl), fallback_text
+    )
+
+
+def skill_probe(name: str, label: str) -> str:
+    """Classify ``name`` under ``label`` against the skill registry, fail-soft.
+
+    Returns one of three buckets — and ONLY these:
+
+    * ``"present"`` — a version is deployed under ``label`` and at least one
+      of its inlined files is a usable ``SKILL.md`` (so :func:`skill_exists`
+      reads ``True``);
+    * ``"no-usable-file"`` — a version IS deployed under ``label`` but none of
+      its files is a usable entry point (re-uploaded and renamed, blanked, or
+      the entry file dropped — a genuinely *malformed* version);
+    * ``"no-version"`` — no version under this name/label at all (not deployed
+      yet, wrong arm, or Langfuse off / unreachable, where the registry cannot
+      serve anything anyway).
+
+    This is the split the boolean :func:`skill_exists` deliberately hides —
+    "a version is there but broken" and "a version was never there" both used
+    to read as ``False``. A bad day (re-uploading a skill and renaming the
+    entry file) now lands in ``"no-usable-file"`` instead of masquerading as
+    "not there yet", so the two are tellable apart in a script or a report.
+    Advisory probe: touches neither cache, never raises, and is safe to run
+    from a gate or a test both.
+    """
+    client = _get_client()
+    if client is None:
+        return "no-version"
+    try:
+        version = client.api.skills.get(
+            skill_name=name, label=label, include_content=True
+        )
+    except Exception:  # noqa: BLE001 - no version under this name/label
+        return "no-version"
+    try:
+        _extract_skill_md(version.files)
+    except Exception:  # noqa: BLE001 - a version is there, but unusable
+        return "no-usable-file"
+    return "present"
 
 
 def skill_exists(name: str, label: str) -> bool:
@@ -451,19 +524,11 @@ def skill_exists(name: str, label: str) -> bool:
     => N/A, never a half-mixed arm). The probe touches neither cache, so a
     gate can neither poison in-flight fetches nor be answered stale.
     Fail-soft: Langfuse off or unreachable => ``False`` (the registry
-    cannot serve anything anyway).
+    cannot serve anything anyway). It deliberately reads both "no version"
+    and "no usable file" as ``False`` — presence is a gate, not a diagnostic;
+    see :func:`skill_probe` for the split.
     """
-    client = _get_client()
-    if client is None:
-        return False
-    try:
-        version = client.api.skills.get(
-            skill_name=name, label=label, include_content=True
-        )
-        _extract_skill_md(version.files)
-    except Exception:  # noqa: BLE001 - presence is advisory, never fatal
-        return False
-    return True
+    return skill_probe(name, label) == "present"
 
 
 def get_dataset_items(name: str) -> list[dict[str, Any]] | None:
@@ -481,7 +546,6 @@ def get_dataset_items(name: str) -> list[dict[str, Any]] | None:
     if client is None:
         return None
     try:
-        deadline = time.monotonic() + 5
         dataset = client.get_dataset(name=name)
     except Exception:  # noqa: BLE001 - fail soft
         logger.debug("get_dataset_items(%s) failed", name, exc_info=True)
@@ -647,7 +711,8 @@ __all__ = [
     "run_config",
     "run_scope",
     "session_seal",
-    "skill_exists",
     "skill_text",
+    "skill_exists",
+    "skill_probe",
     "tracing",
 ]

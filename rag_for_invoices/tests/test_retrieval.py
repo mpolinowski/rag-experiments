@@ -101,6 +101,7 @@ def tools(tmp_path, monkeypatch) -> dict:
         "bm25_search",
         "vector_search",
         "get_ground_truth",
+        "get_skill",
         "query_invoices",
         "run_prompt_test",
     }
@@ -342,7 +343,7 @@ class TestQueryInvoices:
 
 
 class TestRetrievalToolsInBridge:
-    def test_bridge_binds_all_eight_tools(self, tools):
+    def test_bridge_binds_all_tools(self, tools):
         assert set(tools) == {
             "list_invoices",
             "extract_invoice",
@@ -350,6 +351,7 @@ class TestRetrievalToolsInBridge:
             "bm25_search",
             "vector_search",
             "get_ground_truth",
+            "get_skill",
             "query_invoices",
             "run_prompt_test",
         }

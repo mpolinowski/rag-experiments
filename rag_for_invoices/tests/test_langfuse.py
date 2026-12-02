@@ -846,6 +846,41 @@ def test_skill_exists_returns_false_when_langfuse_is_off(offline) -> None:
     assert lf.skill_exists("rag-retrieval", "staging") is False
 
 
+def test_skill_probe_distinguishes_absent_from_malformed(install_client) -> None:
+    """The probe splits "not deployed" from "deployed but unusable" — the
+    distinction skill_exists deliberately hides (both read as False). A bad
+    day (a skill re-uploaded with a renamed or blanked entry file) now lands
+    in no-usable-file instead of masquerading as "not there yet"."""
+    install_client(
+        _FakeClient(
+            skills={
+                "rag-retrieval": {"staging": _skill_md("text")},
+                "rag-ab-testing": {"staging": _FakeSkillVersion(
+                    [_FakeSkillFile("SKILL.md", "")])},  # present, blank
+            }
+        )
+    )
+    # present: deployed AND usable under the pinned arm
+    assert lf.skill_probe("rag-retrieval", "staging") == "present"
+    # deployed under that arm, but no usable entry file -> genuinely malformed
+    assert lf.skill_probe("rag-ab-testing", "staging") == "no-usable-file"
+    # deployed under one arm, absent (no version) under another
+    assert lf.skill_probe("rag-ab-testing", "production") == "no-version"
+    # the gate contract is unchanged: exists tracks only the "present" bucket
+    assert lf.skill_exists("rag-retrieval", "staging") is True
+    assert lf.skill_exists("rag-ab-testing", "staging") is False
+    assert lf.skill_exists("rag-ab-testing", "production") is False
+
+
+def test_skill_probe_reads_no_version_when_langfuse_is_off(offline) -> None:
+    """Off the client the advisory probe is "no-version" (never "present"),
+    and the gate keeps reading False — the split is what changed, not the
+    failure mode."""
+    assert lf.skill_probe("rag-retrieval", "staging") == "no-version"
+    assert lf.skill_probe("rag-ab-testing", "staging") == "no-version"
+    assert lf.skill_exists("rag-retrieval", "staging") is False
+
+
 def test_extract_skill_md_prefers_the_root_skill_md_over_first_inlined() -> None:
     """The skill entry point wins: SKILL.md beats an inlined helper file
     that merely happens to come first in the file list."""

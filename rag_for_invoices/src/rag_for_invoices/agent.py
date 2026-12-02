@@ -73,7 +73,7 @@ def system_prompt(cfg: Config | None = None) -> str:  # noqa: ARG001 - reserved
     return prompts.system_prompt() + "\n" + prompts.retrieval_guidance()
 
 
-def trace_metadata(label: str) -> dict[str, Any]:
+def trace_metadata(label: str, skills: dict[str, str] | None = None) -> dict[str, Any]:
     """The trace metadata for a Langfuse run under A/B label ``label``.
 
     ``{"ab_label": <label>, <prompt_name>: <experiment tag or "default">}``
@@ -81,12 +81,22 @@ def trace_metadata(label: str) -> dict[str, Any]:
     ``config["prompt_experiment"]`` when Langfuse served it, ``"default"``
     when the local fallback text was used. Cheap: the lookups are
     cache-served (the same calls the run already made). Never raises —
-    with Langfuse off every tag is ``"default"``."""
+    with Langfuse off every tag is ``"default"``.
+
+    ``skills`` — when the run actually injected a skill (R3 arm, or live
+    chat under a run label that has one) — is the per-name -> label map the
+    run used, and it is recorded as ``skills_experiments`` so the trace
+    names the skill alongside the prompts. ``None`` (default) leaves the
+    metadata byte-identical to the no-skill shape (finding: the trace must
+    record the skill whenever the agent consumes one).
+    """
     metadata: dict[str, Any] = {"ab_label": label}
     for spec in prompts.prompt_specs():
         _, config = lf.prompt_text_with_config(spec.name, spec.fallback)
         tag = config.get("prompt_experiment")
         metadata[spec.name] = tag if isinstance(tag, str) and tag.strip() else "default"
+    if skills:
+        metadata["skills_experiments"] = skills
     return metadata
 
 
@@ -102,12 +112,15 @@ def build_agent(
     Returns langchain's compiled agent graph — ``stream``/``invoke`` it
     with ``{"messages": [...]}`` exactly like the POC did.
 
-    ``skills_label`` (default ``None`` = today's behavior, byte-identical
-    system prompt): when set (R3 harness arm) the ``rag-retrieval``
-    skill text resolved under EXACTLY that label is appended to the
-    system prompt — an explicit pin, never a draw. Resolution happens
-    inside the caller's ``lf.run_scope`` (``chat`` guarantees it), and
-    the fallback is the local ``skills/retrieval/SKILL.md`` body.
+    ``skills_label`` pins the arm the injected skill resolves under. The
+    skill(s) the agent embeds come from ``skills.injection_skill_names()``
+    (currently just ``rag-retrieval``) and are appended to the system
+    prompt as base + "\n\n" + body. When ``skills_label`` is set (an R3
+    harness arm) that skill resolves under EXACTLY that label — an explicit
+    pin, never a draw; when it is ``None`` (live chat) they resolve under
+    this run's label. Either way the fallback is the matching local
+    ``skills/<dir>/SKILL.md`` body and a blank body is skipped, so a
+    no-skill resolution leaves the prompt byte-identical to the base.
     Nothing else changes: the skill is text, not a tool.
     """
     from rag_for_invoices import bridge, server  # lazy: keep agent importable w/o FastMCP
@@ -116,11 +129,20 @@ def build_agent(
     model = model if model is not None else make_model()
     tools = tools if tools is not None else bridge.build_tools(server.mcp)
     prompt = system_prompt()
-    if skills_label is not None:
+    # Inject the agent's skill(s) under an explicit label: the arm's pin when
+    # this is an R3/benchmark arm (skills_label given), else THIS run's A/B
+    # draw for live chat (skills_label=None). One seam for both — no second
+    # coin flip here (finding #1). The local skills/ tree is the fallback for
+    # every name via lf.skill_text, and a blank body is skipped so the prompt
+    # stays byte-identical to the no-skill one. Which skills get injected is
+    # single-sourced in skills.injection_skill_names() (findings #2/#6):
+    # currently just rag-retrieval — the ingestion and ab-testing skills are
+    # harness concerns, never part of a live agent's prompt.
+    for name in skills.injection_skill_names():
         body = lf.skill_text(
-            "rag-retrieval",
+            name,
             label=skills_label,
-            fallback_text=skills.local_skill_text("rag-retrieval"),
+            fallback_text=skills.local_skill_text(name),
         )
         if body.strip():
             prompt = prompt + "\n\n" + body
@@ -200,6 +222,17 @@ def chat(
     # session_id is the per-session canary seal key (a uuid4 fallback seals
     # nothing: the seal stores only caller-supplied ids).
     with lf.run_scope(label, session_id=session_id) as run_label:
+        from rag_for_invoices import skills  # lazy: single-sourced injection names
+        # The label the injected skill actually resolved under: the arm's pin
+        # for R3 (skills_label set), else this run's label for live chat
+        # (skills_label=None). Recorded in the trace alongside the prompts so
+        # the run names the skill it consumed — never consulted here for
+        # anything else (finding: the trace must record the skill).
+        effective_label = skills_label if skills_label is not None else run_label
+        base_trace_meta = trace_metadata(
+            effective_label,
+            skills={name: effective_label for name in skills.injection_skill_names()},
+        )
         # build_agent resolves the system prompt INSIDE the run scope —
         # same variant as everything else this run sees.
         agent = build_agent(model=model, tools=tools, skills_label=skills_label)
@@ -210,7 +243,7 @@ def chat(
             lf.TRACE_NAME,
             session_id or uuid.uuid4().hex,
             tags=lf.TRACE_TAGS + tags,
-            metadata=trace_metadata(run_label) if metadata is None else {**trace_metadata(run_label), **metadata},
+            metadata=base_trace_meta if metadata is None else {**base_trace_meta, **metadata},
         ):
             for state in agent.stream(
                 {"messages": [{"role": "user", "content": question}]},

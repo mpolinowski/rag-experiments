@@ -474,15 +474,20 @@ def test_build_agent_appends_skill_text_resolved_under_the_pinned_label(monkeypa
     })]
 
 
-def test_build_agent_without_skills_label_leaves_the_prompt_exact(monkeypatch):
-    """``skills_label=None`` is today's behavior: the prompt is byte-identical
-    and the skill seam is never even consulted."""
+def test_build_agent_without_skills_label_uses_the_local_skill_fallback(monkeypatch):
+    """``skills_label=None`` (live chat) now consumes the injected skill under
+    this run's label rather than skipping it (finding #1). Offline — or under a
+    run label with no skill version — that resolves to the local ``skills/``
+    tree: skill_text is consulted exactly once for the injected name, with
+    label ``None`` and the local body as the fallback, and the non-blank body
+    is appended to the base prompt.
+    """
     from rag_for_invoices import langfuse_integration as lf
+    from rag_for_invoices import skills
 
-    def boom(*a, **k):
-        pytest.fail("skill_text must not be consulted without a skills_label")
-
-    monkeypatch.setattr(lf, "skill_text", boom)
+    body = skills.local_skill_text("rag-retrieval")
+    recorder = _SkillTextRecorder(body)
+    monkeypatch.setattr(lf, "skill_text", recorder)
 
     captured: dict = {}
     monkeypatch.setattr(
@@ -493,7 +498,14 @@ def test_build_agent_without_skills_label_leaves_the_prompt_exact(monkeypatch):
     )
 
     assert agent.build_agent(model="m", tools=[]) == "compiled-agent"
-    assert captured["system_prompt"] == agent.system_prompt()
+    # Skill consumed under the run's label for live chat (None here — no pin),
+    # with the local SKILL.md as the fallback:
+    assert recorder.calls == [("rag-retrieval", {
+        "label": None,
+        "fallback_text": body,
+    })]
+    # ...and its non-blank body is appended to the base prompt:
+    assert captured["system_prompt"] == agent.system_prompt() + "\n\n" + body
 
 
 def test_build_agent_skips_blank_skill_text(monkeypatch):

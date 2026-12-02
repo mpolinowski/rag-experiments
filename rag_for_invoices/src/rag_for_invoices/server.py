@@ -86,6 +86,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from . import langfuse_integration
+from . import skills  # single-source the injected-skill name (finding #2)
 from .config import load_config
 from .ingestion import loop
 from .ingestion.preprocessing.attempt_store import AttemptStore
@@ -395,9 +396,12 @@ _AB_SKILL_ARMS = ("production", "staging")
 #: R3 injects exactly ONE skill into the system prompt (the retrieval
 #: path is what is being scored). Spec §5 per-arm gate: the production
 #: arm always runs (skills degrade per name to the local fallback); the
-#: staging arm runs IFF a staging version exists for EVERY registered
-#: skill — a half-staging skill set is not a controlled comparison.
-_AB_INJECTED_SKILL = "rag-retrieval"
+#: staging arm runs IFF a staging version exists for EVERY INJECTED skill —
+#: only the retrieved skill is embedded in the system prompt, so a
+#: non-injected skill missing its staging version cannot confound the A/B.
+#: The injected name lives in ONE place (skills.injection_skill_names) so the
+#: R3 marker, agent.build_agent, and the tests all agree (findings #2/#6).
+_AB_INJECTED_SKILL = skills.injection_skill_names()[0]
 _EVALUATE_MODULE: Any | None = None
 
 
@@ -444,8 +448,10 @@ def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
     Per-arm gate (spec §5): the ``production`` arm **always runs** — a
     skill without a ``production`` version, or a Langfuse outage, degrades
     that skill to its local ``skills/`` fallback. A valid config, not an
-    error. The ``staging`` arm runs only when *every* registered skill
-    carries a ``staging`` version; otherwise it is reported as
+    error. The ``staging`` arm runs only when *every INJECTED* skill (the
+    single retrieved skill, from ``skills.injection_skill_names()``) carries a
+    ``staging`` version — a non-injected skill missing staging cannot
+    confound the A/B. Otherwise it is reported as
     ``{"status": "na", "missing_skills": [...], "prompt": <pin>}`` and
     production still runs.
 
@@ -489,12 +495,14 @@ def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
     # Production always runs: a skill without a ``production`` version
     # (or a Langfuse outage) degrades per name to the local ``skills/``
     # fallback — a valid config, not an error. Staging runs only when the
-    # WHOLE registry carries its label: a half-staging skill set means
-    # one arm is served production text on some skill while the other is
-    # served staging — not "the skills are the thing under test", just
-    # confounded. Staying out is a report, not an abort.
+    # INJECTED skill carries a ``staging`` version: it is the only skill text
+    # that actually reaches the prompt, so its staging state — not that of a
+    # non-injected skill — is what can confound a skills A/B. A half-staging
+    # injected skill still means one arm serves production text on it and the
+    # other staging, which is exactly the confounded case we refuse to score.
+    # Staying out is a report, not an abort.
     missing_staging_skills = [
-        name for name in skills_mod.skill_names()
+        name for name in skills_mod.injection_skill_names()
         if not langfuse_integration.skill_exists(name, "staging")
     ]
     arms_to_run = ["production"]
@@ -601,9 +609,11 @@ def run_prompt_test(skills: bool = False) -> dict[str, Any]:
     is pinned (first label with all four prompts present) and identical
     for both arms. Per-arm skill gates (spec §5): production **always**
     runs — skills degrade per name to their local ``skills/`` fallback,
-    which is a valid config, not an error. Staging runs only when every
-    registered skill carries a ``staging`` version; otherwise that arm
-    is reported N/A while production still runs::
+    which is a valid config, not an error. Staging runs only when the
+    injected skill carries a ``staging`` version (it is the only skill text
+    that reaches the prompt, so its — not any other skill's — staging state
+    is what gates the arm); otherwise that arm is reported N/A while
+    production still runs::
 
         {"status": "na", "missing_skills": [...], "prompt": "<pin>"}
 
@@ -713,3 +723,26 @@ def run_prompt_test(skills: bool = False) -> dict[str, Any]:
         response["summary"] = f"All 3 variants tested: {', '.join(tested)}."
 
     return response
+
+
+@mcp.tool
+def get_skill(name: str) -> dict[str, Any]:
+    """Read back the LOCAL skill text for one named skill.
+
+    Read-only access to the local ``skills/`` store — the same source
+    ``build_agent``'s chat path degrades to when Langfuse carries no version
+    under the current label, so this is what the system prompt's injected
+    skill looks like today. ``{"name", "text"}`` for a registered skill;
+    ``{"name", "error"}`` for an unknown name (so "no such skill" stays
+    distinguishable from empty text). Never mutates state, never raises to
+    the caller.
+    """
+    try:
+        text = skills.get_skill(name)
+    except KeyError:
+        return {
+            "name": name,
+            "error": f"unknown skill: {name!r} "
+                     f"(registered: {', '.join(skills.skill_names())})",
+        }
+    return {"name": name, "text": text}

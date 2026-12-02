@@ -140,6 +140,25 @@ def skill_names() -> tuple[str, ...]:
     return tuple(_REGISTRY)
 
 
+def injection_skill_names() -> tuple[str, ...]:
+    """THE single source of truth for which skill(s) the live agent's prompt embeds.
+
+    Distinct from :func:`skill_names` (the whole registry): only the
+    retrieval skill is appended to the chat/answer prompt. The other two are
+    harness concerns and deliberately never injected — ``rag-ingestion-ocr``
+    belongs to the ingestion pipeline and ``rag-ab-testing`` to the benchmark
+    sweep, neither to a live agent's system prompt.
+
+    This is the one place the "what the agent actually consumes" list lives:
+    ``agent.build_agent`` (live chat AND the A/B arms) derives its injected
+    set from it, and ``server`` derives the R3 staging gate from it — so the
+    injected name is no longer a ``"rag-retrieval"`` literal in three files
+    (findings #2 and #6), and the R3 gate no longer demands a ``staging``
+    version of a skill the agent never embeds (finding #2).
+    """
+    return ("rag-retrieval",)
+
+
 def skill_specs() -> tuple[Skill, ...]:
     """The registry entries, in registration order (provisioning iterates these)."""
     return tuple(_REGISTRY.values())
@@ -168,6 +187,7 @@ def get_skill(name: str) -> str:
 __all__ = [
     "Skill",
     "skill_names",
+    "injection_skill_names",
     "skill_specs",
     "skill_retrieval",
     "skill_ingestion_ocr",

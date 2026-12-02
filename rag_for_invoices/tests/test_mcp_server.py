@@ -149,7 +149,7 @@ def _copy_images(inbox: Path, names: list[str]) -> None:
         (inbox / name).write_bytes((INBOX / name).read_bytes())
 
 
-def _call(tool_name: str, **kwargs) -> object:
+def _call(tool_name: str, **kwargs) -> dict:
     """One in-process client session -> call_tool -> the JSON data block."""
     import asyncio
 
@@ -179,12 +179,27 @@ class TestToolSurface:
             "bm25_search",
             "extract_invoice",
             "get_ground_truth",
+            "get_skill",
             "list_invoices",
             "process_inbox",
             "query_invoices",
             "run_prompt_test",
             "vector_search",
         ]
+
+    def test_get_skill_returns_local_text_and_rejects_unknown_name(self):
+        from typing import Any, cast
+        from rag_for_invoices import skills
+
+        good = cast(dict[str, Any], _call("get_skill", name="rag-retrieval"))
+        assert good["name"] == "rag-retrieval"
+        assert good["text"] == skills.get_skill("rag-retrieval")
+        assert good["text"].strip()  # the local skill is non-empty
+
+        bad = cast(dict[str, Any], _call("get_skill", name="no-such-skill"))
+        assert "error" in bad
+        assert "no-such-skill" in bad["error"]
+        assert "text" not in bad
 
     def test_extract_invoice_requires_string_image_path(self):
         import asyncio
@@ -395,6 +410,7 @@ class TestBridge:
             "bm25_search",
             "vector_search",
             "get_ground_truth",
+            "get_skill",
             "query_invoices",
             "run_prompt_test",
         }
@@ -836,14 +852,52 @@ class TestRunSkillGoldAb:
         }
         assert "tested production, staging" in data["summary"]
 
-    def test_staging_arm_na_when_any_skill_missing_but_production_runs(self, monkeypatch):
-        """One skill without a staging label → staging stays out (reported
-        as ``na``), production still runs with the degraded local fallback
-        text for that skill."""
+    def test_staging_arm_runs_when_only_non_injected_skill_lacks_staging(self, monkeypatch):
+        """Finding #2: a NON-injected skill missing a ``staging`` version must
+        NOT veto the staging arm — only the injected skill's staging gates it.
+        The non-injected skill's text never reaches the prompt, so its staging
+        state cannot confound a skills A/B; both arms run under the same pin."""
         from rag_for_invoices import skills as skills_mod
 
+        injected = server._AB_INJECTED_SKILL
+        non_injected = next(n for n in skills_mod.skill_names() if n != injected)
+
         evaluate = _FakeEvaluate()
-        missing_name = skills_mod.skill_names()[-1]  # pick one skill to be "missing"
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+
+        def skill_exists(name: str, label: str) -> bool:
+            if label == "staging":
+                return name == injected  # only the INJECTED skill has staging
+            return True  # production: all present
+
+        monkeypatch.setattr(langfuse_integration, "skill_exists", skill_exists)
+        self._arm_text(
+            monkeypatch, {"production": "PROD_SKILL_TEXT", "staging": "STAG_SKILL_TEXT"}
+        )
+
+        data = _call("run_prompt_test", skills=True)
+
+        assert data["tested"] == ["production", "staging"]
+        assert data["prompt"] == "production"
+        assert data["production"]["served_skills"] == {injected: "PROD_SKILL_TEXT"}
+        assert data["staging"]["served_skills"] == {injected: "STAG_SKILL_TEXT"}
+        assert [skills_label for _, _, skills_label in evaluate.run_calls] == [
+            "production",
+            "staging",
+        ]
+        assert "tested production, staging" in data["summary"]
+        assert non_injected not in data["summary"]  # not the arm's blocker
+
+    def test_staging_arm_na_when_injected_skill_lacks_staging(self, monkeypatch):
+        """The INJECTED skill without a ``staging`` version → staging stays
+        out (reported ``na``, naming the injected skill in ``missing_skills``),
+        production still runs with the degraded local fallback text. Only the
+        injected skill's staging gates the arm (finding #2)."""
+        missing_name = server._AB_INJECTED_SKILL
+
+        evaluate = _FakeEvaluate()
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
         monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
         monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
@@ -855,7 +909,7 @@ class TestRunSkillGoldAb:
 
         monkeypatch.setattr(langfuse_integration, "skill_exists", skill_exists)
         # Production-only text (staging unavailable); production arm degrades
-        # per-skill to local — here "local" is the fallback we return.
+        # to local — here "local" is the fallback we return.
         self._arm_text(monkeypatch, {"production": "LOCAL_FALLBACK_TEXT"})
 
         data = _call("run_prompt_test", skills=True)
