@@ -13,6 +13,7 @@ import pytest
 
 from rag_for_invoices import guardrails
 from rag_for_invoices.config import load_config
+from rag_for_invoices.observability import iter_events
 
 
 class StubResult:
@@ -130,6 +131,26 @@ class TestVerdictMapping:
         assert decision.allowed is False
         assert "RuntimeError" in decision.reason
         assert "model endpoint exploded" in decision.reason
+
+    @pytest.mark.parametrize("gate", GATES)
+    def test_rail_exception_is_a_recorded_rails_error_event(
+        self, gate, enabled_cfg, monkeypatch, event_log
+    ):
+        # P2-4: an "error" verdict means the gate fell back to deciding
+        # without a verdict — the one fallback kind the alert used to miss.
+        # Offline proof: the local JSONL line lands even with no Langfuse.
+        client = StubClient(error=RuntimeError("model endpoint exploded"))
+        _install(monkeypatch, client)
+
+        decision = gate("Some document text.", enabled_cfg)
+        lines = [line for line in iter_events(event_log)
+                 if line["kind"] == "rails_error"]
+
+        assert decision.verdict == "error"
+        assert len(lines) == 1
+        assert lines[0]["name"] in {"query", "ingestion", "output"}
+        assert lines[0]["exc_type"] == "RuntimeError"
+        assert "model endpoint exploded" in lines[0]["exc"]
 
 
 class TestShortCircuits:

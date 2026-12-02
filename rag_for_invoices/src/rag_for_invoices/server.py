@@ -265,6 +265,19 @@ def bm25_search(query: str, k: int = 8) -> dict:
         }
         for hit in raw
     ]
+    # P2-4: a zero-hit search or an all-under-cutoff search means the agent
+    # will answer from "no matches" — the retrieval circuit is open. Record
+    # it so the fallback alert covers retrieval, not just prompts and rails.
+    if not hits or all(not h["above_cutoff"] for h in hits):
+        langfuse_integration.fallback_event(
+            "bm25_circuit_open",
+            name="bm25_search",
+            query=query,
+            k=k,
+            cutoff=cutoff,
+            reason="zero_hits" if not hits else "under_cutoff",
+            hit_count=len(hits),
+        )
     return {"query": query, "k": k, "cutoff": cutoff, "hits": hits}
 
 

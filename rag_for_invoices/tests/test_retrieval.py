@@ -17,8 +17,14 @@ import pytest
 from rag_for_invoices import bridge, server
 from rag_for_invoices.config import load_config
 from rag_for_invoices.ingestion.invoice_json import Invoice
+from rag_for_invoices.observability import iter_events
 
 CUTOFF = 0.30
+
+
+def read_jsonl(path):
+    """Lines of the redirected event log (``event_log`` fixture)."""
+    return list(iter_events(path))
 
 
 def _seed(harness, *, stem, vendor, customer, date, total, status):
@@ -151,6 +157,44 @@ class TestBm25Search:
         # No rows at all: "nothing matched", not a crash.
         data = _call(tools, "bm25_search", query="zqxwidget")
         assert data["hits"] == []
+
+    # -- fallback observability (P2-4) ------------------------------------
+
+    def test_circuit_open_zero_hit_query_is_recorded(self, storage, tools, event_log):
+        _seed_corpus(storage)
+
+        data = _call(tools, "bm25_search", query="zzqqabsent")  # no shared token
+
+        assert data["hits"] == []
+        lines = read_jsonl(event_log)
+        assert [line["kind"] for line in lines] == ["bm25_circuit_open"]
+        line = lines[0]
+        assert line["name"] == "bm25_search"
+        assert line["reason"] == "zero_hits"
+        assert line["query"] == "zzqqabsent"
+        assert line["hit_count"] == 0
+        assert line["cutoff"] == CUTOFF
+
+    def test_circuit_open_under_cutoff_query_is_recorded(self, storage, tools, event_log):
+        _seed_corpus(storage)
+
+        # One shared token: real (non-empty) hits, all below the cutoff.
+        _call(tools, "bm25_search", query="zqxwidget")
+
+        lines = read_jsonl(event_log)
+        assert [line["kind"] for line in lines] == ["bm25_circuit_open"]
+        assert lines[0]["reason"] == "under_cutoff"
+        assert lines[0]["hit_count"] >= 1
+
+    def test_circuit_closed_when_a_hit_clears_the_cutoff(self, storage, tools, event_log):
+        _seed_corpus(storage)
+
+        # A strong match: the top hit clears the cutoff — circuit closed,
+        # and opening it would be a false positive.
+        data = _call(tools, "bm25_search", query="zqxwidget zqxvoltage")
+
+        assert data["hits"] and any(hit["above_cutoff"] for hit in data["hits"])
+        assert read_jsonl(event_log) == []
 
     def test_hostile_k_still_returns_a_usable_call(self, storage, tools):
         _seed_corpus(storage)

@@ -90,6 +90,11 @@ TRACE_TAGS = ("rag-for-invoices", "langgraph")
 # breakdown, so an ingestion-quality drop is diagnosable by field.
 INGESTION_EVENT_NAME = "extraction_attempt"
 
+# P2: one event name for every non-deterministic fallback hit — the local
+# JSONL line (``observability.record_event``) is the alert source of truth,
+# and this Langfuse Event is the best-effort remote copy beside it.
+FALLBACK_EVENT_NAME = "pipeline_fallback"
+
 # A/B: fraction of drawn runs that may be served the "staging" canary variant.
 DEFAULT_AB_RATIO = 0.5
 _AB_RATIO_ENV = "LANGFUSE_AB_RATIO"
@@ -339,12 +344,18 @@ def prompt_text_with_config(name: str, fallback: str) -> tuple[str, dict[str, An
     second element is the Langfuse ``config`` dict for the resolved prompt
     (e.g. ``{"prompt_experiment": "jinxed"}``), or ``{}`` when the local
     ``fallback`` string is what gets used. Nothing ever raises.
+
+    A fallback that gets *served* (the local default text instead of a
+    published version — exactly the GLM-OCR outage that 404'd in the P1
+    E2E) is recorded via :func:`fallback_event`, so an outage stops being
+    invisible. The served text is byte-identical to the status quo.
     """
-    return _first_present(
-        _labels_for_run(),
-        lambda lbl: _prompt_with_label(name, lbl),
-        (fallback, {}),
-    )
+    labels = _labels_for_run()
+    sentinel = (fallback, {})
+    result = _first_present(labels, lambda lbl: _prompt_with_label(name, lbl), sentinel)
+    if result is sentinel:
+        fallback_event("prompt_fallback", name=name, labels=labels, slot="prompt")
+    return result
 
 
 def prompt_text(name: str, fallback: str) -> str:
@@ -469,11 +480,18 @@ def skill_text(name: str, label: str | None = None, fallback_text: str = "") -> 
     the local file) — and ``fallback_text`` (the local
     ``skills/<dir>/SKILL.md`` body, see ``skills.py``) is the last resort.
     Nothing ever raises, no matter what is missing.
+
+    As with :func:`prompt_text_with_config`, a fallback that gets served is
+    recorded (``skill_fallback``) — serving the local SKILL.md body is the
+    non-deterministic case P2-4 exists to make visible.
     """
     labels = _labels_for_run() if label is None else (label,)
-    return _first_present(
+    result = _first_present(
         labels, lambda lbl: _skill_with_label(name, lbl), fallback_text
     )
+    if result is fallback_text:
+        fallback_event("skill_fallback", name=name, labels=labels, slot="skill")
+    return result
 
 
 def skill_probe(name: str, label: str) -> str:
@@ -684,6 +702,38 @@ def ingestion_event(
         logger.warning("Langfuse ingestion event failed: %s", exc)
 
 
+def fallback_event(kind: str, *, name: str, **fields: object) -> None:
+    """Record one non-deterministic fallback hit (P2-4: "no silent fallbacks").
+
+    The local JSONL line (``observability.record_event``) is written FIRST
+    and always — ``scripts/fallback_alert.py`` counts it, and the outage
+    that causes most fallbacks is precisely when the remote Langfuse half
+    is unreachable. The Langfuse event is the best-effort copy beside it.
+
+    Never raises either way: recording must not mask the fallback that was
+    actually served. ``kind`` is the hit family (``prompt_fallback`` /
+    ``skill_fallback`` / ``bm25_circuit_open`` / ``rails_error``);
+    ``name`` is the resolved-by-name (prompt/skill name, tool, gate kind);
+    ``fields`` is alert metadata.
+    """
+    from . import observability  # local: keep module import side-effect-free
+
+    observability.record_event(kind, name=name, **fields)
+    client = _get_client()
+    if client is None:
+        return
+    try:
+        client.create_event(
+            name=FALLBACK_EVENT_NAME,
+            input={"kind": kind, "name": name},
+            output={str(k): v for k, v in fields.items()},
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry never masks the fallback
+        logger.warning(
+            "Langfuse fallback event (kind=%s name=%s) failed: %s", kind, name, exc
+        )
+
+
 def reset() -> None:
     """Drop the cached client and prompt caches (tests, and good hygiene)."""
     global _client, _client_failed
@@ -700,6 +750,7 @@ __all__ = [
     "TRACE_NAME",
     "TRACE_TAGS",
     "ab_ratio",
+    "fallback_event",
     "flush",
     "get_dataset_items",
     "ingestion_event",

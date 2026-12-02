@@ -131,3 +131,19 @@ def storage(tmp_path, monkeypatch) -> StorageHarness:
     monkeypatch.setattr(loop, "_chroma_store", harness.chroma)
     yield harness
     harness.close()
+
+
+@pytest.fixture(autouse=True)
+def event_log(tmp_path, monkeypatch) -> Path:
+    """P2-4 guard: no test may write into the real package's event log.
+
+    The local fallback JSONL (``observability``) resolves its path at call
+    time from ``$RAG_EVENT_LOG``, so the env redirect is all that is needed
+    — there is no module state to reset. Tests that assert on the event
+    lines request ``event_log`` by name and read the returned path."""
+    from rag_for_invoices import observability
+
+    path = tmp_path / "events.jsonl"
+    monkeypatch.setenv("RAG_EVENT_LOG", str(path))
+    assert observability.default_event_path() == path
+    yield path

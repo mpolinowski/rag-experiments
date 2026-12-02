@@ -25,6 +25,7 @@ import pytest
 from rag_for_invoices import agent
 from rag_for_invoices import langfuse_integration as lf
 from rag_for_invoices import prompts
+from rag_for_invoices.observability import iter_events
 
 
 # --------------------------------------------------------------------------- #
@@ -738,6 +739,75 @@ def test_ingestion_event_failure_is_logged_never_raised(install_client, caplog) 
 
     assert client.events == []
     assert any("Langfuse ingestion event failed" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# fallback_event: the P2-4 observability seam (local-first, remote best-      #
+# effort)                                                                      #
+# --------------------------------------------------------------------------- #
+
+def test_fallback_event_writes_local_line_and_remote_event(
+    install_client, event_log
+) -> None:
+    client = install_client(_FakeClient())
+
+    lf.fallback_event("prompt_fallback", name="qgen_7b", labels=["production", "staging"])
+
+    # The local line is primary: the alert counts it.
+    lines = [line for line in iter_events(event_log)
+             if line["kind"] == "prompt_fallback"]
+    assert lines and lines[0]["name"] == "qgen_7b"
+    assert lines[0]["labels"] == ["production", "staging"]
+
+    # The remote mirror is the pretty surface, not the system of record.
+    assert len(client.events) == 1
+    event = client.events[0]
+    assert event["name"] == lf.FALLBACK_EVENT_NAME
+    assert event["input"]["kind"] == "prompt_fallback"
+    assert event["input"]["name"] == "qgen_7b"
+    assert event["output"]["labels"] == ["production", "staging"]
+
+
+def test_fallback_event_local_line_survives_remote_failure(
+    install_client, event_log
+) -> None:
+    client = install_client(_FakeClient(event_error=ConnectionError("boom")))
+
+    # Must not raise: the recording path sits inside per-attempt hot loops.
+    lf.fallback_event("rails_error", name="query", exc_type="RuntimeError", exc="x")
+
+    assert client.events == []
+    lines = [line for line in iter_events(event_log) if line["kind"] == "rails_error"]
+    assert lines and lines[0]["name"] == "query"
+
+
+def test_fallback_event_reaches_the_local_line_when_langfuse_is_off(
+    offline, event_log
+) -> None:
+    # No client at all: the local line is exactly why the alert keeps
+    # working through a total Langfuse outage.
+    lf.fallback_event("bm25_circuit_open", name="bm25_search", reason="zero_hits")
+
+    lines = [line for line in iter_events(event_log)
+             if line["kind"] == "bm25_circuit_open"]
+    assert len(lines) == 1
+    assert lines[0]["reason"] == "zero_hits"
+
+
+def test_prompt_fallback_records_when_no_label_served_the_prompt(
+    install_client, event_log
+) -> None:
+    # The P1 E2E signature: the prompt exists for neither requested label,
+    # so the fallback text is served — and that is now a recorded event.
+    install_client(_FakeClient(prompts={}))  # get_prompt raises for every name
+
+    text, config = lf.prompt_text_with_config("ghost_prompt", fallback="local default")
+
+    assert text == "local default"
+    assert config == {}
+    lines = [line for line in iter_events(event_log)
+             if line["kind"] == "prompt_fallback"]
+    assert lines and lines[0]["name"] == "ghost_prompt"
 
 
 # --------------------------------------------------------------------------- #

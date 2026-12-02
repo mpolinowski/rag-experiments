@@ -309,8 +309,12 @@ def _run_gate(kind: str, text: str, cfg: Config) -> GateDecision:
         # skipping the gate entirely.
         return GateDecision(verdict="allowed", rail=None, reason="empty input")
 
-    rails = _get_rails(cfg, kind)
     try:
+        # Inside the try on purpose: the lazy nemoguardrails import (see the
+        # module docstring) happens inside ``_get_rails`` and can raise — an
+        # import failure is an "error" verdict, never an escape past the
+        # per-seam fail policy.
+        rails = _get_rails(cfg, kind)
         if kind == "output":
             result = rails.check_output(text)
         else:
@@ -321,6 +325,17 @@ def _run_gate(kind: str, text: str, cfg: Config) -> GateDecision:
             kind,
             type(exc).__name__,
             exc,
+        )
+        from . import langfuse_integration as lf  # lazy: stays import-safe offline
+
+        # P2-4: an "error" verdict is a non-deterministic fallback (the seam
+        # is deciding on the absence of a verdict) — record it so the "N
+        # fallbacks in 24h" alert covers rails, not just prompts and BM25.
+        lf.fallback_event(
+            "rails_error",
+            name=kind,
+            exc_type=type(exc).__name__,
+            exc=str(exc),
         )
         return GateDecision(
             verdict="error",
