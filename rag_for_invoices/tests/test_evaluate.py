@@ -408,6 +408,32 @@ def test_committed_baseline_is_in_sync_with_the_gold_dataset():
     )
 
 
+def test_committed_gold_dataset_has_the_required_shape():
+    """P2-3: the rebuilt gold set stays structurally sound at the repo level.
+
+    Checked against the real files: at least 50 rows, unique ids, and every
+    row carrying one of the four accepted match keys (with ``refusal``
+    strictly a bool). A damaged dataset fails fast in CI instead of in the
+    middle of a live run.
+    """
+    root = Path(__file__).resolve().parent
+    rows = [
+        json.loads(line)
+        for line in (root / "ab_dataset.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    assert len(rows) >= 50
+    ids = [row["id"] for row in rows]
+    assert len(ids) == len(set(ids)), "duplicate gold question ids"
+    for row in rows:
+        assert row.get("id") and row.get("question")
+        match = row["match"]
+        assert any(key in match for key in ("any", "none", "all", "refusal"))
+        if "refusal" in match:
+            assert isinstance(match["refusal"], bool)
+
+
 class TestBaselineGate:
     """P2-2: the production run must still pass every pinned qid."""
 
