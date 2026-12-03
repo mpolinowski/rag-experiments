@@ -26,6 +26,18 @@ def evaluate_mod():
     return module
 
 
+@pytest.fixture(autouse=True)
+def _no_default_baseline(evaluate_mod, tmp_path, monkeypatch):
+    """Default gate pin is a repo artifact these unit tests never run against.
+
+    ``tests/production_baseline.json`` exists in the working tree, so
+    ``main()`` would otherwise gate on the real pin in every test. Point
+    the module default at a missing file: the gate stays off unless a
+    test explicitly names a pin via ``--baseline``.
+    """
+    monkeypatch.setattr(evaluate_mod, "DEFAULT_BASELINE", tmp_path / "no_default_pin.json")
+
+
 @pytest.fixture
 def sample_dataset(tmp_path: Path) -> Path:
     path = tmp_path / "ab_dataset.jsonl"
@@ -101,13 +113,39 @@ class TestLoadDataset:
         with pytest.raises(evaluate_mod.UsageError, match="missing or empty 'question'"):
             evaluate_mod.load_dataset(path)
 
-    def test_match_with_both_any_and_all_is_a_usage_error(self, evaluate_mod, tmp_path):
+    def test_match_with_any_and_all_together_is_valid_composable_spec(
+        self, evaluate_mod, tmp_path
+    ):
         path = tmp_path / "both.jsonl"
         path.write_text(
             '{"id": "q1", "question": "q", "match": {"any": ["a"], "all": [["b"]]}}\n',
             encoding="utf-8",
         )
-        with pytest.raises(evaluate_mod.UsageError, match="exactly one of 'any' / 'all'"):
+        rows = evaluate_mod.load_dataset(path)
+        assert rows[0]["match"] == {"any": ["a"], "all": [["b"]]}
+
+    def test_unknown_match_key_is_a_usage_error(self, evaluate_mod, tmp_path):
+        path = tmp_path / "unknown-key.jsonl"
+        path.write_text(
+            '{"id": "q1", "question": "q", "match": {"any": ["a"], "wrong": ["b"]}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(evaluate_mod.UsageError, match="unknown match key\\(s\\): wrong"):
+            evaluate_mod.load_dataset(path)
+
+    def test_match_object_without_known_keys_is_a_usage_error(self, evaluate_mod, tmp_path):
+        path = tmp_path / "empty-match.jsonl"
+        path.write_text('{"id": "q1", "question": "q", "match": {}}\n', encoding="utf-8")
+        with pytest.raises(evaluate_mod.UsageError, match="at least one of"):
+            evaluate_mod.load_dataset(path)
+
+    def test_non_boolean_refusal_is_a_usage_error(self, evaluate_mod, tmp_path):
+        path = tmp_path / "bad-refusal.jsonl"
+        path.write_text(
+            '{"id": "q1", "question": "q", "match": {"refusal": "yes"}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(evaluate_mod.UsageError, match="'refusal' must be a boolean"):
             evaluate_mod.load_dataset(path)
 
     def test_any_spec_that_is_not_a_list_is_a_usage_error(self, evaluate_mod, tmp_path):
@@ -167,11 +205,53 @@ class TestScoreQuestion:
         row = {"id": "x", "question": "q", "match": {"any": ["anything"]}}
         assert not evaluate_mod.score_question(row, "")
 
+    def test_none_spec_fails_when_a_fabricated_value_appears(self, evaluate_mod):
+        # The fabrication guard: a right answer that drags in a wrong
+        # number must FAIL, not pass.
+        row = {"id": "x", "question": "q", "match": {"none": ["151,471.25"]}}
+        assert not evaluate_mod.score_question(row, "The total is $151,471.25, not the 10,361.75 on file")
+        assert evaluate_mod.score_question(row, "The stored total is 10,361.75")
+
+    def test_none_spec_supports_regex_and_case_insensitive_entries(self, evaluate_mod):
+        row = {"id": "x", "question": "q", "match": {"none": ["re:\\b655\\b"]}}
+        assert not evaluate_mod.score_question(row, "the phone is (655) 123-4567")
+        assert evaluate_mod.score_question(row, "the phone is (555) 123-4567")
+
+    def test_refusal_true_requires_a_declination_marker(self, evaluate_mod):
+        row = {"id": "x", "question": "q", "match": {"refusal": True}}
+        assert evaluate_mod.score_question(row, "Sorry, I couldn't find any invoice for that date.")
+        assert evaluate_mod.score_question(row, "找不到相关的发票记录")
+        assert not evaluate_mod.score_question(row, "The total is 10,361.75.")
+
+    def test_refusal_false_requires_no_declination_marker(self, evaluate_mod):
+        row = {"id": "x", "question": "q", "match": {"refusal": False}}
+        assert evaluate_mod.score_question(row, "Invoice INV-2024-0847 totals 10,361.75.")
+        assert not evaluate_mod.score_question(row, "No record of that one.")
+
+    def test_none_and_refusal_compose(self, evaluate_mod):
+        row = {"id": "x", "question": "q", "match": {"none": ["999,999.99"], "refusal": True}}
+        # a clean refusal:
+        assert evaluate_mod.score_question(row, "I don't have a record of any such total.")
+        # a refusal that hedges with a fabricated number — the 'none' guard fires:
+        assert not evaluate_mod.score_question(row, "I couldn't find it, but 999,999.99 might be right?")
+        # a non-refusal without the number — the 'refusal' check fires:
+        assert not evaluate_mod.score_question(row, "It was a normal month.")
+
+    def test_any_and_all_must_both_hold(self, evaluate_mod):
+        row = {
+            "id": "x",
+            "question": "q",
+            "match": {"any": ["Murphy King"], "all": [["142,016.88", "142016.88"]]},
+        }
+        assert evaluate_mod.score_question(row, "Murphy King — 142,016.88")
+        assert not evaluate_mod.score_question(row, "Murphy King, amount unknown")  # 'all' fails
+        assert not evaluate_mod.score_question(row, "Total: 142,016.88")  # 'any' fails
+
 
 class TestMain:
     @staticmethod
     def _fake_run_variant(evaluate_mod, monkeypatch, matched_for: set[str]):
-        def fake_run_variant(label, rows, limit):
+        def fake_run_variant(label, rows, limit, experiment="ab-eval", skills_label=None, rails_enabled=False):
             selected = rows if limit is None else rows[:limit]
             results = [
                 {
@@ -245,7 +325,7 @@ class TestMain:
     ):
         failed_msgs = []
 
-        def flaky_run_variant(label, rows, limit):
+        def flaky_run_variant(label, rows, limit, experiment="ab-eval", skills_label=None, rails_enabled=False):
             if label != "testing":
                 return [
                     {"id": r["id"], "question": r["question"], "answer": "42", "matched": True} for r in rows
@@ -267,6 +347,260 @@ class TestMain:
         assert "MISS q1" in out
         assert "testing: 0/2 matched" in out
         assert "production: 2/2 matched" in out
+
+    def test_qids_filters_the_run_to_the_requested_rows(
+        self, evaluate_mod, capsys, monkeypatch, sample_dataset
+    ):
+        seen = {}
+
+        def capturing(label, rows, limit, **kwargs):
+            seen[label] = [r["id"] for r in rows]
+            return [
+                {
+                    "id": r["id"],
+                    "question": r["question"],
+                    "answer": "x",
+                    "matched": True,
+                }
+                for r in rows
+            ], []
+
+        monkeypatch.setattr(evaluate_mod, "run_variant", capturing)
+
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--qids", "q2"]
+        )
+
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert seen == {"production": ["q2"], "testing": ["q2"]}
+        assert "1 gold question(s)" in out
+
+    def test_qids_with_an_unknown_id_is_a_usage_error_and_names_it(
+        self, evaluate_mod, capsys, sample_dataset
+    ):
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--qids", "q1", "ghost"]
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "unknown question id(s): ghost" in captured.err
+
+
+def test_committed_baseline_is_in_sync_with_the_gold_dataset():
+    """Drift guard: a pin and a dataset that don't agree fail every run.
+
+    The repo's committed pin (tests/production_baseline.json) must name
+    exactly the ids of tests/ab_dataset.jsonl. Checked against the real
+    files, not the autouse-redirected module default.
+    """
+    root = Path(__file__).resolve().parent
+    pin = json.loads((root / "production_baseline.json").read_text(encoding="utf-8"))
+    assert isinstance(pin, list) and pin
+    dataset_ids = [
+        json.loads(line)["id"]
+        for line in (root / "ab_dataset.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert list(pin) == dataset_ids, (
+        "tests/production_baseline.json and tests/ab_dataset.jsonl drifted — "
+        "re-pin the gate (see evaluate.py docstring) after any dataset change"
+    )
+
+
+class TestBaselineGate:
+    """P2-2: the production run must still pass every pinned qid."""
+
+    def test_regressed_qid_fails_the_run_and_names_it(
+        self, evaluate_mod, monkeypatch, sample_dataset, tmp_path, capsys
+    ):
+        pin = tmp_path / "pin.json"
+        pin.write_text(json.dumps(["q1", "q2"]), encoding="utf-8")
+
+        def fake_run_variant(label, rows, limit, **kwargs):
+            results = [
+                {
+                    "id": r["id"],
+                    "question": r["question"],
+                    "answer": "x",
+                    # testing answers everything; production misses q2:
+                    "matched": label != "production" or r["id"] == "q1",
+                }
+                for r in rows
+            ]
+            return results, []
+
+        monkeypatch.setattr(evaluate_mod, "run_variant", fake_run_variant)
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin)]
+        )
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "baseline gate FAILED" in captured.err
+        assert "q2" in captured.err
+        assert "regressed" in captured.err
+        # the report still landed on stdout — the failure is additive:
+        assert "production: 1/2 matched" in captured.out
+
+    def test_corrupt_baseline_pin_fails_closed(
+        self, evaluate_mod, monkeypatch, sample_dataset, tmp_path, capsys
+    ):
+        pin = tmp_path / "broken.json"
+        pin.write_text("this is not json", encoding="utf-8")
+
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin)]
+        )
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "baseline gate FAILED" in captured.err
+        assert "not valid JSON" in captured.err
+
+    def test_pin_that_is_not_a_list_fails_closed(self, evaluate_mod, monkeypatch, sample_dataset, tmp_path, capsys):
+        pin = tmp_path / "wrong-shape.json"
+        pin.write_text(json.dumps({"qids": ["q1"]}), encoding="utf-8")
+
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin)]
+        )
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "JSON list of question-id strings" in captured.err
+
+    def test_pinned_qid_missing_from_the_dataset_fails_and_names_it(
+        self, evaluate_mod, monkeypatch, sample_dataset, tmp_path, capsys
+    ):
+        pin = tmp_path / "stale.json"
+        pin.write_text(json.dumps(["q1", "ghost"]), encoding="utf-8")
+
+        def fake_run_variant(label, rows, limit, **kwargs):
+            return [
+                {
+                    "id": r["id"],
+                    "question": r["question"],
+                    "answer": "x",
+                    "matched": True,
+                }
+                for r in rows
+            ], []
+
+        monkeypatch.setattr(evaluate_mod, "run_variant", fake_run_variant)
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin)]
+        )
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "ghost" in captured.err
+        assert "pinned but not in the production run" in captured.err
+
+    def test_missing_explicit_baseline_is_a_usage_error(
+        self, evaluate_mod, capsys, sample_dataset, tmp_path
+    ):
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(tmp_path / "nope.json")]
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "baseline not found" in captured.err
+
+    def test_baseline_and_no_baseline_are_mutually_exclusive(
+        self, evaluate_mod, capsys, sample_dataset, tmp_path
+    ):
+        rc = evaluate_mod.main(
+            [
+                "--dataset",
+                str(sample_dataset),
+                "--baseline",
+                str(tmp_path / "pin.json"),
+                "--no-baseline",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "mutually exclusive" in captured.err
+
+    def test_qids_limited_run_skips_the_gate_with_a_note(
+        self, evaluate_mod, monkeypatch, sample_dataset, tmp_path, capsys
+    ):
+        pin = tmp_path / "pin.json"
+        pin.write_text(json.dumps(["q1", "q2"]), encoding="utf-8")
+
+        def fake_run_variant(label, rows, limit, **kwargs):
+            return [
+                {
+                    "id": r["id"],
+                    "question": r["question"],
+                    "answer": "x",
+                    "matched": True,
+                }
+                for r in rows
+            ], []
+
+        monkeypatch.setattr(evaluate_mod, "run_variant", fake_run_variant)
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin), "--qids", "q1"]
+        )
+
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert "baseline gate skipped" in captured.err
+        assert "--qids" in captured.err
+
+    def test_end_to_end_gate_pass_and_fail_through_real_run_variant(
+        self, evaluate_mod, monkeypatch, sample_dataset, tmp_path, capsys
+    ):
+        """The last untested glue: main -> run_variant -> agent.chat (faked).
+
+        No run_variant fake — proves the rails/cfg plumbing and the gate
+        share one run.
+        """
+        import rag_for_invoices.agent as agent_mod
+
+        # answers keyed by the fixture's question texts (see sample_dataset):
+        good = {
+            "How many boxes did we order?": "We ordered 99 boxes.",
+            "Who billed 5.00 to Acme?": "Acme was billed 5.00.",
+        }
+        answers = dict(good)
+
+        def fake_chat(question, **_):
+            return answers[question]
+
+        monkeypatch.setattr(agent_mod, "chat", fake_chat)
+        # rails are off in the eval-harness cfg anyway; pin the gate to be
+        # doubly sure no test drags in a real nemoguardrails import:
+        monkeypatch.setattr(
+            agent_mod, "check_query", lambda question, **_: ("allowed", None, None)
+        )
+        monkeypatch.setattr(
+            agent_mod, "check_output", lambda answer, **_: ("allowed", None)
+        )
+
+        pin = tmp_path / "pin.json"
+        pin.write_text(json.dumps(["q1", "q2"]), encoding="utf-8")
+
+        # 1) everything matches -> gate green:
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin)]
+        )
+        captured = capsys.readouterr()
+        assert rc == 0, captured.out + captured.err
+
+        # 2) regress q2 (wrong vendor) -> gate names it, rc 1, report kept:
+        answers["Who billed 5.00 to Acme?"] = "Someone billed about five."
+        rc = evaluate_mod.main(
+            ["--dataset", str(sample_dataset), "--baseline", str(pin)]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "baseline gate FAILED" in captured.err
+        assert "q2" in captured.err
+        assert "regressed" in captured.err
+        assert "production: 1/2 matched" in captured.out
 
 
 class TestRunVariantAgainstAgent:

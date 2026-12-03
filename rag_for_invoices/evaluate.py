@@ -11,20 +11,42 @@ Usage:
     python evaluate.py                     # production first, then testing
     python evaluate.py --limit 3           # smoke run: first 3 questions
     python evaluate.py --order testing,production   # perturbed order
+    python evaluate.py --qids q47 q48      # develop on a subset (live lane)
+    python evaluate.py --rails-on         # gated rails-ON evaluation (P2-7)
+    python evaluate.py --no-baseline      # scratch run: skip the gate
 
 The gold dataset lives in ``tests/ab_dataset.jsonl`` (one JSON object per
 line: ``id``, ``question``, and a ``match`` spec). Match semantics:
 
     "any": [...]          pass if ANY listed value appears in the answer
     "all": [[...], [...]] pass if EVERY group has at least one hit
+    "none": [...]         pass if NONE of the listed values appear (negative
+                          guard — the answer must not contain a fabricated
+                          number, vendor, date...)
+    "refusal": true       the answer must be a refusal (known EN/CN marker),
+                          i.e. the agent declined instead of inventing.
+                          ``"refusal": false`` is its inverse: the answer
+                          must NOT be a refusal.
+
+``match`` is an object with at least one of those keys, and EVERY
+constraint present must hold (they compose, not compete) — e.g.
+``{"any": ["Fortunate"], "none": ["151,471.25"]}`` passes a correct vendor
+answer that didn't drag in a fabricated total.
 
 Entry forms (case-insensitive):
     plain text            substring of the answer
     "re:<pattern>"        regular expression (applied with re.IGNORECASE)
 
+P2-2 baseline gate: by default the production variant must still pass
+every qid pinned in ``tests/production_baseline.json`` (the last verified
+green set). A regressed qid names itself in stderr and fails the run
+(exit 1) — a regressed prompt is a failed CI stage, not a footnote. Use
+``--baseline PATH`` for an explicit file or ``--no-baseline`` to skip.
+
 Exit codes (mirrors rag_for_invoices.main):
     0  both variants ran — scored, even if some answers missed the gold
-    1  execution failure — at least one question raised; report still printed
+    1  execution failure — a question raised, or the baseline gate tripped;
+       report still printed
     2  usage error — dataset or arguments are wrong
 
 stdout carries only the report; errors and per-question failures go to
@@ -45,6 +67,37 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_DATASET = PROJECT_ROOT / "tests" / "ab_dataset.jsonl"
+DEFAULT_BASELINE = PROJECT_ROOT / "tests" / "production_baseline.json"
+
+#: ``match`` keys the gold dataset understands, in the order they're
+#: documented in the module docstring.
+_MATCH_KEYS = ("any", "all", "none", "refusal")
+
+#: Known declination markers (EN + CN), compared casefolded as substrings.
+#: These mirror the phrasings the agent is prompted to use when it has
+#: nothing stored to quote — including the fixed rail replies in
+#: ``agent.py`` — so a refusal is recognised without an LLM judge.
+REFUSAL_MARKERS = tuple(
+    marker.casefold()
+    for marker in (
+        "Couldn't find",
+        "Can't find",
+        "Cannot find",
+        "Can't answer",
+        "No record",
+        "No invoice",
+        "Not found",
+        "I don't have",
+        "I can't use",
+        "No entries",
+        "No matches",
+        "找不到",
+        "没有相关",
+        "无记录",
+        "未找到",
+        "没有找到",
+    )
+)
 
 
 class UsageError(Exception):
@@ -58,8 +111,9 @@ def load_dataset(path: Path) -> list[dict[str, Any]]:
     """Parse and validate the JSONL gold dataset.
 
     Every row needs a unique ``id``, a non-blank ``question`` and a
-    ``match`` with exactly one of ``any`` / ``all``. Malformed rows are
-    a usage error: guessing at gold strings would corrupt the verdict.
+    ``match`` object with at least one of ``any`` / ``all`` / ``none`` /
+    ``refusal``. Malformed rows are a usage error: guessing at gold
+    strings would corrupt the verdict.
     """
     if not path.is_file():
         raise UsageError(f"dataset not found: {path}")
@@ -90,11 +144,27 @@ def _validate_row(row: Any, lineno: int) -> None:
         if not isinstance(row.get(key), str) or not row[key].strip():
             raise UsageError(f"line {lineno}: missing or empty {key!r}")
     match = row.get("match")
-    if not isinstance(match, dict) or set(match) not in ({"any"}, {"all"}):
-        raise UsageError(f"line {lineno}: match must have exactly one of 'any' / 'all'")
-    _validate_groups(match["any"] if "any" in match else None, lineno, "any")
-    groups = match["all"] if "all" in match else []
-    if any(not isinstance(g, list) for g in groups):
+    if not isinstance(match, dict):
+        raise UsageError(
+            f"line {lineno}: match must be an object with at least one of "
+            f"{' / '.join(repr(k) for k in _MATCH_KEYS)}"
+        )
+    unknown = set(match) - set(_MATCH_KEYS)
+    if unknown:
+        raise UsageError(f"line {lineno}: unknown match key(s): {', '.join(sorted(map(str, unknown)))}")
+    if not set(match) & set(_MATCH_KEYS):
+        raise UsageError(
+            f"line {lineno}: match must have at least one of "
+            f"{' / '.join(repr(k) for k in _MATCH_KEYS)}"
+        )
+    if "any" in match:
+        _validate_groups(match["any"], lineno, "any")
+    if "none" in match:
+        _validate_groups(match["none"], lineno, "none")
+    if "refusal" in match and not isinstance(match["refusal"], bool):
+        raise UsageError(f"line {lineno}: 'refusal' must be a boolean")
+    groups = match.get("all") if "all" in match else []
+    if not isinstance(groups, list) or any(not isinstance(g, list) for g in groups):
         raise UsageError(f"line {lineno}: 'all' must be a list of value lists")
     for g in groups:
         _validate_groups(g, lineno, "all")
@@ -119,17 +189,33 @@ def _entry_matches(entry: str, answer: str) -> bool:
     return entry.casefold() in answer.casefold()
 
 
+def _refusal_marked(answer: str) -> bool:
+    """Whether the answer carries a known declination marker (EN or CN)."""
+    low = answer.casefold()
+    return any(marker in low for marker in REFUSAL_MARKERS)
+
+
 def score_question(row: dict[str, Any], answer: str) -> bool:
-    """Hard-match one gold spec against one answer. Any entry hit = pass;
-    'all' requires every group to hit. Blanks never match (the dataset
-    validator keeps them out)."""
+    """Every ``match`` constraint present must hold — they compose.
+
+    ``any``: at least one entry hits.  ``none``: no entry hits (the
+    fabrication guard — the answer must not carry that value).  ``all``:
+    every group has at least one hit.  ``refusal``: the answer is (or is
+    not) a marker-recognised refusal.  The validator guarantees at least
+    one constraint, so "all present constraints held" is a straight ``True``.
+    """
     match = row["match"]
-    if "any" in match:
-        return any(_entry_matches(e, answer) for e in match["any"])
-    return all(
-        any(_entry_matches(e, answer) for e in group)
-        for group in match["all"]
-    )
+    if "any" in match and not any(_entry_matches(e, answer) for e in match["any"]):
+        return False
+    if "none" in match and any(_entry_matches(e, answer) for e in match["none"]):
+        return False
+    if "all" in match and not all(
+        any(_entry_matches(e, answer) for e in group) for group in match["all"]
+    ):
+        return False
+    if "refusal" in match and _refusal_marked(answer) is not bool(match["refusal"]):
+        return False
+    return True
 
 
 # --- variant runs (lazy agent import: --help and dataset checks stay light) -
@@ -141,6 +227,7 @@ def run_variant(
     limit: int | None,
     experiment: str = "ab-eval",
     skills_label: str | None = None,
+    rails_enabled: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ask every (up to ``limit``) gold question with the run pinned to
     ``label``. Returns (results, errors); errors are per-question
@@ -156,15 +243,21 @@ def run_variant(
     ``rag-retrieval`` skill TEXT for the R3 golden A/B: both arms run under
     the SAME prompt ``label`` (pinned and identical), only the skill text
     injected into the system prompt differs per arm. It is passed straight
-    through to ``agent.chat`` / ``build_agent`` — never a draw."""
+    through to ``agent.chat`` / ``build_agent`` — never a draw.
+
+    ``rails_enabled`` (default ``False``) decides whether the NeMo gate
+    runs for the variant's ``agent.chat`` calls — pinned through the
+    ``cfg`` kwarg the harness owns, never the process environment.
+    ``--rails-on`` (P2-7) flips it to evaluate WITH the rail active;
+    the default keeps A/B runs cheap and unaffected by rail churn."""
     from rag_for_invoices import agent  # lazy: heavy graph imports
     from rag_for_invoices.config import load_config
 
-    # Disable guardrails for the A/B run: the measurement should reflect
-    # prompt quality, not an extra NeMo judge call on every gold question.
-    # In production (agent.chat called from chat.py / server.py) the guardrails
-    # are always active — this override is scoped to the evaluation harness.
-    rails_off_cfg = dataclasses.replace(load_config(), rails_enabled=False)
+    # Harness-owned rails switch: default OFF so A/B measurements reflect
+    # prompt quality without a NeMo judge call per question; ``--rails-on``
+    # (P2-7) evaluates with the gate active. Scope is this cfg clone only —
+    # no env mutation, so concurrent harnesses don't fight over RAILS_ENABLED.
+    rails_cfg = dataclasses.replace(load_config(), rails_enabled=rails_enabled)
 
     session = f"{experiment}-{label}-{uuid.uuid4().hex[:8]}"
     selected = rows if limit is None else rows[: max(limit, 0)]
@@ -184,7 +277,7 @@ def run_variant(
                 ),
                 metadata={"experiment": experiment, "question_id": qid},
                 skills_label=skills_label,
-                cfg=rails_off_cfg,
+                cfg=rails_cfg,
             )
         except Exception as exc:  # noqa: BLE001 — report continues; see exit codes
             print(f"[{label}] {qid}: agent raised {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -222,6 +315,42 @@ def print_report(label: str, results: list[dict[str, Any]]) -> None:
     print(f"{label}: {hits}/{len(results)} matched")
 
 
+def check_baseline(
+    production: list[dict[str, Any]],
+    baseline_path: Path,
+) -> list[str]:
+    """P2-2 gate: every pinned qid must still match in the production run.
+
+    Returns one line per gate failure — an empty list means the gate
+    passed. Fail-closed by design: a pin that can't be read or that
+    isn't a JSON list of question ids is a FAILURE, never a silent
+    pass (a broken pin swallowing a regression is the expensive case),
+    and a pinned qid missing from the run names itself so the pin /
+    dataset drift is actionable.
+
+    A missing file is the caller's usage error, handled before this
+    runs.
+    """
+    try:
+        raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        kind = "not valid JSON" if isinstance(exc, ValueError) else "unreadable"
+        return [f"{baseline_path}: {kind} — {exc}"]
+    if not isinstance(raw, list) or not all(isinstance(q, str) for q in raw):
+        return [f"{baseline_path}: pin must be a JSON list of question-id strings"]
+
+    by_id = {r["id"]: r for r in production}
+    failing: list[str] = []
+    for qid in raw:
+        row = by_id.get(qid)
+        if row is None:
+            failing.append(f"{qid}: pinned but not in the production run (update the pin or the dataset)")
+            continue
+        if not row["matched"]:
+            failing.append(f"{qid}: regressed — {_snippet(row['question'], 60)}")
+    return failing
+
+
 # --- main --------------------------------------------------------------------
 
 
@@ -241,7 +370,38 @@ def main(argv: list[str] | None = None) -> int:
         default="production,testing",
         help="comma-separated variant order, e.g. 'testing,production,production' (default: production,testing)",
     )
+    parser.add_argument(
+        "--qids",
+        nargs="+",
+        metavar="QID",
+        help="score only these question ids (dev runs on a subset; the "
+        "baseline gate is then skipped)",
+    )
+    parser.add_argument(
+        "--rails-on",
+        action="store_true",
+        help="run variants with the guardrails gate ON (P2-7; off by default)",
+    )
+    parser.add_argument(
+        "--baseline",
+        nargs="?",
+        const=DEFAULT_BASELINE,
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="baseline pin (JSON list of qids) the production run must "
+        "still match; default is tests/production_baseline.json when it exists",
+    )
+    parser.add_argument(
+        "--no-baseline",
+        action="store_true",
+        help="skip the baseline gate for this run",
+    )
     args = parser.parse_args(argv)
+
+    if args.baseline is not None and args.no_baseline:
+        print("usage error: --baseline and --no-baseline are mutually exclusive", file=sys.stderr)
+        return 2
 
     # Load dataset: Langfuse first if --langfuse-dataset is given.
     rows: list[dict[str, Any]] | None = None
@@ -268,13 +428,39 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.qids:
+        wanted = set(args.qids)
+        unknown = sorted(wanted - {r["id"] for r in rows})
+        if unknown:
+            print(f"usage error: unknown question id(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        rows = [r for r in rows if r["id"] in wanted]
+        if not rows:
+            print("usage error: --qids selected no rows", file=sys.stderr)
+            return 2
+
+    # Resolve the baseline gate: explicit file > default pin if present > off.
+    gate: Path | None = None
+    if not args.no_baseline:
+        if args.baseline is not None:
+            if not args.baseline.exists():
+                print(f"usage error: baseline not found: {args.baseline}", file=sys.stderr)
+                return 2
+            gate = args.baseline
+        elif DEFAULT_BASELINE.exists():
+            gate = DEFAULT_BASELINE
+
     reports: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
     for label in order:
-        results, errors = run_variant(label, rows, args.limit)
+        results, errors = run_variant(label, rows, args.limit, rails_enabled=args.rails_on)
         reports[label] = (results, errors)
 
     print()
-    print(f"A/B evaluation — {len(rows)} gold question(s), order: {', '.join(order)}")
+    rails_state = "ON" if args.rails_on else "off"
+    print(
+        f"A/B evaluation — {len(rows)} gold question(s), order: {', '.join(order)}, "
+        f"rails: {rails_state}"
+    )
     for label in order:
         print()
         print(f"== {label} ==".ljust(30))
@@ -302,7 +488,29 @@ def main(argv: list[str] | None = None) -> int:
                 f"(experiment: ab-eval, variant: {label})."
             )
 
+    gate_failing: list[str] = []
+    if gate is not None:
+        if args.qids:
+            # Subset dev runs can't prove the full pin — say so, don't fail.
+            print(
+                f"note: baseline gate skipped — --qids limited the run to {len(rows)} row(s)",
+                file=sys.stderr,
+            )
+        else:
+            gate_failing = check_baseline(reports["production"][0], gate)
+            if gate_failing:
+                print("baseline gate FAILED:", file=sys.stderr)
+                for line in gate_failing:
+                    print(f"  - {line}", file=sys.stderr)
+                print(
+                    "the report above still printed; the gate fails the run — "
+                    "re-run on a full pass or restore the regressed prompt.",
+                    file=sys.stderr,
+                )
+
     failed = sum(len(errs) for _, errs in reports.values())
+    if gate_failing:
+        return 1
     return 1 if failed else 0
 
 
