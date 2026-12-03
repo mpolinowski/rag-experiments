@@ -179,12 +179,21 @@ class TestBm25Search:
         _seed_corpus(storage)
 
         # One shared token: real (non-empty) hits, all below the cutoff.
-        _call(tools, "bm25_search", query="zqxwidget")
+        # Both lines land: the circuit is open (a fallback state) AND the
+        # non-empty hits were served, so the P2-5 confidence sample rides along.
+        data = _call(tools, "bm25_search", query="zqxwidget")
 
         lines = read_jsonl(event_log)
-        assert [line["kind"] for line in lines] == ["bm25_circuit_open"]
-        assert lines[0]["reason"] == "under_cutoff"
-        assert lines[0]["hit_count"] >= 1
+        assert [line["kind"] for line in lines] == [
+            "bm25_circuit_open",
+            "retrieval_confidence",
+        ]
+        open_line = lines[0]
+        assert open_line["reason"] == "under_cutoff"
+        assert open_line["hit_count"] == len(data["hits"])
+        sample = lines[1]
+        assert sample["source"] == "bm25"
+        assert sample["top1_confidence"] == data["hits"][0]["confidence"]
 
     def test_circuit_closed_when_a_hit_clears_the_cutoff(self, storage, tools, event_log):
         _seed_corpus(storage)
@@ -194,7 +203,9 @@ class TestBm25Search:
         data = _call(tools, "bm25_search", query="zqxwidget zqxvoltage")
 
         assert data["hits"] and any(hit["above_cutoff"] for hit in data["hits"])
-        assert read_jsonl(event_log) == []
+        # The P2-5 confidence sample may land in the log — it is a monitor,
+        # not a fallback state.
+        assert "bm25_circuit_open" not in [line["kind"] for line in read_jsonl(event_log)]
 
     def test_hostile_k_still_returns_a_usable_call(self, storage, tools):
         _seed_corpus(storage)
@@ -254,6 +265,49 @@ class TestVectorSearch:
         data = _call(tools, "vector_search", query="zqxdelta")
 
         assert data["hits"] == []
+
+
+# -- P2-5: retrieval_confidence samples --------------------------------------
+
+
+class TestRetrievalConfidence:
+    def test_served_top1_is_sampled_into_the_event_log(self, storage, tools, event_log):
+        _seed_corpus(storage)
+
+        data = _call(tools, "bm25_search", query="zqxwidget zqxvoltage")
+
+        lines = read_jsonl(event_log)
+        assert [line["kind"] for line in lines] == ["retrieval_confidence"]
+        line = lines[0]
+        assert line["source"] == "bm25"
+        assert line["top1_confidence"] == data["hits"][0]["confidence"]
+        assert line["hit_count"] == len(data["hits"])
+
+    def test_vector_top1_is_sampled_separately_from_bm25(self, storage, tools, event_log):
+        ids = _seed_corpus(storage)
+        chroma = storage.chroma()
+        chroma.add_chunks(ids["w2"], "# Freight\n\nZqxglobe took the zqxsigma crossing.")
+
+        _call(tools, "bm25_search", query="zqxwidget")  # one BM25 search
+        data = _call(tools, "vector_search", query="zqxsigma")
+
+        samples = [l for l in read_jsonl(event_log) if l["kind"] == "retrieval_confidence"]
+        assert len(samples) == 2  # one per served search, each tool's own sample
+        vector = [line for line in samples if line["source"] == "vector_search"]
+        assert len(vector) == 1
+        assert vector[0]["top1_confidence"] == data["hits"][0]["confidence"]
+        assert vector[0]["hit_count"] == len(data["hits"])
+
+    def test_empty_hits_do_not_sample_confidence(self, storage, tools, event_log):
+        _seed_corpus(storage)
+
+        data = _call(tools, "bm25_search", query="zzqqabsent")
+
+        assert data["hits"] == []
+        samples = [
+            line for line in read_jsonl(event_log) if line["kind"] == "retrieval_confidence"
+        ]
+        assert samples == []  # an empty circuit-open line still lands, a sample never
 
 
 # -- get_ground_truth ------------------------------------------------------------

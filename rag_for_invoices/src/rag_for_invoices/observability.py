@@ -1,11 +1,15 @@
-"""Local event spine: one append-only JSONL for non-silent fallbacks (P2-4).
+"""Local event spine: one append-only JSONL for non-silent fallbacks and
+retrieval-serve telemetry (P2-4 / P2-5).
 
 Every non-deterministic fallback hit — a prompt/skill served from its local
 default text, a BM25 search that came back empty or under cutoff, a
 guardrail gate that errored, a cap/budget exceeded by a question — lands
 here as one JSON line. That file is the *alert source*:
-``scripts/fallback_alert.py`` counts the lines from the last 24 hours and
-fails loudly. The remote Langfuse event (see
+``scripts/fallback_alert.py`` counts the fallback-family lines from the
+last 24 hours and fails loudly. It is also the sample spine for the P2-5
+drift check: every retrieval serves one ``retrieval_confidence`` line
+(top-1 confidence), and ``scripts/psi_check.py`` PSI-compares those —
+plus the attempt-store extraction scores — against a 30-day baseline. The remote Langfuse event (see
 ``langfuse_integration.fallback_event``) is best-effort beside this line —
 an outage is precisely when the remote half is unavailable, and the local
 record must still exist then, because "no events" must never be ambiguous
@@ -52,9 +56,12 @@ def record_event(kind: str, **fields: object) -> Path | None:
     """Append one JSON line — ``ts`` (UTC ISO), ``kind``, then ``fields`` —
     and return the path it was written to.
 
-    ``kind`` is the family of the hit (``prompt_fallback`` /
-    ``bm25_circuit_open`` / ``rails_error`` / ``cap_exceeded`` /
-    ``budget_exceeded``) — the alert script groups and thresholds on it.
+    ``kind`` is the family of the
+    hit (``prompt_fallback`` / ``skill_fallback`` / ``bm25_circuit_open`` /
+    ``rails_error`` / ``cap_exceeded`` / ``budget_exceeded``) — the alert
+    script groups and thresholds on it — or the telemetry sample
+    (``retrieval_confidence``, one line per search serve) that the PSI
+    drift check consumes.
     Returns ``None`` (and logs) when the line could not be written: a
     fallback must still be *served*, just without its evidence line.
     """

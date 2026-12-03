@@ -86,6 +86,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from . import langfuse_integration
+from . import observability
 from . import skills  # single-source the injected-skill name (finding #2)
 from .config import load_config
 from .ingestion import loop
@@ -278,6 +279,17 @@ def bm25_search(query: str, k: int = 8) -> dict:
             reason="zero_hits" if not hits else "under_cutoff",
             hit_count=len(hits),
         )
+    # P2-5: one telemetry line per served search — the top-1 confidence the
+    # agent will act on. The PSI drift check feeds on these; empty searches
+    # stay covered by the circuit-open line above, so only hit-bearing
+    # responses emit here.
+    if hits:
+        observability.record_event(
+            "retrieval_confidence",
+            source="bm25",
+            top1_confidence=hits[0]["confidence"],
+            hit_count=len(hits),
+        )
     return {"query": query, "k": k, "cutoff": cutoff, "hits": hits}
 
 
@@ -311,6 +323,15 @@ def vector_search(query: str, k: int = 8) -> dict:
         }
         for hit in raw
     ]
+    # P2-5: same sample as bm25_search, different seam — the PSI check bins
+    # both sources together, distinguished by the ``source`` field.
+    if hits:
+        observability.record_event(
+            "retrieval_confidence",
+            source="vector_search",
+            top1_confidence=hits[0]["confidence"],
+            hit_count=len(hits),
+        )
     return {"query": query, "k": k, "hits": hits}
 
 
