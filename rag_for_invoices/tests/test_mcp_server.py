@@ -130,6 +130,14 @@ def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
         langfuse_tracing_environment="test",
         langfuse_ab_ratio=0.0,
         rails_enabled=False,
+        # P2-6 caps at their production defaults — explicit here because a
+        # direct Config(...) without them is a TypeError, which is exactly
+        # the guardrail this stub exercises.
+        max_loop_steps=20,
+        max_output_chars=8000,
+        chat_time_budget_s=120.0,
+        daily_chat_budget=500,
+        gold_max_items=200,
     )
 
 
@@ -588,6 +596,102 @@ def evaluate_mod():
     return module
 
 
+class _RowsEvaluate(_FakeEvaluate):
+    """`_FakeEvaluate` that lets the row count through: `load_dataset`
+    echoes the dataset in, and `run_variant` hands back the rows it was
+    given — so each label block's `total` in the response is exactly the
+    number of questions the harness actually ran (the post-cap count)."""
+
+    def load_dataset(self, path):
+        self.loads += 1
+        return list(path)
+
+    def run_variant(self, label, rows, limit, experiment="ab-eval", skills_label=None):
+        self.runs += 1
+        self.run_calls.append((label, experiment, skills_label))
+        # The server computes hits from r["matched"] — fake rows must look
+        # like the real evaluated rows, or the label block degrades to
+        # {"status": "error"} and loses `total`.
+        return [{**r, "matched": True} for r in rows], []
+
+
+class TestMaxItemsCap:
+    """P2-6: A/B over the gold set HARD-STOPS at GOLD_MAX_ITEMS. A 250-row
+    dataset with the default cap must report exactly 200 questions and name
+    the cap in `dataset_source` — on BOTH the Langfuse and local branches —
+    and GOLD_MAX_ITEMS=0 runs the full set as an explicit, visible choice."""
+
+    @staticmethod
+    def _rows(n: int) -> list[dict]:
+        return [
+            {"id": f"g{i:03d}", "question": f"Q{i}?", "answer": f"A{i}"}
+            for i in range(n)
+        ]
+
+    def test_langfuse_dataset_capped_to_default(self, monkeypatch):
+        """250 items in Langfuse, cap 200 → exactly 200 questions run and
+        the cap is named in dataset_source — never a silent oversample."""
+        evaluate = _RowsEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(
+            langfuse_integration, "get_dataset_items", lambda name: self._rows(250)
+        )
+        monkeypatch.setattr(
+            langfuse_integration, "prompt_exists", lambda n, l: True
+        )
+        monkeypatch.setattr(agent, "chat", _FakeChat().chat)
+
+        data = _call("run_prompt_test")
+
+        assert data["tested"] == ["production", "testing", "staging"]
+        assert all(data[label]["total"] == 200 for label in data["tested"])
+        assert data["dataset_source"].startswith("langfuse:")
+        assert "capped to 200 by GOLD_MAX_ITEMS" in data["dataset_source"]
+
+    def test_local_dataset_capped_to_default(self, monkeypatch):
+        """No Langfuse dataset, 250-row local JSONL, cap 200 → the local
+        branch is capped the same way (both code paths, one policy)."""
+        evaluate = _RowsEvaluate()
+        evaluate.DEFAULT_DATASET = self._rows(250)
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(
+            langfuse_integration, "get_dataset_items", lambda name: None
+        )
+        monkeypatch.setattr(
+            langfuse_integration, "prompt_exists", lambda n, l: True
+        )
+        monkeypatch.setattr(agent, "chat", _FakeChat().chat)
+
+        data = _call("run_prompt_test")
+
+        assert data["tested"] == ["production", "testing", "staging"]
+        assert all(data[label]["total"] == 200 for label in data["tested"])
+        assert data["dataset_source"].startswith("local:")
+        assert "capped to 200 by GOLD_MAX_ITEMS" in data["dataset_source"]
+
+    def test_zero_cap_runs_full_set_as_an_explicit_choice(self, monkeypatch):
+        """GOLD_MAX_ITEMS=0 is an opt-OUT, not a failure: all 250 rows run,
+        and the source line says nothing about a cap — the operator chose
+        this, and it's auditable exactly because it's visible."""
+        monkeypatch.setenv("GOLD_MAX_ITEMS", "0")
+        evaluate = _RowsEvaluate()
+        evaluate.DEFAULT_DATASET = self._rows(250)
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(
+            langfuse_integration, "get_dataset_items", lambda name: None
+        )
+        monkeypatch.setattr(
+            langfuse_integration, "prompt_exists", lambda n, l: True
+        )
+        monkeypatch.setattr(agent, "chat", _FakeChat().chat)
+
+        data = _call("run_prompt_test")
+
+        assert data["tested"] == ["production", "testing", "staging"]
+        assert all(data[label]["total"] == 250 for label in data["tested"])
+        assert "capped" not in data["dataset_source"]
+
+
 class TestRunPromptTest:
     # -- all-three happy path (real harness) ---------------------------------
 
@@ -731,7 +835,12 @@ class TestRunPromptTest:
         result = _call("run_prompt_test")
 
         assert isinstance(result, dict)
-        assert result["dataset_source"] == f"langfuse:{server._DATASET_LANGFUSE_NAME}"
+        # The default cap applies to the selection too — the source line
+        # says the policy in force, even when the set is smaller than it.
+        assert result["dataset_source"].startswith(
+            f"langfuse:{server._DATASET_LANGFUSE_NAME}"
+        )
+        assert "capped to 200 by GOLD_MAX_ITEMS" in result["dataset_source"]
         # The local load_dataset was NOT called (no fallback needed).
         assert evaluate.loads == 0
 

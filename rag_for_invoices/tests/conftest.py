@@ -147,3 +147,18 @@ def event_log(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("RAG_EVENT_LOG", str(path))
     assert observability.default_event_path() == path
     yield path
+
+
+@pytest.fixture(autouse=True)
+def chat_budget_state(tmp_path, monkeypatch) -> Path:
+    """P2-6 guard: no test may tick the real package's daily chat budget.
+
+    ``budget.daily_budget_state_path()`` resolves the counter file at call
+    time from ``$RAG_CHAT_BUDGET_STATE`` — same env-redirect contract as
+    ``event_log``, so there is no module state to reset."""
+    from rag_for_invoices import budget
+
+    path = tmp_path / "chat_budget.json"
+    monkeypatch.setenv("RAG_CHAT_BUDGET_STATE", str(path))
+    assert budget.daily_budget_state_path() == path
+    yield path

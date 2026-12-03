@@ -443,16 +443,28 @@ def _load_gold_dataset() -> tuple[list[dict[str, Any]], str]:
 
     Returns ``(rows, source)`` where ``source`` identifies which store
     served the rows (used in the response for transparency).
+
+    P2-6: ``GOLD_MAX_ITEMS`` is a hard stop on BOTH branches — rows beyond
+    it are not run at all, and the source string says so, so the response's
+    ``dataset_source`` is an honest account of what actually executed.
     """
     from . import langfuse_integration
+    from .config import load_config
+
+    max_items = load_config().gold_max_items
+    note = "" if not max_items else f" (capped to {max_items} by GOLD_MAX_ITEMS)"
 
     rows = langfuse_integration.get_dataset_items(_DATASET_LANGFUSE_NAME)
     if rows is not None:
-        return rows, f"langfuse:{_DATASET_LANGFUSE_NAME}"
+        if max_items and len(rows) > max_items:
+            rows = rows[:max_items]
+        return rows, f"langfuse:{_DATASET_LANGFUSE_NAME}{note}"
 
     evaluate = _evaluate_module()
     rows = evaluate.load_dataset(evaluate.DEFAULT_DATASET)
-    return rows, f"local:{evaluate.DEFAULT_DATASET}"
+    if max_items and len(rows) > max_items:
+        rows = rows[:max_items]
+    return rows, f"local:{evaluate.DEFAULT_DATASET}{note}"
 
 
 def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:

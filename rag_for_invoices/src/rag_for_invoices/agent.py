@@ -19,14 +19,14 @@ Run one question end-to-end:
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 
-from rag_for_invoices import langfuse_integration as lf
-from rag_for_invoices import prompts
+from rag_for_invoices import budget, langfuse_integration as lf, prompts
 from rag_for_invoices.config import Config, load_config
 from rag_for_invoices.guardrails import GateDecision, check_output, check_query
 
@@ -205,8 +205,18 @@ def chat(
     without building the agent, opening a Langfuse run scope, or making any
     tool call — a refused question leaves no trace. Fail-closed here: an
     ``error`` verdict (the rail couldn't run) is treated the same as a
-    block rather than letting the question through unchecked."""
+    block rather than letting the question through unchecked.
+
+    P2-6 caps run around the whole thing: the daily attempt budget is
+    reserved at entry, the loop is checked for MAX_LOOP_STEPS and
+    CHAT_TIME_BUDGET_S on every streamed state, and the final answer is
+    checked against MAX_OUTPUT_CHARS before it is served. A cap hit raises
+    ``budget.BudgetError`` naming the cap — the run fails, it is never
+    truncated (an over-long answer is not served, a runaway loop is not
+    cut to fit)."""
     cfg = cfg if cfg is not None else load_config()
+    budget.reserve_daily_slot(cfg)
+    chat_start = time.monotonic()
     decision = check_query(question, cfg)
     if decision.verdict == "blocked":
         return _BLOCKED_REPLY
@@ -239,6 +249,7 @@ def chat(
         graph_config = lf.run_config({})
 
         final_state = None
+        steps = 0
         with lf.tracing(
             lf.TRACE_NAME,
             session_id or uuid.uuid4().hex,
@@ -250,6 +261,12 @@ def chat(
                 graph_config,
                 stream_mode="values",
             ):
+                steps += 1
+                # P2-6: a runaway loop or a slow model FAILS the run with a
+                # named cap — it is never cut to fit. Checked per streamed
+                # state, so the run trips the moment the cap is breached.
+                budget.check_step_limit(steps, cfg)
+                budget.check_chat_time(chat_start, cfg)
                 final_state = state
 
     if final_state is None:
@@ -261,6 +278,10 @@ def chat(
     if isinstance(content, list):
         parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
         content = "".join(parts)
+
+    # P2-6: the length cap on the normalised answer, BEFORE the output gate —
+    # an over-long answer is FAILED, not served (and not truncated).
+    budget.check_output_length(content, cfg)
 
     # Output gate: check the bot's reply before it reaches the user.
     # Catches system-prompt leaks, toxic language, code, and PII in the

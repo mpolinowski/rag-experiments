@@ -26,7 +26,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from rag_for_invoices import agent, bridge, server
+from rag_for_invoices import agent, bridge, budget, server
 from rag_for_invoices.config import load_config
 from rag_for_invoices.guardrails import GateDecision
 from rag_for_invoices.ingestion.invoice_json import Invoice
@@ -558,3 +558,130 @@ def test_chat_threads_skills_label_into_build_agent(monkeypatch):
 
     assert answer == "Answered from the arm."
     assert captured["skills_label"] == "production"
+
+
+# --- P2-6 caps at the chat seam ------------------------------------------------
+
+
+class _NStateStub:
+    """A compiled-agent double that streams exactly ``n`` states, the last
+    one carrying the final answer — the stream_mode="values" shape chat()
+    consumes."""
+
+    def __init__(self, n_states: int, final: str = "done") -> None:
+        self._n = n_states
+        self._final = final
+
+    def stream(self, input_, config, stream_mode="values"):
+        for i in range(self._n):
+            content = self._final if i == self._n - 1 else f"intermediate {i}"
+            yield {"messages": [AIMessage(content=content)]}
+
+
+def _cap_cfg(**overrides) -> "object":
+    kwargs = {"daily_chat_budget": 0}
+    kwargs.update(overrides)
+    return replace(load_config(), **kwargs)
+
+
+def test_chat_step_cap_passes_at_exactly_the_cap(monkeypatch):
+    """Two streamed states, MAX_LOOP_STEPS=2: a run that completes AT the cap
+    is a healthy run — the cap is a stop, not a trim line."""
+    monkeypatch.setattr(
+        agent, "build_agent", lambda *a, **k: _NStateStub(2, "the answer")
+    )
+    answer = agent.chat(
+        "What happened with the first invoice?",
+        model="m",
+        tools=[],
+        cfg=_cap_cfg(max_loop_steps=2),
+    )
+    assert answer == "the answer"
+
+
+def test_chat_run_beyond_the_step_cap_fails_with_a_named_budget_error(monkeypatch):
+    """Three streamed states, MAX_LOOP_STEPS=2: the third round is served by
+    the loop, the cap trips BEFORE any answer is returned — the run FAILS
+    (BudgetError naming the env var), it is never cut to fit."""
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(3))
+    with pytest.raises(budget.BudgetError, match="MAX_LOOP_STEPS"):
+        agent.chat(
+            "What happened with the first invoice?",
+            model="m",
+            tools=[],
+            cfg=_cap_cfg(max_loop_steps=2),
+        )
+
+
+def test_chat_step_cap_writes_a_cap_exceeded_event(event_log, monkeypatch):
+    """The event line must exist even though the caller caught nothing — the
+    alert script counts it."""
+    from rag_for_invoices import observability
+
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(3))
+    with pytest.raises(budget.BudgetError):
+        agent.chat(
+            "q", model="m", tools=[], cfg=_cap_cfg(max_loop_steps=2)
+        )
+    lines = [e for e in observability.iter_events(event_log) if e["kind"] == "cap_exceeded"]
+    assert lines and lines[-1]["cap"] == "MAX_LOOP_STEPS"
+    assert lines[-1]["got"] == 3
+    assert lines[-1]["limit"] == 2
+
+
+def test_chat_output_over_max_output_chars_fails_without_serving(monkeypatch):
+    """An over-long answer is FAILED, not truncated: no prefix, no ellipsis
+    — the BudgetError is all the caller sees."""
+    long_answer = "x" * 500
+    monkeypatch.setattr(
+        agent, "build_agent", lambda *a, **k: _NStateStub(1, long_answer)
+    )
+    with pytest.raises(budget.BudgetError, match="MAX_OUTPUT_CHARS"):
+        agent.chat(
+            "q", model="m", tools=[], cfg=_cap_cfg(max_output_chars=10)
+        )
+
+
+def test_chat_output_at_exactly_max_output_chars_is_served(monkeypatch):
+    monkeypatch.setattr(
+        agent, "build_agent", lambda *a, **k: _NStateStub(1, "x" * 10)
+    )
+    answer = agent.chat(
+        "q", model="m", tools=[], cfg=_cap_cfg(max_output_chars=10)
+    )
+    assert answer == "x" * 10
+
+
+def test_chat_over_the_time_budget_fails_with_a_named_budget_error(monkeypatch):
+    """The latency SLO: the run trips the moment elapsed beats
+    CHAT_TIME_BUDGET_S. The counting clock (+10 s per call) is immune to
+    how many times the tracing scaffolding also reads ``time.monotonic`` —
+    at least one tick always separates ``chat_start`` from the first
+    per-state check, so the first check sees elapsed ≥ 10 > 5."""
+    ticks = {"n": 0}
+
+    def _clock() -> float:
+        ticks["n"] += 1
+        return ticks["n"] * 10.0
+
+    monkeypatch.setattr(budget.time, "monotonic", _clock)
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(2))
+    with pytest.raises(budget.BudgetError, match="CHAT_TIME_BUDGET_S"):
+        agent.chat(
+            "q", model="m", tools=[], cfg=_cap_cfg(chat_time_budget_s=5.0)
+        )
+
+
+def test_chat_daily_budget_allows_cap_attempts_then_fails(monkeypatch):
+    """DAILY_CHAT_BUDGET counts attempts, not answers: the first call is
+    served, the second fails with the named cap — the counter file (here in
+    tmp_path via conftest) is the only state involved."""
+    monkeypatch.setattr(
+        agent, "build_agent", lambda *a, **k: _NStateStub(1, "first call ok")
+    )
+    cfg = _cap_cfg(daily_chat_budget=1)
+
+    assert agent.chat("q", model="m", tools=[], cfg=cfg) == "first call ok"
+
+    with pytest.raises(budget.BudgetError, match="DAILY_CHAT_BUDGET"):
+        agent.chat("q", model="m", tools=[], cfg=cfg)

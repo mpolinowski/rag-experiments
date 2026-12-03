@@ -34,6 +34,31 @@ def _env_float(name: str, default: float) -> float:
         raise RuntimeError(f"{name} must be a number, got {raw!r}") from exc
 
 
+def _env_int_opt(name: str, default: int | None) -> int | None:
+    """Optional integer knob: unset/blank keeps ``default``; a present but
+    garbage value makes itself felt (a bad ``MAX_LOOP_STEPS=abc`` must not
+    silently switch a cost cap off). ``0`` is a legal value, meaning "no
+    cap" — that is the explicit opt-out."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _env_float_opt(name: str, default: float | None) -> float | None:
+    """Optional float knob, same contract as :func:`_env_int_opt`."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}") from exc
+
+
 def _optional(name: str) -> str | None:
     # Unset AND blank are the same "off" case: load_config must never raise
     # over a missing optional var — that is exactly the fail-soft contract.
@@ -87,6 +112,19 @@ class Config:
     # "check, then answer", and opting out is the explicit act.
     rails_enabled: bool
 
+    # P2-6 per-question caps. A chat run that hits one is FAILED with a
+    # named BudgetError — it is never truncated — so the defaults stay
+    # generous enough for a healthy scripted answer. ``0`` on a cap is the
+    # explicit opt-out (e.g. MAX_LOOP_STEPS=0 = unbounded loop).
+    max_loop_steps: int        # MAX_LOOP_STEPS: agent rounds (LLM steps) per question
+    max_output_chars: int      # MAX_OUTPUT_CHARS: final answer length, chars
+    chat_time_budget_s: float  # CHAT_TIME_BUDGET_S: wall-clock seconds per question
+    daily_chat_budget: int     # DAILY_CHAT_BUDGET: chat() attempts per UTC day
+
+    # P2-6 A/B hard stop (MISSION spec: max_items, default 200): gold rows
+    # beyond it are not run at all — run_prompt_test and the skill A/B alike.
+    gold_max_items: int        # GOLD_MAX_ITEMS: gold rows per arm per A/B run
+
 
 def load_config() -> Config:
     """Read config from the environment. Call at runtime, not import time,
@@ -108,6 +146,12 @@ def load_config() -> Config:
         langfuse_tracing_environment=_env("LANGFUSE_TRACING_ENVIRONMENT", "development"),
         langfuse_ab_ratio=_env_float("LANGFUSE_AB_RATIO", 0.5),
         rails_enabled=_env_bool("RAILS_ENABLED", True),
+        # P2-6 caps: fail the run, never truncate. 0 = explicit opt-out.
+        max_loop_steps=_env_int_opt("MAX_LOOP_STEPS", 20),
+        max_output_chars=_env_int_opt("MAX_OUTPUT_CHARS", 8000),
+        chat_time_budget_s=_env_float_opt("CHAT_TIME_BUDGET_S", 120.0),
+        daily_chat_budget=_env_int_opt("DAILY_CHAT_BUDGET", 500),
+        gold_max_items=_env_int_opt("GOLD_MAX_ITEMS", 200),
     )
 
 
