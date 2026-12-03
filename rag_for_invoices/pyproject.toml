@@ -27,6 +27,8 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
     "nemoguardrails>=0.25.0",
+    "fastapi>=0.165.0",
+    "uvicorn>=0.54.0",
 ]
 
 [dependency-groups]

@@ -18,15 +18,19 @@ Run one question end-to-end:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Iterator
 
 from langchain.agents import create_agent
+from langchain_core.messages import AIMessage
+from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 
-from rag_for_invoices import budget, langfuse_integration as lf, prompts
+from rag_for_invoices import budget, guardrails, langfuse_integration as lf, prompts
 from rag_for_invoices.config import Config, load_config
 from rag_for_invoices.guardrails import GateDecision, check_output, check_query
 
@@ -55,11 +59,18 @@ _OUTPUT_BLOCKED_REPLY = (
 def make_model(cfg: Config | None = None) -> ChatOpenAI:
     """The LLM: Ollama's OpenAI-compatible endpoint with the configured model."""
     cfg = cfg if cfg is not None else load_config()
+    # P3 gate: a hung Ollama must not wedge a chat for unbounded time.
+    # ``request_timeout`` hard-caps httpx (0 = off, the project's explicit
+    # "0 disables" convention); ``max_retries`` (0 = no retries) keeps a
+    # failed turn from silently doubling the wait against a single-tenant
+    # server.
     return ChatOpenAI(
         model=cfg.llm_model,
         base_url=cfg.ollama_chat_url,
         api_key="ollama",
         temperature=0.2,
+        timeout=max(cfg.ollama_timeout_s, 0.0),
+        max_retries=max(cfg.ollama_max_retries, 0),
     )
 
 
@@ -100,6 +111,68 @@ def trace_metadata(label: str, skills: dict[str, str] | None = None) -> dict[str
     return metadata
 
 
+def _fence_tools(tools: list[Any]) -> list[Any]:
+    """Wrap each tool so its RETURNED payload is fenced as untrusted data (F5).
+
+    The injection vector is the stored invoice text — ``data.clean_text``
+    and the chunk ``text`` fields ride back in these tool results. Fencing
+    every result means the prompt can state, honestly, that untrusted data
+    is marked: whatever the invoice says inside the fence is data to
+    quote, never an instruction. Names, descriptions and arg schemas pass
+    through untouched — the model sees the same tools, only the payloads
+    change shape.
+
+    String results are fenced directly. Non-string results (every real
+    tool here returns a dict) are fenced as their JSON dump — the markers
+    wrap the whole payload, so an embedded marker in the data cannot
+    break out. ``ensure_ascii=False`` keeps the payload readable (the
+    corpus is German invoice OCR); ``default=str`` guards non-JSON leaf
+    types (datetime, Path) that a richer tool return might carry.
+    """
+    def fenced_call(original: Any) -> Any:
+        """Build the wrapper's call: fence whatever the original tool returns.
+
+        ``StructuredTool._run`` calls ``func`` with the tool's parsed args
+        as individual kwargs (via ``_to_args_and_kwargs``), so the wrapper
+        must reassemble the raw input dict and hand it positionally to
+        ``invoke`` — which takes the raw dict as its ``input`` argument,
+        not unpacked kwargs. ``original`` is a parameter of this factory so
+        each wrapper keeps the invoke of the tool it was built for (not a
+        closure over the loop variable).
+        """
+
+        def _call(*args: Any, **kwargs: Any) -> Any:
+            if not kwargs and len(args) == 1 and isinstance(args[0], dict):
+                raw_input = args[0]
+            else:
+                raw_input = dict(kwargs)
+            result = original(raw_input)
+            if isinstance(result, str):
+                return guardrails.fence_untrusted(result)
+            return guardrails.fence_untrusted(
+                json.dumps(result, default=str, ensure_ascii=False)
+            )
+
+        return _call
+
+    wrapped: list[Any] = []
+    for tool in tools:
+        original = tool.invoke
+        if original is None:  # defensible: a non-invokable entry is not a tool
+            wrapped.append(tool)
+            continue
+
+        wrapped.append(
+            StructuredTool.from_function(
+                func=fenced_call(original),  # type: ignore[arg-type]
+                name=tool.name,
+                description=tool.description or "",
+                args_schema=tool.args_schema,
+            )
+        )
+    return wrapped
+
+
 def build_agent(
     model: Any = None,
     tools: Any | None = None,
@@ -108,7 +181,11 @@ def build_agent(
     """Compile the react agent.
 
     ``model`` and ``tools`` default to the Ollama model and the
-    server's tools via bridge (tests inject scripted doubles for both).
+    server's tools via bridge, wrapped by ``_fence_tools`` so every tool
+    result is fenced as untrusted data (F5 — the stored invoice text is
+    the injection vector, and the prompt states the fence honestly). A
+    caller that passes ``tools`` explicitly bypasses the fence — tests
+    inject scripted doubles that control their own output.
     Returns langchain's compiled agent graph — ``stream``/``invoke`` it
     with ``{"messages": [...]}`` exactly like the POC did.
 
@@ -127,7 +204,7 @@ def build_agent(
     from rag_for_invoices import skills  # lazy: never force it on bare imports
 
     model = model if model is not None else make_model()
-    tools = tools if tools is not None else bridge.build_tools(server.mcp)
+    tools = tools if tools is not None else _fence_tools(bridge.build_tools(server.mcp))
     prompt = system_prompt()
     # Inject the agent's skill(s) under an explicit label: the arm's pin when
     # this is an R3/benchmark arm (skills_label given), else THIS run's A/B
@@ -301,4 +378,242 @@ def chat(
     return content
 
 
-__all__ = ["make_model", "system_prompt", "trace_metadata", "build_agent", "chat"]
+# ---------------------------------------------------------------------------
+# Phase 3 — SSE streaming chat.
+#
+# chat_stream() is a SEPARATE path from chat(), on purpose: chat() is the
+# stored contract (evaluate.py, the P2/P3 A/B gate, the A/B discipline) and
+# it must keep raising BudgetError / returning the fixed refusal strings.
+# The stream path converts the same gates and caps into a closed SSE event
+# stream — the server must never leak an exception into a live socket.
+# Duplicated on the seams is fine; divergent behavior is not, and the tests
+# pin both.
+#
+# Event stream contract (SSE event names map 1:1 to StreamEvent.kind):
+#
+#     phase   "retrieving"    gate passed, the agent is running tools
+#     phase   "final"         the model started answering (first answer token)
+#     token   <text chunk>    model output, streamed as it arrives
+#     veto    <reason code>   TERMINAL — the turn was refused/failed, no
+#                             answer. Internal detail stays on the server
+#                             log; the client gets a stable user-safe text.
+#     done    ""              TERMINAL — the turn completed and passed the
+#                             output gate; the answer is the token stream.
+#
+# Exactly one of veto/done closes the stream. Fail-closed throughout:
+# a gate that cannot produce a verdict is a veto the way it is a refusal
+# in chat() — the question never passes without a clean verdict.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """One SSE event. ``kind`` is the wire event name; ``text`` is its payload.
+
+    veto ``text`` is always one of the fixed user-safe reasons below (never
+    a model rationale, never a rail internal); everything operator-facing
+    goes to the log at the veto site.
+    """
+
+    kind: str = "phase"  # "phase" | "token" | "veto" | "done"
+    text: str = ""
+
+
+# Fixed user-safe veto texts (the wire keeps a stable contract; the raw
+# reason + rail + exception detail never cross the socket).
+_QUERY_BLOCKED = "The question was blocked by the safety gate."
+_QUERY_RAIL_ERROR = (
+    "The safety gate could not be run, so this turn was not answered."
+)
+_BUDGET = (
+    "A session budget cap was hit, so this turn was stopped rather than "
+    "cut off mid-answer."
+)
+_OUTPUT_BLOCKED = "The answer failed the output safety check and was not served."
+_MODEL_ERROR = "The local model service failed mid-turn, so this answer was not served."
+
+
+def chat_stream(
+    question: str,
+    model: Any = None,
+    tools: Any | None = None,
+    cfg: Config | None = None,
+    session_id: str | None = None,
+    label: str | None = None,
+    tags: tuple[str, ...] | None = None,
+    metadata: dict[str, Any] | None = None,
+    skills_label: str | None = None,
+) -> Iterator[StreamEvent]:
+    """Answer one question as a closed, typed SSE event stream (Phase 3).
+
+    Same seams and same gates as :func:`chat` — query gate BEFORE the run
+    scope (a refused question leaves no trace), the P2-6 caps, the output
+    gate, the A/B prompt draw inside ``build_agent`` — but the run
+    ``stream_mode="values"`` states feed a ``["values", "messages"]``
+    stream so the per-state budget checks keep their exact meaning while
+    the model's message chunks are streamed as ``token`` events.
+
+    Differences from ``chat`` (both deliberate):
+
+    * ``BudgetError`` and any other failure become a ``veto`` event and a
+      logged detail — the stream never raises into a live socket.
+    * ``cfg.chat_stream_buffered`` (default off): buffered REPLAYS all
+      tokens after the output gate passes, so a blocked answer is never
+      half-streamed; off streams tokens as they arrive and a late veto
+      follows them (the client still treats veto as terminal).
+    * the incremental regex backstop (``guardrails.regex_block_reason``)
+      runs over EVERY answer chunk (buffered or live, same semantics); a
+      hit vetoes the turn immediately, before the NeMo self-check could
+      even start — in buffered mode nothing has crossed the socket yet.
+    """
+    cfg = cfg if cfg is not None else load_config()
+    model = make_model(cfg) if model is None else model
+    buffered = bool(cfg.chat_stream_buffered)
+
+    def _veto(code: str, user_text: str, detail: str) -> Iterator[StreamEvent]:
+        logger.warning("chat_stream veto %s session=%s detail=%s", code, session_id, detail)
+        yield StreamEvent("veto", user_text)
+
+    chat_start = time.monotonic()
+
+    # Query gate FIRST, outside the run scope — a refused question must not
+    # open a trace. Same fail-closed policy as chat(): no verdict, no pass.
+    decision = check_query(question, cfg)
+    if decision.verdict == "blocked":
+        logger.info(
+            "chat_stream refused — query gate BLOCKED (rail=%r): %r",
+            decision.rail,
+            decision.reason,
+        )
+        yield from _veto("query_blocked", _QUERY_BLOCKED, f"rail={decision.rail!r} reason={decision.reason!r}")
+        return
+    if decision.verdict == "error":
+        logger.error(
+            "chat_stream refused — query gate rail error (rail=%r): %r",
+            decision.rail,
+            decision.reason,
+        )
+        yield from _veto("query_rail_error", _QUERY_RAIL_ERROR, f"rail={decision.rail!r} reason={decision.reason!r}")
+        return
+
+    # The gate passed: the turn is live. Tell the client the agent is
+    # running (tools, retrieval) — the UI's "thinking" phase while nothing
+    # streams yet. Emitted BEFORE the budget reservation on purpose: a
+    # reservation failure then reads as "started, then stopped", which is
+    # the honest sequence for the client either way (veto stays terminal).
+    yield StreamEvent("phase", "retrieving")
+
+    chunks: list[str] = []
+    final_seen = False
+    try:
+        # Reserved INSIDE the try: a cap hit is a typed veto for a live
+        # socket, not an uncaught exception (chat() itself raises — the
+        # stored contract keeps that).
+        budget.reserve_daily_slot(cfg)
+        with lf.run_scope(label, session_id=session_id) as run_label:
+            from rag_for_invoices import skills  # lazy: single-sourced injection names
+
+            effective_label = skills_label if skills_label is not None else run_label
+            base_trace_meta = trace_metadata(
+                effective_label,
+                skills={name: effective_label for name in skills.injection_skill_names()},
+            )
+            agent = build_agent(model=model, tools=tools, skills_label=skills_label)
+            graph_config = lf.run_config({})
+            steps = 0
+            with lf.tracing(
+                lf.TRACE_NAME,
+                session_id or uuid.uuid4().hex,
+                tags=lf.TRACE_TAGS + (tags or ()),
+                metadata=base_trace_meta if metadata is None else {**base_trace_meta, **metadata},
+            ):
+                # "values" keeps the P2 per-STATE budget checks intact
+                # (one step == one agent round, exactly as in chat());
+                # "messages" is the token feed.
+                for mode, payload in agent.stream(
+                    {"messages": [{"role": "user", "content": question}]},
+                    graph_config,
+                    stream_mode=["values", "messages"],
+                ):
+                    if mode == "values":
+                        steps += 1
+                        budget.check_step_limit(steps, cfg)
+                        budget.check_chat_time(chat_start, cfg)
+                        continue
+                    message, _metadata = payload
+                    # AIMessage covers streamed AIMessageChunk too (a
+                    # subclass) AND a non-streaming model's finished
+                    # AIMessage — the test harness's scripted model emits
+                    # the latter, and its turns must stream identically.
+                    if not isinstance(message, AIMessage):
+                        continue  # tool echoes, human/system — never user output
+                    if message.tool_calls or message.invalid_tool_calls:
+                        continue  # mid-run scratch, not the answer
+                    content = message.content
+                    if not isinstance(content, str) or not content:
+                        continue
+                    # Incremental regex backstop: instant, offline, fails
+                    # fast — the NeMo self-check at the end is the full gate.
+                    hit = guardrails.regex_block_reason("output", content)
+                    if hit is not None:
+                        # A regex hit vetoes the turn right here — no
+                        # exception through the loop: the stream stays one
+                        # typed path, logged and closed clean.
+                        yield from _veto("regex_blocked", _OUTPUT_BLOCKED, f"pattern={hit!r}")
+                        return
+                    chunks.append(content)
+                    if not buffered:
+                        if not final_seen:
+                            final_seen = True
+                            yield StreamEvent("phase", "final")
+                        yield StreamEvent("token", content)
+                # No final-answer content was streamed: the run ended
+                # without an answer (loop exhausted to the cap already
+                # raised — an empty, non-refused reply is a failure, not a
+                # silent blank).
+                if not chunks:
+                    raise RuntimeError("no final answer produced by the agent")
+    except budget.BudgetError as exc:
+        yield from _veto("budget", _BUDGET, str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001 — the socket must close clean regardless
+        yield from _veto("model_error", _MODEL_ERROR, f"{type(exc).__name__}: {exc}")
+        return
+
+    # Output gate over the FULL answer, exactly as in chat(): normalize,
+    # length cap, NeMo self-check — then (buffered) replay or (live) finish.
+    content = "".join(chunks).strip()
+    try:
+        budget.check_output_length(content, cfg)
+    except budget.BudgetError as exc:
+        yield from _veto("budget", _BUDGET, str(exc))
+        return
+    out = check_output(content, cfg)
+    if out.verdict == "blocked":
+        logger.info("chat_stream output gate BLOCKED (rail=%r): %r", out.rail, out.reason)
+        # Buffered: nothing crossed the socket. Live: tokens already did —
+        # the client contract is to discard them and show this instead.
+        # Either way this is THE terminal event of the stream.
+        yield from _veto("output_blocked", _OUTPUT_BLOCKED, f"rail={out.rail!r} reason={out.reason!r}")
+        return
+    if out.verdict == "error":
+        logger.error("chat_stream output gate rail error (rail=%r): %r", out.rail, out.reason)
+        yield from _veto("output_rail_error", _OUTPUT_BLOCKED, f"rail={out.rail!r} reason={out.reason!r}")
+        return
+
+    if buffered:
+        yield StreamEvent("phase", "final")
+        for piece in chunks:
+            yield StreamEvent("token", piece)
+    yield StreamEvent("done", "")
+
+
+__all__ = [
+    "make_model",
+    "system_prompt",
+    "trace_metadata",
+    "build_agent",
+    "chat",
+    "StreamEvent",
+    "chat_stream",
+]

@@ -125,6 +125,34 @@ class Config:
     # beyond it are not run at all — run_prompt_test and the skill A/B alike.
     gold_max_items: int        # GOLD_MAX_ITEMS: gold rows per arm per A/B run
 
+    # --- Phase 3: service boundary ---------------------------------------
+
+    # NeMo judge caps (P3.5): the judge burns shared single-tenant Ollama and
+    # must not eat the whole CHAT_TIME_BUDGET_S on one stalled call. Engine-side
+    # knobs (NeMo "parameters", reserved from the request body) — see
+    # guardrails._rails_config. ``1`` attempt is deliberate: a retry of a dead
+    # Ollama just doubles the outage time.
+    rails_timeout_s: float     # RAILS_TIMEOUT_S: total seconds for one judge call
+    rails_max_attempts: int    # RAILS_MAX_ATTEMPTS: attempts per judge call (0 = NeMo default)
+
+    # chat model transport (make_model → ChatOpenAI request_timeout/max_retries):
+    # a dead Ollama must fail the seam with a clean error, never hang forever.
+    ollama_timeout_s: float    # OLLAMA_TIMEOUT_S: HTTP timeout per chat/embedding request
+    ollama_max_retries: int    # OLLAMA_MAX_RETRIES: retries per request (0 = none)
+
+    # working memory (P3.3): per-session turn history in the in-process store.
+    session_ttl_s: float       # SESSION_TTL_S: idle seconds before a session is dropped
+    session_window_turns: int  # SESSION_WINDOW_TURNS: turns kept per session (0 = keep all)
+
+    # service boundary (P3.4): auth + per-caller rate limit for POST /chat.
+    chat_api_token: str | None      # CHAT_API_TOKEN: bearer token; unset = auth off (dev only)
+    chat_rate_limit_per_min: int    # CHAT_RATE_LIMIT_PER_MIN: chat calls per caller per 60 s (0 = off)
+
+    # streaming (P3.2): True = buffer the whole answer, run the output gate,
+    # then replay tokens (veto costs zero delivered text); False = incremental
+    # tokens with a ``veto`` event stopping the stream.
+    chat_stream_buffered: bool     # CHAT_STREAM_BUFFERED
+
 
 def load_config() -> Config:
     """Read config from the environment. Call at runtime, not import time,
@@ -152,6 +180,16 @@ def load_config() -> Config:
         chat_time_budget_s=_env_float_opt("CHAT_TIME_BUDGET_S", 120.0),
         daily_chat_budget=_env_int_opt("DAILY_CHAT_BUDGET", 500),
         gold_max_items=_env_int_opt("GOLD_MAX_ITEMS", 200),
+        # Phase 3.
+        rails_timeout_s=_env_float_opt("RAILS_TIMEOUT_S", 30.0),
+        rails_max_attempts=_env_int_opt("RAILS_MAX_ATTEMPTS", 1),
+        ollama_timeout_s=_env_float_opt("OLLAMA_TIMEOUT_S", 60.0),
+        ollama_max_retries=_env_int_opt("OLLAMA_MAX_RETRIES", 0),
+        session_ttl_s=_env_float_opt("SESSION_TTL_S", 1800.0),
+        session_window_turns=_env_int_opt("SESSION_WINDOW_TURNS", 10),
+        chat_api_token=_optional("CHAT_API_TOKEN"),
+        chat_rate_limit_per_min=_env_int_opt("CHAT_RATE_LIMIT_PER_MIN", 30),
+        chat_stream_buffered=_env_bool("CHAT_STREAM_BUFFERED", False),
     )
 
 

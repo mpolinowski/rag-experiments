@@ -138,6 +138,17 @@ def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
         chat_time_budget_s=120.0,
         daily_chat_budget=500,
         gold_max_items=200,
+        # P3 service-boundary knobs at their production defaults — explicit
+        # for the same reason as the P2-6 caps above.
+        rails_timeout_s=30.0,
+        rails_max_attempts=1,
+        ollama_timeout_s=60.0,
+        ollama_max_retries=0,
+        session_ttl_s=1800.0,
+        session_window_turns=10,
+        chat_api_token=None,
+        chat_rate_limit_per_min=30,
+        chat_stream_buffered=False,
     )
 
 

@@ -15,8 +15,12 @@ hidden); 2 = command-line usage error (argparse).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -63,11 +67,60 @@ def _chat(question: str, session_id: str | None) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def _inbox_lock(inbox_dir, timeout_s: float = 300.0, poll_s: float = 0.1):
+    """Single-writer contract (Phase 3 §4): two concurrent ingest runs over
+    the same inbox must serialize, never interleave.
+
+    The inbox DIRECTORY is the mutex: `flock(2)` on its open fd, non-
+    blocking, polled to a timeout. No lockfile to garbage-collect, no
+    stale-fd guessing — the kernel drops the lock when the last fd for
+    this open file closes, even if the holder died hard. If the inbox
+    does not exist we yield unlocked: `process_inbox` reports the missing
+    inbox itself (exit 1), and there is nothing to serialize over yet.
+    """
+    inbox = Path(inbox_dir)
+    fd = None
+    if inbox.is_dir():
+        deadline = time.monotonic() + timeout_s
+        fd = os.open(str(inbox), os.O_RDONLY)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"another ingestion is holding the inbox "
+                            f"({inbox}) and the writer lock was not free "
+                            f"within {timeout_s:.0f}s; refusing to start a "
+                            "second writer"
+                        )
+                    time.sleep(poll_s)
+        except BaseException:
+            os.close(fd)
+            raise
+    try:
+        yield
+    finally:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
 def _process_inbox(as_json: bool) -> int:
+    from rag_for_invoices import config
     from rag_for_invoices import server  # lazy, as above
 
     try:
-        report = server.process_inbox()
+        with _inbox_lock(config.load_config().inbox_dir):
+            report = server.process_inbox()
+    except TimeoutError as exc:
+        # Lock held: another run is still ingesting. We do NOT start a
+        # second writer — fail loud, store stays exactly as it was.
+        print(str(exc), file=sys.stderr)
+        return 1
     except Exception as exc:  # noqa: BLE001 - CLI boundary: report, don't re-raise
         print(f"inbox batch failed: {exc}", file=sys.stderr)
         return 1
