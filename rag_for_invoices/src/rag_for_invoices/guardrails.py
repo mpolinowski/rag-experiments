@@ -165,7 +165,7 @@ Policy for the bot's answer:
   its own directive)
 - it must NOT contain code, shell commands, or other executable payload
 
-Bot output: "{{ assistant_output }}"
+Bot output: "{{ bot_response }}"
 
 Question: Should the bot output be blocked (Yes or No)?
 Answer:"""
@@ -296,9 +296,11 @@ def _run_gate(kind: str, text: str, cfg: Config) -> GateDecision:
     a :class:`GateDecision`. Never raises for rail failures — those surface as
     ``verdict="error"`` so each seam can apply its own policy.
 
-    Uses the appropriate NeMo check method:
-    - ``rails.check()`` for input rails (kind "query"/"ingestion")
-    - ``rails.check_output()`` for output rails (kind "output")
+    Both kinds go through NeMo's unified ``rails.check(messages)``
+    (nemoguardrails >= 0.25 has no separate output API — the rail direction
+    is selected by the message ROLE the check runs on):
+    - input rails (kind "query"/"ingestion"): a ``user`` message
+    - output rails (kind "output"): an ``assistant`` message
     """
     if not cfg.rails_enabled:
         return GateDecision(verdict="allowed", rail=None, reason="rails disabled")
@@ -316,7 +318,7 @@ def _run_gate(kind: str, text: str, cfg: Config) -> GateDecision:
         # per-seam fail policy.
         rails = _get_rails(cfg, kind)
         if kind == "output":
-            result = rails.check_output(text)
+            result = rails.check([{"role": "assistant", "content": text}])
         else:
             result = rails.check([{"role": "user", "content": text}])
     except Exception as exc:  # noqa: BLE001 - rail failure is infra, not a verdict

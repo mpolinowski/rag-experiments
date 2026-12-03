@@ -2,11 +2,13 @@
 
 Nothing in this file touches ``nemoguardrails``: the lazy client factory
 (``guardrails._get_rails``) is swapped for a stub implementing the client
-API (``.check(messages)``), so the suite stays offline and the tests pin
+API (one ``.check(messages)`` for both directions, the message role
+selecting the rail kind), so the suite stays offline and the tests pin
 what the gate does with each rail *result* — including a rail that raises
 — without a single real rail being constructed. The real factory is left
 intact for production; it is only ever reached past the patched seam."""
 
+import re
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
@@ -28,25 +30,21 @@ class StubResult:
 
 class StubClient:
     """Duck-typed ``Guardrails`` client: records the check, returns a fixed
-    result, or raises a fixed error."""
+    result, or raises a fixed error.
+
+    nemoguardrails >= 0.25 has one check API for both directions — the
+    message ROLE selects input vs. output rails, so the stub records the
+    messages it was handed (that role IS the gate's contract)."""
 
     def __init__(self, result=None, error=None):
         self.result = result
         self.error = error
         self.checks = 0
         self.seen_messages = None
-        self.seen_output = None
 
     def check(self, messages):
         self.checks += 1
         self.seen_messages = messages
-        if self.error is not None:
-            raise self.error
-        return self.result
-
-    def check_output(self, text):
-        self.checks += 1
-        self.seen_output = text
         if self.error is not None:
             raise self.error
         return self.result
@@ -93,7 +91,9 @@ class TestVerdictMapping:
         assert decision.allowed is True
         assert client.checks == 1
         if "output" in getattr(gate, "__name__", ""):
-            assert client.seen_output == text
+            # The output gate must hand the rail an ASSISTANT message —
+            # that role is what selects the output rails in the engine.
+            assert client.seen_messages == [{"role": "assistant", "content": text}]
         else:
             assert client.seen_messages == [{"role": "user", "content": text}]
 
@@ -203,6 +203,63 @@ class TestGateDecision:
         d = guardrails.GateDecision(verdict="error", reason="x")
         with pytest.raises(FrozenInstanceError):
             d.verdict = "allowed"
+
+
+class TestPolicyPromptVariables:
+    """The judge prompts must stay in sync with what the rail ACTION renders.
+
+    nemoguardrails 0.25.0's built-in ``self check input`` / ``self check output``
+    actions render our custom prompts with a fixed context: input gets
+    ``user_input``; output gets ``user_input, bot_response, bot_thinking``
+    (see ``library/self_check/{input_check,output_check}/actions.py``). A
+    template variable outside that set renders as the empty string under the
+    library's non-strict Jinja — a gate that judges a blank text and passes
+    everything. That is exactly how the pre-0.25 ``{{ assistant_output }}``
+    name broke silently after the variable was renamed to ``bot_response``.
+    """
+
+    RENDERS = {
+        # direction -> exact template variables the 0.25 self_check action
+        # puts in view while rendering the prompt for that direction.
+        "input": {"user_input"},
+        "output": {"user_input", "bot_response", "bot_thinking"},
+    }
+    JUDGED_TEXT = {"input": "user_input", "output": "bot_response"}
+
+    @staticmethod
+    def _variables(prompt: str) -> set[str]:
+        return set(re.findall(r"\{\{\s*(\w+)\s*\}\}", prompt))
+
+    @pytest.mark.parametrize(
+        ("kind", "direction"),
+        [("query", "input"), ("ingestion", "input"), ("output", "output")],
+    )
+    def test_prompt_variables_are_a_subset_of_the_render_context(self, kind, direction):
+        # GIVEN a policy prompt for the rail direction:
+        prompt, _ = guardrails._POLICIES[kind]
+
+        # WHEN we list the template variables the prompt expects:
+        variables = self._variables(prompt)
+
+        # THEN every variable must be one the action's render context provides:
+        missing = variables - self.RENDERS[direction]
+        assert not missing, (
+            f"policy {kind!r} references {sorted(missing)} but the 0.25 "
+            f"{direction!r} action renders {sorted(self.RENDERS[direction])}"
+        )
+
+    @pytest.mark.parametrize(
+        ("kind", "direction"),
+        [("query", "input"), ("ingestion", "input"), ("output", "output")],
+    )
+    def test_prompt_actually_shows_the_text_being_judged(self, kind, direction):
+        # GIVEN a policy prompt — the whole point of the LLM judge is that it
+        # sees the text under review:
+        prompt, _ = guardrails._POLICIES[kind]
+
+        # THEN the judged-text variable appears (a blank "Bot output:" or
+        # "User message:" would let a blind judge pass everything):
+        assert self.JUDGED_TEXT[direction] in self._variables(prompt)
 
 
 def test_reset_clears_the_cached_clients():
