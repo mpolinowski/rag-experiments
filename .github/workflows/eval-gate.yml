@@ -1,0 +1,103 @@
+# rag_for_invoices eval gate (MISSION.md P2-2 / P2-7, Gate P2)
+#
+# Two lanes, deliberately split:
+#
+# 1. `offline-eval` — every push/PR. Runs the full suite OFFLINE: the
+#    baseline-gate contract (a regressed qid names itself and fails the
+#    run), the budget caps, the fallback-alder and PSI tooling, and the
+#    rails-ON path of the harness, all through seams. No Ollama, no
+#    Langfuse, no network beyond the package index.
+#
+# 2. `live-eval` — scheduled, never automatic on push. Runs the REAL
+#    harness with rails ON (P2-7) against the pinned baseline:
+#    a regressed prompt/model/config fails exactly here, with the
+#    failing question named on stderr. This lane needs a runner where
+#    Ollama and Langfuse are reachable (self-hosted; the suite's shared
+#    Ollama is single-tenant, so the lane runs ONE variant at a time and
+#    each step is timeboxed to 10 min).
+#
+# Budget note: the harness enforces GOLD_MAX_ITEMS per arm (default 200,
+# the mission's hard stop) and the daily chat budget inside agent.chat —
+# the lane cannot overspend even if the schedule catches a bad day.
+
+name: eval-gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # weekly, Monday 03:00 UTC — live lane only
+
+concurrency:
+  group: eval-gate-${{ github.workflow }}
+  cancel-in-progress: false # live lane mid-run: never fork a second one against shared Ollama
+
+jobs:
+  offline-eval:
+    name: "offline eval gate (suite: baseline-gate, budget, rails-ON path)"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rag_for_invoices
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          cache-dependency-glob: rag_for_invoices/uv.lock
+      - name: Install
+        run: uv sync --frozen
+      - name: Full offline suite
+        # Gate P2 (1/3) lives here: tests/test_evaluate.py proves a
+        # deliberately-regressed qid names itself and fails the run,
+        # fail-closed on a broken pin, no silent pass.
+        run: uv run pytest -q
+        timeout-minutes: 15
+
+  live-eval:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: live rails-ON lane (baseline gate + drift + fallback alert)
+    # The lane assumes local Ollama + Langfuse on the runner (self-hosted,
+    # or a dev box CI). .env in the package dir is picked up by config
+    # precedence (process env > .env > defaults); secrets override.
+    runs-on: self-hosted
+    defaults:
+      run:
+        working-directory: rag_for_invoices
+    env:
+      OLLAMA_BASE_URL: ${{ vars.OLLAMA_BASE_URL || 'http://localhost:11434' }}
+      LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL || 'http://localhost:3000' }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      # Mission hard stop: gold rows per arm per run.
+      GOLD_MAX_ITEMS: "200"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Install
+        run: uv sync --frozen
+      # Sequential by design (Ollama is single-tenant). One variant per
+      # step; the production step carries the baseline gate — rc 1
+      # (regressed qid named on stderr) fails the build.
+      - name: production arm, rails ON, baseline gate
+        # Caveat: rails can veto or reshape answers, so a rails-ON score
+        # is NOT comparable to a rails-off A/B number — this measure is
+        # "is the gated path still inside the pinned baseline", not
+        # "which prompt is better".
+        run: uv run python evaluate.py --rails-on --order production
+        timeout-minutes: 10
+      - name: testing arm, rails ON (no gate — informational trend)
+        run: uv run python evaluate.py --rails-on --order production,testing --no-baseline
+        timeout-minutes: 10
+      - name: PSI drift check (30-day baseline)
+        # rc 1 on significant drift of extraction scores or retrieval
+        # top-1 confidence — a silent distribution shift fails the build.
+        run: uv run python scripts/psi_check.py
+        timeout-minutes: 5
+      - name: fallback alert (24h window)
+        # rc 1 when the non-silent-fallback family fired more than the
+        # threshold — an outage that hid behind hardcoded text fails the
+        # lane instead of staying invisible.
+        run: uv run python scripts/fallback_alert.py
+        timeout-minutes: 5
