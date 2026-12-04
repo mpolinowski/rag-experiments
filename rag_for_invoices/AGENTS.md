@@ -35,11 +35,6 @@ values, never inventing them*. All local Ollama, no cloud calls.
   Errors go to stderr; stdout stays pipeline-clean.
 - **Config precedence:** process env > `<project>/.env` > defaults in
   `config.py`. `load_config()` runs at call time, so tests can re-resolve.
-- **`do_not_commit_this_file.md` never gets committed.** It's the working spec
-  behind the `run_prompt_test` tool; it lives untracked at the package root
-  and is listed in `.gitignore` so an accidental `git add -A` can't pick it
-  up. AGENTS.md and `.gitignore` may mention its *name* — no other repo file
-  may, and its *contents* must never enter a commit.
 
 ## Deliberate choices — don't "fix" these
 
