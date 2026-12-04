@@ -29,4 +29,4 @@ This index exists because the source of the knowledge (AGENTS.md) is one monolit
 
 Every skill and prompt **degrades to a hardcoded fallback** when Langfuse is absent, unreachable, or the label is missing — the system behaves identically offline. A skill fetch must **never** hard-fail a run. The presence gate guarantees a "variant" only scores when *all* items under that label are present (no silent partial mixes).
 
-See `MISSION_LF.md` for the plan that adds skills to Langfuse as an exact mirror of prompt-management.
+Skills version the same way prompts do: the same Langfuse labels, the same fail-soft chain to the local `skills/` floors, and their own A/B (R3) via `run_prompt_test(skills=True)` — see `skills/ab-testing/SKILL.md`.
