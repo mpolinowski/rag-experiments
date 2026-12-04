@@ -637,7 +637,7 @@ Variant management is **Langfuse-first**: prompt and skill versions + labels liv
 
 - **`production`** — what ships. Because the fallback is hardcoded, `production` **always runs**, even with Langfuse off (then it silently uses the built-in fallbacks — a valid configuration). It's the floor for every name.
 - **`staging`** — the **live-traffic canary**. The A/B **draw** serves a run the `staging` variants and degrades *per name* to `production` whenever that name has no `staging` version. This is what the ratio turns up and down.
-- **`testing`** — the **pin-only golden arm**. It is *never* part of the live-traffic draw; you reach it only by an explicit pin — `run_scope("testing")`, `agent.chat(label="testing")`, or the harness/CLI `--label testing`. This is the arm the harness scores.
+- **`testing`** — the **pin-only golden arm**. It is *never* part of the live-traffic draw; you reach it only by an explicit pin — `run_scope("testing")`, `agent.chat(label="testing")`, or the CLI `evaluate.py --order testing`. This is the arm the harness scores.
 
 The **draw**: `LANGFUSE_AB_RATIO` (default 0.5) is the fraction of *drawn runs* served the `staging` canary; the rest get `production`. **One label is drawn per *run*** (not per prompt/skill) via `run_scope()` — that's what makes a run an atomic unit and the test meaningful — and a drawn run never leaves `production`/`staging` and never reaches the fallback. `testing` is off the draw entirely: pinning it is an explicit choice, not a coin flip, and there is no env-var equivalent.
 
