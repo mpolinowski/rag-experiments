@@ -10,6 +10,7 @@ Shape (one node, one writer — document-level limit):
     POST /chat          SSE stream of phase/token/veto/done events
     DELETE /sessions/id close a session (200) or say it was gone (404)
     GET  /healthz       public liveness probe (no deps — cheap on purpose)
+    GET  / and /ui      the P3 single-file chat frontend (ui.register_ui)
     /mcp                FastMCP peer, same process (read-only tools)
 
 Every external seam (Ollama) sits behind a fake in the contract tests;
@@ -31,7 +32,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from rag_for_invoices import agent, guardrails, server
+from rag_for_invoices import agent, guardrails, server, ui
 from rag_for_invoices.agent import StreamEvent
 from rag_for_invoices.config import Config, load_config
 
@@ -246,6 +247,29 @@ def create_app(cfg: Config | None = None, chat_fn=None, ollama_up=None) -> FastA
         # from the Ollama-dependent /chat path.
         return {"status": "ok"}
 
+    @api.get("/me")
+    def me(request: Request) -> dict[str, object]:
+        # Login probe for the UI — the one cheap, side-effect-free way to learn
+        # whether a bearer token is required and whether this one is valid,
+        # without burning a chat turn. Auth-off → 200 {auth_required:false}
+        # (the UI skips its login screen). Auth-on → 401 on a missing/wrong
+        # token, 200 on a valid one. No LLM, no rate limit.
+        cfg = api.state.cfg
+        if not cfg.chat_api_token:
+            return {"authenticated": False, "auth_required": False}
+        header = request.headers.get("authorization", "")
+        scheme, _, token = header.partition(" ")
+        if not (
+            scheme.lower() == "bearer"
+            and secrets.compare_digest(token, cfg.chat_api_token)
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return {"authenticated": True, "auth_required": True}
+
     @api.delete("/sessions/{session_id}")
     def close_session(session_id: str) -> dict[str, str]:
         if api.state.sessions.delete(session_id):
@@ -372,6 +396,10 @@ def create_app(cfg: Config | None = None, chat_fn=None, ollama_up=None) -> FastA
                 "X-Session-Id": session_id,
             },
         )
+
+    # P3 frontend (ui.register_ui): same-origin chat page. Registered FIRST so
+    # its explicit / and /ui routes win over the sub-app mounted below.
+    ui.register_ui(api)
 
     # MCP coexists IN-PROCESS (spec §4) — explicit routes above win; the
     # subapp is stateless so it needs no lifespan. Mount LAST.

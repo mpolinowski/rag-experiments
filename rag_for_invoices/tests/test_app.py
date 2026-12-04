@@ -19,7 +19,12 @@ from rag_for_invoices.config import load_config
 
 
 def _cfg(**overrides) -> object:
-    return replace(load_config(), **overrides)
+    # Pin auth OFF by default so a real CHAT_API_TOKEN in .env never leaks into
+    # the ambient config and 401s the token-less /chat tests below. An explicit
+    # per-test override (e.g. _cfg(chat_api_token="***") still wins.
+    base = {"chat_api_token": None}
+    base.update(overrides)
+    return replace(load_config(), **base)
 
 
 def _make_chat_fn(events, seen):
