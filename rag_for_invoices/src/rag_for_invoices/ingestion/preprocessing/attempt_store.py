@@ -76,6 +76,12 @@ class AttemptStore:
         )
         self._conn.commit()
 
+    @property
+    def db_path(self) -> Path:
+        """The SQLite file backing this store. ``JobStore`` shares it, so the
+        live job queue and the attempt history live in one database."""
+        return Path(self._db_path)
+
     def close(self) -> None:
         self._conn.close()
 
@@ -171,6 +177,11 @@ class AttemptStore:
             (key, cycle, attempt, json.dumps(config), score, json.dumps(metrics), outcome,
              payload_json, html, enhanced_image, self._now()),
         )
+        # Commit here, like the replace path above: JobStore holds its own
+        # connection to the same file, and an uncommitted write transaction
+        # on this connection would pin the file lock across the whole
+        # extraction (and block every job-state write in the meantime).
+        self._conn.commit()
         return int(cur.lastrowid)
 
     def best_score_before(self, image_key, cycle: int) -> float | None:

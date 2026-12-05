@@ -201,7 +201,9 @@ class TestToolSurface:
             "get_skill",
             "list_invoices",
             "process_inbox",
+            "quarantine_list",
             "query_invoices",
+            "reprocess",
             "run_prompt_test",
             "vector_search",
         ]
@@ -402,7 +404,8 @@ class TestProcessInbox:
 
         # The layout promise: inbox emptied, day dir holds originals.
         assert list(inbox.iterdir()) == []
-        day_dirs = [p for p in outbox.iterdir() if p.is_dir()]
+        # P3.7 adds a quarantine dir for cycles that need a human — exclude it.
+        day_dirs = [p for p in outbox.iterdir() if p.is_dir() and p.name != "quarantine"]
         assert len(day_dirs) == 1
         day = day_dirs[0]
         # "invoice13" sorts before "invoice1_..." ('3' < '_'), hence the order.
@@ -413,6 +416,17 @@ class TestProcessInbox:
             "invoice2_original.jpg",
             "invoice3_original.jpg",
         ]
+
+        # P3.7: a cycle that spent its budget with no payload lands as
+        # MANUAL_REVIEW — the original is *copied* into quarantine (the
+        # day-dir original is the tracking row's reference and stays), and
+        # the report points at the copy.
+        assert down["quarantine"] == str(outbox / "quarantine" / "invoice13_original.jpg")
+        assert (outbox / "quarantine" / "invoice13_original.jpg").read_bytes() == (
+            day / "invoice13_original.jpg"
+        ).read_bytes()
+        # A plain winner needs no human: no quarantine key at all.
+        assert "quarantine" not in good
 
 
 # -- bridge -----------------------------------------------------------------------
@@ -426,6 +440,8 @@ class TestBridge:
             "list_invoices",
             "extract_invoice",
             "process_inbox",
+            "quarantine_list",
+            "reprocess",
             "bm25_search",
             "vector_search",
             "get_ground_truth",

@@ -45,6 +45,16 @@ from ..guardrails import check_ingestion
 from ..storage import ChromaStore, InvoiceStore, clean_text
 from .invoice_html import extract_invoice, render_markdown
 from .invoice_json import extract_invoice_lenient
+from .job_store import (
+    STATE_ERRORED,
+    STATE_EXTRACTING,
+    STATE_FINALIZING,
+    STATE_MANUAL_REVIEW,
+    STATE_QUEUED,
+    STATE_SCORING,
+    TERMINAL_STATES,
+    JobStore,
+)
 from .preprocessing.attempt_store import AttemptStore
 from .preprocessing.config import FIELD_RANGES, MAX_ATTEMPTS, PreprocessConfig
 from .preprocessing.engine import encode_image, load_image, process
@@ -140,6 +150,7 @@ def _run_attempt(
     cycle: int,
     attempt: int,
     cfg: PreprocessConfig,
+    job: JobStore | None = None,
 ) -> dict:
     """One attempt, end to end.
 
@@ -148,7 +159,14 @@ def _run_attempt(
     then HTML → markdown) → clean up the scratch → score → record. Returns
     that attempt's working report: outcome, score, config, metrics, and the
     json + markdown pass blocks. This records the attempt row; persistence of
-    the winner happens at finalize."""
+    the winner happens at finalize.
+
+    ``job`` is the optional durable-queue row (P3.7): set, and the attempt
+    drives it through EXTRACTING → SCORING as it goes. ``None`` — the
+    agent-facing extract/retry tools — leaves the queue untouched."""
+    if job is not None:
+        job.set_state(image, STATE_EXTRACTING, attempt)
+
     # The engine accepts a path (loads it via load_image, same decode) — but
     # the loop must hand it the ORIGINAL path verbatim: a caller patching
     # ``loop.process`` receives exactly what we were given to process.
@@ -195,6 +213,8 @@ def _run_attempt(
     finally:
         scratch.unlink(missing_ok=True)
 
+    if job is not None:
+        job.set_state(image, STATE_SCORING, attempt)
     quality = assess(payload, failed)
     outcome = _outcome_for(payload, quality.score, attempt)
     if quality.hard_failures and outcome == OUTCOME_SUCCESS:
@@ -835,8 +855,124 @@ def _finalize_to_outbox(
     return result
 
 
+# --- P3.7: durable jobs ---------------------------------------------------------
+#
+# The batch is a queue now: each image gets a ``jobs`` row (same SQLite
+# file as the attempt store) that an operator can watch while it runs and
+# read after the process is gone. Plain winners delete their row — the
+# attempt table is the history; everything that needs a human keeps it.
+
+
+def _settle_open_cycle(image: Path, store: AttemptStore) -> None:
+    """Close the cycle a crashed run left open, so a fresh cycle may start.
+
+    ``_fresh_cycle_for_extract`` refuses to restart an open cycle — right
+    for the agent tools, but a killed batch needs exactly that escape
+    hatch. Closing with no promoted image is lossless: the attempt rows
+    keep the full history, and a later rerun still wins through the
+    kept-previous guard."""
+    latest = store.latest_cycle(image)
+    if latest is None or store.cycle_is_closed(image):
+        return
+    attempts = store.cycle_history(image).get("attempts", [])
+    best = max(attempts, key=lambda a: (a["score"], a["id"])) if attempts else None
+    store.finalize_best(image, latest, best["id"] if best is not None else None, None)
+
+
+def _quarantine_original(report: dict, outbox: Path) -> Path:
+    """Copy a reviewed original into ``<outbox>/quarantine/``.
+
+    It is a **copy, not a move**: the day-dir original is the reference the
+    tracking row points at (``original_path``), and the no-winner ERROR path
+    keeps it there on purpose — moving it would break that reference. The
+    copy is byte-identical, so reprocessing from it hits the same identity
+    and never spawns a duplicate row.
+
+    A re-scan of the same stem on the same day lands a second
+    ``<stem>_original<ext>``; the quarantine dir must not clobber the
+    earlier review, so collisions get a ``_1``, ``_2``, ... suffix."""
+    src = Path(report["original_path"])
+    quarantine = outbox / "quarantine"
+    quarantine.mkdir(parents=True, exist_ok=True)
+    dest = quarantine / src.name
+    counter = 1
+    while dest.exists():
+        dest = quarantine / f"{src.stem}_{counter}{src.suffix}"
+        counter += 1
+    dest.write_bytes(src.read_bytes())
+    return dest
+
+
+def _settle_job(image: Path, report: dict, outbox: Path, job: JobStore) -> dict:
+    """Land the job's terminal state from the finalize report.
+
+    ``GUARDRAIL_BLOCKED`` (the rail said no), a quarantined identity
+    conflict (``extraction_status`` "MANUAL_REVIEW"), a budget spent below
+    threshold, or a cycle whose attempts produced no payload at all →
+    ``MANUAL_REVIEW``: the day-dir original is copied to the quarantine
+    dir and the job row keeps the note. A plain winner — or a kept-previous rerun
+    of one — needs no human, so the row is deleted and the attempt table
+    stays the audit trail.
+
+    The rail-``error`` fail-open case deliberately lands here as success:
+    the row was written, and an unattended batch must not start flagging
+    invoices over a rail outage — the report's ``guardrails`` block is the
+    audit trail for that."""
+    status = report.get("extraction_status")
+    best_outcome = (report.get("best") or {}).get("outcome")
+    needs_review = status in ("GUARDRAIL_BLOCKED", "MANUAL_REVIEW") or best_outcome in (
+        OUTCOME_MANUAL_REVIEW,
+        OUTCOME_ERROR,
+    )
+    if report.get("disposition") == "kept-previous":
+        # An earlier cycle already kept an extraction at least this good —
+        # whatever needs review was flagged when that row was created; this
+        # run is just a rerun of a known invoice.
+        needs_review = False
+    if needs_review:
+        dest = _quarantine_original(report, outbox)
+        job.finish(image, STATE_MANUAL_REVIEW, detail=f"{status} — quarantined: {dest}")
+        report["quarantine"] = str(dest)
+    else:
+        job.remove(image)
+    return report
+
+
+def _process_one_image(
+    image: Path,
+    outbox: Path,
+    now: datetime,
+    day_dir: Path,
+    store: AttemptStore,
+    job: JobStore,
+) -> dict:
+    """One image, full budget — the shared body of ``process_inbox`` and
+    ``reprocess``.
+
+    Settle whatever a crashed run left open, then run the deterministic
+    attempt schedule (attempt 1 baseline, retries stack the fixed schedule
+    cumulatively; a SUCCESS closes the cycle early — that is also what keeps
+    a good image from ever sending its worse variants to the model),
+    finalize into the day dir, and land the job's terminal state."""
+    job.upsert(image, STATE_QUEUED)
+    _settle_open_cycle(image, store)
+    cycle = _fresh_cycle_for_extract(store, image)
+
+    cfg = PreprocessConfig.from_dict(None)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if attempt in INBOX_KNOB_SCHEDULE:
+            cfg = cfg.with_overrides(INBOX_KNOB_SCHEDULE[attempt])
+        result = _run_attempt(image, store, cycle, attempt, cfg, job=job)
+        if _should_finalize(result["outcome"], attempt):
+            break
+
+    job.set_state(image, STATE_FINALIZING)
+    report = _finalize_to_outbox(image, store, cycle, attempt, now, day_dir)
+    return _settle_job(image, report, outbox, job)
+
+
 def process_inbox(inbox, outbox, store: AttemptStore) -> dict:
-    """P3: the unattended inbox → outbox scan.
+    """P3: the unattended inbox → outbox scan, as durable jobs (P3.7).
 
     Every image in ``inbox`` gets one full cycle — best-of-``MAX_ATTEMPTS``
     with a deterministic knob schedule — and finalizes into
@@ -847,9 +983,15 @@ def process_inbox(inbox, outbox, store: AttemptStore) -> dict:
                                      no attempt produced a payload)
       * ``<stem>_<stamp>_invoice.md`` the winning markdown (same condition)
 
+    Each image also drives a row in the ``jobs`` table (same SQLite file as
+    ``store``): QUEUED → EXTRACTING → SCORING → FINALIZING, then the row is
+    deleted (plain winner) or terminal — ``MANUAL_REVIEW`` (review note in
+    ``detail``, original copied to ``<outbox>/quarantine/``) or ``ERRORED``
+    (cycle crashed, the image stays in the inbox for ``reprocess``).
+
     Non-image files stay where they are. A crash inside one image's cycle is
-    contained to that image — it stays in the inbox for later and lands in
-    ``errors``; the batch keeps going. Returns
+    contained to that image — it lands in ``errors`` and its job row; the
+    batch keeps going. Returns
     ``{"inbox", "outbox", "processed", "errors", "results"}`` with the
     results in sorted inbox order, one per processed image (row id,
     disposition, tracking paths, chunk count).
@@ -876,27 +1018,18 @@ def process_inbox(inbox, outbox, store: AttemptStore) -> dict:
 
     errors: list[dict] = []
     results: list[dict] = []
-    for image in images:
-        try:
-            cycle = _fresh_cycle_for_extract(store, image)
-
-            # One full cycle, unattended: attempt 1 is the baseline, retries
-            # stack the fixed schedule on top (cumulative). A SUCCESS closes
-            # the cycle early — that is also what keeps a good image from
-            # ever sending its worse variants to the model.
-            cfg = PreprocessConfig.from_dict(None)
-            for attempt in range(1, MAX_ATTEMPTS + 1):
-                if attempt in INBOX_KNOB_SCHEDULE:
-                    cfg = cfg.with_overrides(INBOX_KNOB_SCHEDULE[attempt])
-                result = _run_attempt(image, store, cycle, attempt, cfg)
-                if _should_finalize(result["outcome"], attempt):
-                    break
-
-            report = _finalize_to_outbox(image, store, cycle, attempt, now, day_dir)
-        except Exception as exc:  # noqa: BLE001 — one image must not sink the batch
-            errors.append({"image": str(image), "error": f"{type(exc).__name__}: {exc}"})
-        else:
-            results.append({"image": str(image), **report})
+    job = JobStore(db_path=store.db_path)
+    try:
+        for image in images:
+            try:
+                report = _process_one_image(image, outbox, now, day_dir, store, job)
+            except Exception as exc:  # noqa: BLE001 — one image must not sink the batch
+                job.finish(image, STATE_ERRORED, detail=f"{type(exc).__name__}: {exc}")
+                errors.append({"image": str(image), "error": f"{type(exc).__name__}: {exc}"})
+            else:
+                results.append({"image": str(image), **report})
+    finally:
+        job.close()
 
     return {
         "inbox": str(inbox),
@@ -904,6 +1037,57 @@ def process_inbox(inbox, outbox, store: AttemptStore) -> dict:
         "processed": len(results),
         "errors": errors,
         "results": results,
+    }
+
+
+def reprocess(image: str | Path, store: AttemptStore, outbox: str | Path | None = None) -> dict:
+    """P3.7: re-run one image through a full extraction cycle.
+
+    The image can be anywhere the batch left it: still in the inbox after an
+    ``ERRORED`` cycle, in the quarantine dir after a ``MANUAL_REVIEW``, or a
+    day-dir original. A cycle a crashed run left open is settled first (its
+    attempts stay in the history), then one full best-of-``MAX_ATTEMPTS``
+    cycle runs — same schedule, same finalize — into
+    ``<outbox>/<YYYY-MM-DD>/``, and the image's job row lands its terminal
+    state like the batch does.
+
+    ``outbox`` defaults to the config's outbox dir; tests pass one under
+    ``tmp_path``. Returns the per-image report (plus ``quarantine`` when it
+    needs a human); raises ``FileNotFoundError`` for a missing image."""
+    image = Path(image).expanduser()
+    if not image.exists():
+        raise FileNotFoundError(f"image not found: {image}")
+    if outbox is None:
+        outbox = load_config().outbox_dir
+    outbox = Path(outbox)
+    now = datetime.now()
+    day_dir = outbox / now.strftime("%Y-%m-%d")
+    day_dir.mkdir(parents=True, exist_ok=True)
+
+    job = JobStore(db_path=store.db_path)
+    try:
+        return _process_one_image(image, outbox, now, day_dir, store, job)
+    finally:
+        job.close()
+
+
+def quarantine_list(store: AttemptStore, outbox: str | Path | None = None) -> dict:
+    """P3.7: the operator's review queue — what a human still has to look at.
+
+    Every job row in a terminal state (``MANUAL_REVIEW`` with its review
+    note, ``ERRORED`` with its crash text, newest first) plus the quarantine
+    dir's contents. ``outbox`` defaults to the config's outbox dir; the
+    quarantine dir is ``<outbox>/quarantine/``."""
+    if outbox is None:
+        outbox = load_config().outbox_dir
+    quarantine = Path(outbox) / "quarantine"
+    files = sorted(p.name for p in quarantine.iterdir() if p.is_file()) if quarantine.is_dir() else []
+    with JobStore(db_path=store.db_path) as job:
+        jobs = [row for row in job.list() if row["state"] in TERMINAL_STATES]
+    return {
+        "quarantine_dir": str(quarantine),
+        "jobs": jobs,
+        "files": files,
     }
 
 

@@ -207,6 +207,48 @@ def process_inbox() -> dict:
     return report
 
 
+@mcp.tool
+def reprocess(image: str) -> dict:
+    """Re-run one image through a full extraction cycle (P3.7).
+
+    The image can be anywhere the batch left it: still in the inbox after an
+    ``ERRORED`` cycle, in ``<outbox>/quarantine/`` after a ``MANUAL_REVIEW``,
+    or a day-dir original. A cycle a crashed run left open is settled first
+    (its attempts stay in the history), then one full best-of-4 cycle runs
+    into ``outbox/<YYYY-MM-DD>/`` — same schedule, same finalize, same job
+    states as the batch.
+
+    Returns the per-image report (``cycle``, ``best``/``best_score``,
+    ``extraction_status``, paths, ``row_id``, ``chunks``; plus
+    ``quarantine`` when it still needs a human). Missing image or a
+    settleable-state problem: ``{"error": str}`` — the tool never raises."""
+    store = AttemptStore()
+    try:
+        return loop.reprocess(image, store)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        return {"error": str(exc)}
+    finally:
+        store.close()
+
+
+@mcp.tool
+def quarantine_list() -> dict:
+    """The operator's review queue (P3.7): what a human still has to look at.
+
+    Every job row in a terminal state — ``MANUAL_REVIEW`` with its review
+    note (``detail``), ``ERRORED`` with its crash text, newest first — plus
+    the contents of ``<outbox>/quarantine/``. Read-only; the quarantine dir
+    is included in the answer as ``quarantine_dir`` so the operator can
+    open the originals directly."""
+    store = AttemptStore()
+    try:
+        return loop.quarantine_list(store)
+    except Exception as exc:  # noqa: BLE001 — the tool's failure is a string, never an escape
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        store.close()
+
+
 # --- retrieval (P5) ----------------------------------------------------------
 #
 # Read-only tools. Their contract is deliberately narrow: they rank rows and

@@ -2,14 +2,16 @@
 
     rag-for-invoices chat "What did Nordwind charge in March?" [--session ID]
     rag-for-invoices process-inbox [--json]
+    rag-for-invoices reprocess <image> [--json]
+    rag-for-invoices quarantine-list [--json]
 
-Both commands resolve everything else (models, directories, cutoffs) from
-the environment and the project ``.env`` (see ``config.py``); the only
-command-line input is the question itself, or a report-format flag.
+All commands resolve the rest (models, directories, cutoffs) from the
+environment and the project ``.env`` (see ``config.py``).
 
-Exit codes: 0 = done; 1 = chat failure, a missing inbox, or image-level
-crashes reported by the batch (the report is still printed, so nothing is
-hidden); 2 = command-line usage error (argparse).
+Exit codes: 0 = done — including a batch with image-level crashes (the
+report is still printed, so nothing is hidden) and an empty review queue;
+1 = chat failure, a missing inbox, a missing reprocess target, or a
+reprocess cycle that errored; 2 = command-line usage error (argparse).
 """
 
 from __future__ import annotations
@@ -134,6 +136,92 @@ def _process_inbox(as_json: bool) -> int:
     return 0
 
 
+def _reprocess(image: str, as_json: bool) -> int:
+    from rag_for_invoices import config
+    from rag_for_invoices.ingestion import loop
+    from rag_for_invoices.ingestion.preprocessing.attempt_store import AttemptStore
+
+    cfg = config.load_config()
+    target = Path(image).expanduser()
+    if not target.exists():
+        print(f"image not found: {target}", file=sys.stderr)
+        return 1
+    # Lock only when we are about to write next to the inbox batch's input:
+    # a quarantined or day-dir original does not touch the inbox.
+    inside_inbox = target.resolve().is_relative_to(
+        Path(cfg.inbox_dir).expanduser().resolve()
+    )
+    store = AttemptStore()
+    try:
+        if inside_inbox:
+            with _inbox_lock(cfg.inbox_dir):
+                report = loop.reprocess(target, store)
+        else:
+            report = loop.reprocess(target, store)
+    except TimeoutError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: report, don't re-raise
+        print(f"reprocess failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+    print(json.dumps(report, indent=2) if as_json else _reprocess_text(report))
+    # A spent budget is data (quarantined, in the report); a crash or a
+    # failed cycle is something the caller must notice.
+    if report.get("extraction_status") == "ERROR":
+        return 1
+    return 0
+
+
+def _reprocess_text(report: dict) -> str:
+    best = report.get("best") or {}
+    lines = [
+        f"reprocessed {report.get('original_path', report.get('image', '?'))}",
+        f"  cycle:    {report.get('cycle')}",
+        f"  best:     attempt {best.get('attempt')}  score {best.get('score')}  "
+        f"outcome {best.get('outcome')}",
+        f"  status:   {report.get('extraction_status')}",
+        f"  row_id:   {report.get('row_id')}",
+        f"  chunks:   {report.get('chunks')}",
+    ]
+    if report.get("quarantine"):
+        lines.append(f"  quarantined: {report['quarantine']}")
+    return "\n".join(lines)
+
+
+def _quarantine_list(as_json: bool) -> int:
+    from rag_for_invoices import config
+    from rag_for_invoices.ingestion import loop
+    from rag_for_invoices.ingestion.preprocessing.attempt_store import AttemptStore
+
+    cfg = config.load_config()
+    store = AttemptStore()
+    try:
+        queue = loop.quarantine_list(store, cfg.outbox_dir)
+    finally:
+        store.close()
+
+    if as_json:
+        print(json.dumps(queue, indent=2))
+        return 0
+    jobs = queue.get("jobs", [])
+    files = queue.get("files", [])
+    if not jobs and not files:
+        print("review queue is empty — nothing needs a human.")
+        return 0
+    print(f"review queue ({len(jobs)} job row(s), {len(files)} quarantined file(s)):")
+    for job in jobs:
+        print(f"  {job['state']:<14} {job['image']}  (updated {job['updated_at']})")
+        if job.get("detail"):
+            print(f"      note: {job['detail']}")
+    for name in files:
+        print(f"  quarantined  {name}")
+    print(f"  quarantine dir: {queue['quarantine_dir']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rag-for-invoices",
@@ -163,7 +251,36 @@ def main(argv: list[str] | None = None) -> int:
         help="print the raw JSON batch report (for scripts and the E2E transcript)",
     )
 
+    reprocess = sub.add_parser(
+        "reprocess",
+        help="re-run one image through a full extraction cycle "
+        "(inbox error, quarantined original, or day-dir original)",
+    )
+    reprocess.add_argument(
+        "image",
+        help="path to the image to reprocess",
+    )
+    reprocess.add_argument(
+        "--json",
+        action="store_true",
+        help="print the raw JSON report (for scripts and the E2E transcript)",
+    )
+
+    queue = sub.add_parser(
+        "quarantine-list",
+        help="list the review queue: terminal job rows + quarantined originals",
+    )
+    queue.add_argument(
+        "--json",
+        action="store_true",
+        help="print the raw JSON queue (for scripts and the E2E transcript)",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "chat":
         return _chat(args.question, args.session)
-    return _process_inbox(args.json)
+    if args.command == "process-inbox":
+        return _process_inbox(args.json)
+    if args.command == "reprocess":
+        return _reprocess(args.image, args.json)
+    return _quarantine_list(args.json)
