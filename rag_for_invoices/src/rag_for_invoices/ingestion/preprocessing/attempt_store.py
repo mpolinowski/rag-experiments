@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 
@@ -267,3 +267,20 @@ class AttemptStore:
             "enhanced_image_bytes": len(row["enhanced_image"]) if row["enhanced_image"] else 0,
             "created_at": row["created_at"],
         }
+
+    def prune_before(self, cutoff: date) -> int:
+        """Retention (P4.2): delete attempt rows strictly older than
+        ``cutoff``; returns how many went.
+
+        Rows *on* the cutoff day are kept: retention is a horizon, and
+        ``created_at`` (ISO text, UTC) compares lexicographically, so
+        ``created_at < 'YYYY-MM-DD'`` drops exactly the older days. The
+        finalize update (``best`` marker) is the only other writer of these
+        rows; pruning after finalize is the expected order, but the delete
+        would be harmless either way."""
+        cur = self._conn.execute(
+            "DELETE FROM preprocessing_attempts WHERE created_at < ?",
+            (cutoff.isoformat(),),
+        )
+        self._conn.commit()
+        return cur.rowcount

@@ -153,6 +153,11 @@ class Config:
     # tokens with a ``veto`` event stopping the stream.
     chat_stream_buffered: bool     # CHAT_STREAM_BUFFERED
 
+    # retention (P4.2): horizon for the prune job — attempts rows older than
+    # today minus this many days are pruned, and outbox day-dirs older than
+    # the cutoff move to outbox/archive/. 0 = pruning explicitly disabled.
+    retention_days: int            # RETENTION_DAYS (default 90)
+
 
 def load_config() -> Config:
     """Read config from the environment. Call at runtime, not import time,
@@ -196,6 +201,7 @@ def load_config() -> Config:
         chat_api_token=_optional("CHAT_API_TOKEN"),
         chat_rate_limit_per_min=_env_int_opt("CHAT_RATE_LIMIT_PER_MIN", 30),
         chat_stream_buffered=_env_bool("CHAT_STREAM_BUFFERED", False),
+        retention_days=_env_int_opt("RETENTION_DAYS", 90),
     )
 
 

@@ -149,6 +149,8 @@ def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
         chat_api_token=None,
         chat_rate_limit_per_min=30,
         chat_stream_buffered=False,
+        # P4.2 retention knob at its production default — same rule as above.
+        retention_days=90,
     )
 
 

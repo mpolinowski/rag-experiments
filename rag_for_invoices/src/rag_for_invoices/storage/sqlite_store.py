@@ -493,6 +493,37 @@ class InvoiceStore:
         r = cur.fetchone()
         return dict(r) if r else None
 
+    def find_by_invoice_number(self, invoice_number: str) -> dict | None:
+        """Row whose ``invoice_number`` equals the value exactly, or None.
+
+        The erasure entry point: an invoice number must resolve to exactly
+        one row (the identity index guarantees that), never a prefix match —
+        erasing the wrong invoice is a compliance failure, not a near-miss."""
+        cur = self._conn.execute(
+            "SELECT * FROM invoices WHERE invoice_number = ? ORDER BY id LIMIT 1",
+            (invoice_number,),
+        )
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+    def find_by_path(self, path: str) -> dict | None:
+        """Row whose tracking book points at ``path`` (exact match on
+        ``original_path`` / ``processed_path`` / ``markdown_path``), or None.
+
+        The row's own ``image_path`` is the *source* location (pre-move), so
+        a file that now sits in the outbox can only be found through these
+        columns — they are the only record of where produced files live."""
+        cur = self._conn.execute(
+            """
+            SELECT * FROM invoices
+            WHERE original_path = ? OR processed_path = ? OR markdown_path = ?
+            ORDER BY id LIMIT 1
+            """,
+            (str(path), str(path), str(path)),
+        )
+        r = cur.fetchone()
+        return dict(r) if r else None
+
     def all_rows(self):
         """``(id, clean_text)`` for the BM25 corpus — rows that have text."""
         cur = self._conn.execute(

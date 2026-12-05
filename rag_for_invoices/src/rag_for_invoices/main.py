@@ -4,14 +4,18 @@
     rag-for-invoices process-inbox [--json]
     rag-for-invoices reprocess <image> [--json]
     rag-for-invoices quarantine-list [--json]
+    rag-for-invoices erase <invoice_number | image_hash> [--json]
+    rag-for-invoices prune [--json]
 
 All commands resolve the rest (models, directories, cutoffs) from the
 environment and the project ``.env`` (see ``config.py``).
 
 Exit codes: 0 = done — including a batch with image-level crashes (the
 report is still printed, so nothing is hidden) and an empty review queue;
-1 = chat failure, a missing inbox, a missing reprocess target, or a
-reprocess cycle that errored; 2 = command-line usage error (argparse).
+1 = chat failure, a missing inbox, a missing reprocess target, a
+reprocess cycle that errored, an erase target that matched nothing, or a
+failed prune run; 2 = command-line usage error (argparse, or a blank
+erase target).
 """
 
 from __future__ import annotations
@@ -191,6 +195,117 @@ def _reprocess_text(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _erase(target: str, as_json: bool) -> int:
+    from rag_for_invoices import config
+    from rag_for_invoices import retention
+    from rag_for_invoices.ingestion import loop
+
+    target = target.strip()
+    if not target:
+        print(
+            "erase target is blank — pass an invoice number or a 64-char sha256",
+            file=sys.stderr,
+        )
+        return 2
+
+    cfg = config.load_config()
+    # Factory stores, never hand-constructed: the loop's factories are the
+    # seam the suite swaps for offline instances, and they hand back
+    # per-call temporaries — closing them here would close a store the
+    # harness still owns.
+    db = loop._sqlite_store()
+    chroma = loop._chroma_store()
+    try:
+        result = retention.erase_target(target, db, chroma, cfg.outbox_dir)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: report, don't re-raise
+        print(f"erase failed: {exc}", file=sys.stderr)
+        return 1
+    retention.log_erasure(result)  # the erasure itself is the audit line
+
+    payload = {
+        "target": result.target,
+        "target_kind": result.target_kind,
+        "row_id": result.row_id,
+        "invoice_number": result.invoice_number,
+        "row_deleted": result.row_deleted,
+        "chunks_deleted": result.chunks_deleted,
+        "files_removed": [str(p) for p in result.files_removed],
+        "found": result.found,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    elif result.found:
+        print(f"erased {result.target} ({result.target_kind})")
+        print(
+            f"  row:    {result.row_id}  invoice={result.invoice_number or '-'}  "
+            f"deleted={result.row_deleted}"
+        )
+        print(f"  chunks: {result.chunks_deleted}")
+        for p in result.files_removed:
+            print(f"  file:   {p}")
+    else:
+        print(f"no invoice or file matched {target!r} — nothing erased", file=sys.stderr)
+    return 0 if result.found else 1
+
+
+def _prune(as_json: bool) -> int:
+    from rag_for_invoices import config
+    from rag_for_invoices import retention
+    from rag_for_invoices.ingestion.preprocessing.attempt_store import AttemptStore
+
+    cfg = config.load_config()
+    days = cfg.retention_days
+    if days <= 0:
+        # Explicit opt-out (RETENTION_DAYS=0): a no-op that still reports
+        # itself, so an operator can tell "disabled" from "ran and found
+        # nothing".
+        payload = {
+            "disabled": True,
+            "retention_days": days,
+            "attempts_pruned": 0,
+            "archived_files": 0,
+        }
+        print(json.dumps(payload, indent=2) if as_json else "retention disabled (RETENTION_DAYS=0) — nothing pruned")
+        return 0
+
+    cutoff = retention.retention_cutoff(days)
+    # This one is genuinely ours: built here, closed here.
+    store = AttemptStore()
+    try:
+        attempts_pruned = store.prune_before(cutoff)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: report, don't re-raise
+        print(f"prune failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+    try:
+        archived = retention.archive_old_outbox(cfg.outbox_dir, cutoff)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        # The attempts were already pruned — the audit line must reflect
+        # what actually happened, not pretend the run never ran.
+        retention.log_prune(cutoff, days, attempts_pruned, 0)
+        print(f"prune failed during archive: {exc}", file=sys.stderr)
+        return 1
+    retention.log_prune(cutoff, days, attempts_pruned, len(archived))
+
+    payload = {
+        "cutoff": cutoff.isoformat(),
+        "retention_days": days,
+        "attempts_pruned": attempts_pruned,
+        "archived_files": len(archived),
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"retention run: cutoff {cutoff} (keeping the cutoff day and newer)")
+        print(f"  attempts pruned: {attempts_pruned}")
+        print(f"  outbox archived: {len(archived)} file(s) -> outbox/archive/")
+        for p in archived:
+            print(f"    - {p}")
+    return 0
+
+
 def _quarantine_list(as_json: bool) -> int:
     from rag_for_invoices import config
     from rag_for_invoices.ingestion import loop
@@ -266,6 +381,33 @@ def main(argv: list[str] | None = None) -> int:
         help="print the raw JSON report (for scripts and the E2E transcript)",
     )
 
+    erase = sub.add_parser(
+        "erase",
+        help="erase one invoice everywhere: the row, its chunks, and every "
+        "file we produced for it (the erasure is logged)",
+    )
+    erase.add_argument(
+        "target",
+        help="the invoice number (e.g. INV-2026-0576) or the 64-char sha256 "
+        "of the source image",
+    )
+    erase.add_argument(
+        "--json",
+        action="store_true",
+        help="print the raw JSON result (for scripts and the E2E transcript)",
+    )
+
+    prune = sub.add_parser(
+        "prune",
+        help="retention job: prune attempts older than RETENTION_DAYS and "
+        "move old outbox day-dirs to outbox/archive/",
+    )
+    prune.add_argument(
+        "--json",
+        action="store_true",
+        help="print the raw JSON report (for scripts and the E2E transcript)",
+    )
+
     queue = sub.add_parser(
         "quarantine-list",
         help="list the review queue: terminal job rows + quarantined originals",
@@ -283,4 +425,8 @@ def main(argv: list[str] | None = None) -> int:
         return _process_inbox(args.json)
     if args.command == "reprocess":
         return _reprocess(args.image, args.json)
+    if args.command == "erase":
+        return _erase(args.target, args.json)
+    if args.command == "prune":
+        return _prune(args.json)
     return _quarantine_list(args.json)
