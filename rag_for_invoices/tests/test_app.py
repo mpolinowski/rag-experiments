@@ -7,6 +7,8 @@ window) — with a scripted `chat_fn` and a fake Ollama probe. No Ollama,
 no real chat agent, no network.
 """
 
+import statistics
+import threading
 import time
 from dataclasses import replace
 
@@ -328,6 +330,47 @@ def test_ttl_expired_session_stops_remembering():
     assert mem.delete("sid") is False, "expired session is already gone"
 
 
+def test_ttl_expiry_releases_the_entry_not_just_hides_it():
+    """Gate P3: an idle session after TTL no longer responds AND its memory
+    is released — proven, not assumed. The entry must be *evicted from the
+    store*, not merely unreturned by `history()` (a dict that keeps growing
+    with dead sessions is a slow leak, not retention)."""
+    mem = app_module.SessionMemory(ttl_s=0.2, window=10)
+    mem.record_turn("sid", "q", "a")
+    assert "sid" in mem._turns
+
+    time.sleep(0.3)
+
+    assert mem.history("sid") == []
+    assert "sid" not in mem._turns, "expired turn list must be evicted"
+    assert "sid" not in mem._last_active, "expiry timestamp must be evicted"
+
+
+def test_ttl_expiry_releases_memory_end_to_end_through_the_app():
+    """Same guarantee at the app seam: after the TTL the session's turns are
+    gone from `state.sessions`, so a same-id chat is a fresh session."""
+    seen = []
+    api = app_module.create_app(
+        cfg=_cfg(session_ttl_s=0.2),
+        chat_fn=_make_chat_fn([StreamEvent(kind="done", text="")], seen),
+        ollama_up=lambda cfg: True,
+    )
+    client = TestClient(api)
+
+    assert client.post("/chat", json={"question": "hi", "session_id": "t1"}).status_code == 200
+    time.sleep(0.3)
+
+    r = client.post("/chat", json={"question": "again", "session_id": "t1"})
+    assert r.status_code == 200
+    # Fresh start: no fold in the input…
+    assert seen[1][0] == "again"
+    # …and the store itself holds ONLY the fresh turn — the expired entry
+    # was evicted, not merely unreturned.
+    assert api.state.sessions._turns.get("t1") == [
+        {"question": "again", "answer": ""}
+    ]
+
+
 def test_delete_closes_a_session_and_404s_when_gone():
     seen = []
     api = app_module.create_app(
@@ -410,6 +453,66 @@ def test_stream_without_terminal_event_still_closes_with_one_veto():
     assert "event: done" not in r.text
 
 
+def test_mid_stream_failure_leaves_the_session_resumable():
+    """Gate P3: kill Ollama mid-stream → clean veto, stream closes, and the
+    state is RESUMABLE — the same session_id answers normally on the next
+    turn, and the failed turn left no memory behind (a half-answer must not
+    poison the fold)."""
+    seen = []
+    broken_once = {"done": False}
+
+    def chat_fn(question, session_id):
+        seen.append((question, session_id))
+        if session_id == "resume" and not broken_once["done"]:
+            broken_once["done"] = True
+            yield StreamEvent(kind="token", text="half ")
+            raise RuntimeError("ollama connection reset mid-stream")
+        yield StreamEvent(kind="token", text="back ")
+        yield StreamEvent(kind="token", text="online")
+        yield StreamEvent(kind="done", text="")
+
+    api = app_module.create_app(
+        cfg=_cfg(),
+        chat_fn=chat_fn,
+        ollama_up=lambda cfg: True,
+    )
+    client = TestClient(api)
+
+    # Turn 1 dies mid-stream: token delivered, then the fixed veto, closed.
+    r1 = client.post(
+        "/chat", json={"question": "total for INV-1?", "session_id": "resume"}
+    )
+    assert r1.status_code == 200
+    assert "half " in r1.text, "tokens that crossed the socket are delivered"
+    assert "event: veto" in r1.text
+    assert "event: done" not in r1.text
+    assert "ollama connection reset" not in r1.text, (
+        "the exception detail must never cross the wire"
+    )
+
+    # Turn 2 on the SAME session: clean answer, no veto, stream closed.
+    r2 = client.post(
+        "/chat", json={"question": "and its due date?", "session_id": "resume"}
+    )
+    assert r2.status_code == 200
+    assert "event: done" in r2.text
+    assert "event: veto" not in r2.text
+    # The full answer crossed the socket (each token its own SSE frame).
+    frames = r2.text.split("\n\n")
+    answer = "".join(
+        line[len("data: "):]
+        for frame in frames
+        for line in frame.splitlines()
+        if line.startswith("data: ")
+    )
+    assert answer == "back online"
+
+    # The failed turn was never recorded: the fold carries no half-answer.
+    assert seen[1][0] == "and its due date?", (
+        "the failed turn must leave no memory; no fold in turn 2"
+    )
+
+
 # --- MCP coexists in-process -------------------------------------------------------
 
 
@@ -428,3 +531,123 @@ def test_mcp_route_does_not_404_beside_the_explicit_routes():
     )
     # and the explicit routes still win over the subapp:
     assert client.get("/healthz").json() == {"status": "ok"}
+
+
+# --- Gate P3: 20 concurrent streaming sessions -----------------------------------
+
+
+def test_twenty_concurrent_streaming_sessions_five_turns_no_wedge_slo_met():
+    """Gate P3 clause 1: 20 concurrent *streaming* multi-turn sessions
+    (≥5 turns each) → p95 turn latency within SLO, zero wedge, zero
+    corruption.
+
+    Offline: a scripted `chat_fn` standing in for the model, driven by real
+    concurrent threads (one client per thread, all hitting the SAME app
+    instance — the production shape, one node, one writer). Wedge = a
+    request that does not terminate (each request carries its own 15 s
+    timeout so a hung socket fails the test instead of hanging the suite).
+    Corruption = a turn arriving out of order, a stream without exactly one
+    terminal event, or a follow-up that lost its session history."""
+    seen_lock = threading.Lock()
+    lat_lock = threading.Lock()
+    fail_lock = threading.Lock()
+    seen: list[tuple[str, str]] = []
+    latencies: list[float] = []
+    failures: list[str] = []
+    n_sessions = 20
+    n_turns = 5
+    barrier = threading.Barrier(n_sessions)
+
+    events = (
+        StreamEvent(kind="phase", text="retrieving"),
+        StreamEvent(kind="token", text="ok "),
+        StreamEvent(kind="token", text="here"),
+        StreamEvent(kind="done", text=""),
+    )
+
+    def chat_fn(question, session_id):
+        # Simulated model latency: a little work per turn, per token.
+        time.sleep(0.004)
+        with seen_lock:
+            seen.append((session_id, question))
+        for ev in events:
+            time.sleep(0.001)
+            yield ev
+
+    # Rate limit OFF here on purpose: this test hammers CONCURRENCY, not
+    # throttling (the limit is pinned in its own tests). All 20 sessions
+    # share one client IP, so an ambient CHAT_RATE_LIMIT_PER_MIN would 429
+    # the burst and muddy the point.
+    cfg = _cfg(chat_time_budget_s=30.0, chat_rate_limit_per_min=0)
+    api = app_module.create_app(
+        cfg=cfg, chat_fn=chat_fn, ollama_up=lambda c: True
+    )
+
+    def worker(i):
+        sid = f"hammer-{i}"
+        client = TestClient(api)
+        for t in range(n_turns):
+            q = f"turn {t} for {sid}"
+            try:
+                barrier.wait(timeout=15)  # fire all 20 sessions together
+                start = time.monotonic()
+                r = client.post(
+                    "/chat",
+                    json={"question": q, "session_id": sid},
+                    timeout=15.0,  # a wedged socket must FAIL, not hang
+                )
+                with lat_lock:
+                    latencies.append(time.monotonic() - start)
+                if r.status_code != 200:
+                    raise AssertionError(f"{sid} turn {t}: HTTP {r.status_code}")
+                body = r.text
+                if "event: done" not in body:
+                    raise AssertionError(f"{sid} turn {t}: no done — {body!r}")
+                if "event: veto" in body:
+                    raise AssertionError(f"{sid} turn {t}: unexpected veto")
+            except Exception as error:  # noqa: BLE001 — collected, re-raised in one
+                with fail_lock:
+                    failures.append(f"{sid} turn {t}: {error!r}")
+
+    threads = [
+        threading.Thread(target=worker, args=(i,), daemon=True)
+        for i in range(n_sessions)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=60)
+    assert all(not th.is_alive() for th in threads), "a worker thread wedged"
+    assert not failures, "wedge/corruption in concurrent sessions: %s" % failures[:3]
+
+    # --- zero wedge: every turn of every session completed ----------------
+    assert len(latencies) == n_sessions * n_turns
+
+    # --- p95 turn latency within the SLO (CHAT_TIME_BUDGET_S) --------------
+    p95 = statistics.quantiles(latencies, n=100)[94]
+    assert p95 < cfg.chat_time_budget_s, (
+        f"p95 turn latency {p95:.3f}s breaches the "
+        f"{cfg.chat_time_budget_s}s SLO under 20 concurrent sessions"
+    )
+
+    # --- zero corruption: per-session order intact under concurrency ------
+    per_session: dict[str, list[str]] = {}
+    for sid, question in seen:
+        per_session.setdefault(sid, []).append(question)
+    for i in range(n_sessions):
+        sid = f"hammer-{i}"
+        assert len(per_session.get(sid, [])) == n_turns, (
+            f"{sid}: lost turns under concurrency"
+        )
+        # Turn 0 was a fresh session: raw question, no fold.
+        assert per_session[sid][0] == f"turn 0 for {sid}"
+        # Later turns carry the fenced fold, and the CURRENT question is
+        # always appended LAST — follow-ups were answered from history.
+        for t in range(1, n_turns):
+            q = per_session[sid][t]
+            assert "Conversation so far" in q
+            assert q.endswith(f"Current question: turn {t} for {sid}")
+        # History survived the storm: turn 3's fold still carries turn 0.
+        assert "Q: turn 0 for " + sid in per_session[sid][3], (
+            f"{sid}: turn 0 lost from the fold by turn 3"
+        )
