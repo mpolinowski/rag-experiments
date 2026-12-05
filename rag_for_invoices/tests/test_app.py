@@ -7,10 +7,14 @@ window) — with a scripted `chat_fn` and a fake Ollama probe. No Ollama,
 no real chat agent, no network.
 """
 
+import json
+import logging
 import statistics
 import threading
 import time
 from dataclasses import replace
+
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -101,7 +105,9 @@ def test_sse_framing_one_data_line_per_physical_line_and_bare_data_for_done():
 # --- liveness probe (public, dep-free) --------------------------------------------
 
 
-def test_healthz_is_public_and_reports_ok_even_when_ollama_is_down():
+def test_healthz_is_public_and_reports_ok_even_when_ollama_is_down(event_log):
+    # P4.1: the body is now dependency-aware, but HTTP 200 still means
+    # "the process is up" — a down Ollama is REPORTED in the body, not a 500.
     api = app_module.create_app(
         cfg=_cfg(chat_api_token="sekrit"),
         chat_fn=_make_chat_fn([], []),
@@ -109,7 +115,218 @@ def test_healthz_is_public_and_reports_ok_even_when_ollama_is_down():
     )
     r = TestClient(api).get("/healthz")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok"}
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["ollama"] == "down"
+
+
+def test_healthz_reports_seeded_store_counts_through_the_loop_factories(
+    storage, event_log
+):
+    # Same store the pipeline writes through — seeded via the autouse
+    # `storage` harness (tmp_path), healthz must see the same numbers.
+    store = storage.sqlite()
+    res = store.upsert_invoice_by_identity(
+        {"invoice_number": "INV-2026-0576", "total": 123.45, "line_items": []},
+        "fixtures/seed.jpg",
+    )
+    store.set_clean_text(res.row_id, "ACME CORP INVOICE INV-2026-0576 total 123.45")
+    storage.chroma().add_chunks(
+        res.row_id, "ACME CORP INVOICE INV-2026-0576 total 123.45"
+    )
+
+    api = app_module.create_app(
+        cfg=_cfg(), chat_fn=_make_chat_fn([], []), ollama_up=lambda cfg: True
+    )
+    body = TestClient(api).get("/healthz").json()
+    assert body["invoices"] == 1
+    assert body["chunks"] == storage.chroma().collection_count() >= 1
+    assert body["bm25_circuit"] == {"open_events": 0, "state": "closed"}
+
+
+def test_healthz_reports_broken_store_as_error_not_500(storage, event_log, monkeypatch):
+    # A readiness probe whose job is to SURFACE which dependency broke must
+    # not 500 on that dependency: the broken store is reported, the healthy
+    # one is still counted.
+    from rag_for_invoices.ingestion import loop
+
+    def broken():
+        raise RuntimeError("sqlite disk on fire")
+
+    monkeypatch.setattr(loop, "_sqlite_store", broken)
+    api = app_module.create_app(
+        cfg=_cfg(), chat_fn=_make_chat_fn([], []), ollama_up=lambda cfg: True
+    )
+    r = TestClient(api).get("/healthz")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["invoices"] == "error: RuntimeError"
+    assert body["chunks"] == 0  # the healthy store is still reported
+    assert body["ollama"] == "up"
+
+
+def test_healthz_counts_bm25_circuit_open_events_from_the_event_file(event_log):
+    # Circuit state is per-QUERY and lives in the event spine (file-based,
+    # survives restarts) — healthz counts the open lines, not memory.
+    from rag_for_invoices import observability
+
+    observability.record_event("bm25_circuit_open", name="bm25_search", reason="zero_hits")
+    observability.record_event("retrieval_confidence", name="bm25_search")  # unrelated
+    observability.record_event(
+        "bm25_circuit_open", name="bm25_search", reason="under_cutoff"
+    )
+
+    api = app_module.create_app(
+        cfg=_cfg(), chat_fn=_make_chat_fn([], []), ollama_up=lambda cfg: True
+    )
+    body = TestClient(api).get("/healthz").json()
+    assert body["bm25_circuit"] == {"open_events": 2, "state": "open"}
+
+
+def test_healthz_supports_async_and_raising_ollama_probes(event_log):
+    async def up(cfg):
+        return True
+
+    async_api = app_module.create_app(
+        cfg=_cfg(), chat_fn=_make_chat_fn([], []), ollama_up=up
+    )
+    assert TestClient(async_api).get("/healthz").json()["ollama"] == "up"
+
+    def down(cfg):
+        raise RuntimeError("connection refused")
+
+    down_api = app_module.create_app(
+        cfg=_cfg(), chat_fn=_make_chat_fn([], []), ollama_up=down
+    )
+    assert TestClient(down_api).get("/healthz").json()["ollama"] == "down"
+
+
+# --- P4.1 structured logging ------------------------------------------------------
+
+
+@pytest.fixture
+def json_logging(tmp_path):
+    """Install the app's JSON handler for one test (writing to a real file),
+    then remove it again.
+
+    The suite's TestClient never runs the app lifespan (no `with TestClient`),
+    so this is the seam that exercises the real formatter end-to-end without
+    leaving a handler behind for the rest of the suite.
+
+    A real file, NOT capsys: pytest swaps its per-phase capture buffers
+    between fixture setup and the test body, which closes the stream object
+    the handler grabbed at setup time ("I/O operation on closed file").
+    A plain file sidesteps that and pins the same production path."""
+    buf = tmp_path / "app.json.log"
+    stream = buf.open("w")
+    app_module.configure_json_logging(stream=stream)
+    yield buf
+    for h in [
+        h for h in logging.getLogger().handlers if getattr(h, "_rfinv_json", False)
+    ]:
+        logging.getLogger().removeHandler(h)
+    stream.close()
+
+
+def _json_lines(path) -> list[dict]:
+    out = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def test_json_formatter_shape_and_dash_default_session_id():
+    rec = logging.LogRecord("some.logger", logging.INFO, "f", 1, "hello", None, None)
+    payload = json.loads(app_module._JsonFormatter().format(rec))
+    assert set(payload) == {"ts", "level", "logger", "session_id", "msg"}
+    assert payload["session_id"] == "-"  # no request context → the marker
+    assert payload["msg"] == "hello"
+    assert payload["level"] == "INFO"
+
+
+def test_json_formatter_carries_session_id_when_stamped_and_includes_exceptions():
+    tok = app_module._session_id_ctx.set("session_abc")
+    try:
+        fmt = app_module._JsonFormatter()
+        rec = logging.LogRecord("chat", logging.INFO, "f", 1, "tick", None, None)
+        assert json.loads(fmt.format(rec))["session_id"] == "session_abc"
+
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            import sys
+
+            rec_exc = logging.LogRecord(
+                "chat", logging.ERROR, "f", 1, "failed", None, sys.exc_info()
+            )
+        payload = json.loads(fmt.format(rec_exc))
+        assert "exception" in payload
+        assert "ValueError: boom" in payload["exception"]
+    finally:
+        app_module._session_id_ctx.reset(tok)
+
+
+def test_configure_json_logging_is_idempotent(json_logging):
+    app_module.configure_json_logging()
+    root = logging.getLogger()
+    assert sum(1 for h in root.handlers if getattr(h, "_rfinv_json", False)) == 1
+
+
+def test_worker_thread_log_lines_carry_the_request_session_id(json_logging):
+    # The load-bearing one: chat_fn generators run in the worker thread, and
+    # a mid-stream failure is exactly the line ops needs to attribute to a
+    # session. Plain Threads don't inherit ContextVars — the app copies the
+    # request context in; this pins that the copy actually arrives.
+    log = logging.getLogger("test.worker")
+    log.setLevel(logging.INFO)  # not under rag_for_invoices — the app doesn't raise foreign loggers
+
+    def chat_fn(question, session_id):
+        log.info("mid-stream tick")
+        yield StreamEvent(kind="done", text="")
+
+    api = app_module.create_app(
+        cfg=_cfg(), chat_fn=chat_fn, ollama_up=lambda cfg: True
+    )
+    r = TestClient(api).post("/chat", json={"question": "hi"})
+    assert r.status_code == 200
+
+    session_id = r.headers["x-session-id"]
+    ticks = [
+        p
+        for p in _json_lines(json_logging)
+        if p.get("msg") == "mid-stream tick" and p.get("logger") == "test.worker"
+    ]
+    assert ticks, "the worker-thread log line must be captured"
+    assert ticks[0]["session_id"] == session_id
+
+
+def test_worker_thread_failure_log_carries_the_session_id(json_logging):
+    # _make_broken_chat_fn raises mid-stream → the app logs
+    # "chat pump failed in worker thread" from the worker. That line is the
+    # one the on-call greps for by session id — it must have one.
+    seen = []
+    api = app_module.create_app(
+        cfg=_cfg(),
+        chat_fn=_make_broken_chat_fn(seen),
+        ollama_up=lambda cfg: True,
+    )
+    r = TestClient(api).post("/chat", json={"question": "hi"})
+    assert r.status_code == 200
+    assert "event: veto" in r.text  # the failure surfaced as the fixed veto
+
+    session_id = r.headers["x-session-id"]
+    failures = [
+        p
+        for p in _json_lines(json_logging)
+        if p.get("msg") == "chat pump failed in worker thread"
+    ]
+    assert failures, "the worker failure log line must be captured"
+    assert failures[0]["session_id"] == session_id
 
 
 # --- auth -----------------------------------------------------------------------
@@ -530,7 +747,7 @@ def test_mcp_route_does_not_404_beside_the_explicit_routes():
         "the MCP subapp must be mounted (405 expected on GET, not 404)"
     )
     # and the explicit routes still win over the subapp:
-    assert client.get("/healthz").json() == {"status": "ok"}
+    assert client.get("/healthz").json()["status"] == "ok"
 
 
 # --- Gate P3: 20 concurrent streaming sessions -----------------------------------

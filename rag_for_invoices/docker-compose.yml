@@ -1,0 +1,165 @@
+# rag-for-invoices — app + Ollama + optional Langfuse, one volume for data.
+#
+#   docker compose up app              # app + Ollama
+#   docker compose --profile langfuse up   # adds the full Langfuse v4 stack
+#   docker compose run --rm ingest    # one-shot batch ingestion, same stores
+#
+# Everything the app needs is configured through the documented env contract
+# (.env.example); this file just wires the network and the shared volume.
+
+services:
+  app:
+    build: .
+    image: rag-for-invoices:local
+    ports:
+      - "8000:8000"
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      DATA_DIR: /data
+      # The event spine's default path lives inside the image layer and would
+      # evaporate with the container; pin it to the shared volume instead.
+      RAG_EVENT_LOG: /data/events.jsonl
+      # Default off; flip when a Langfuse instance exists:
+      LANGFUSE_ENABLED: "false"
+      LANGFUSE_BASE_URL: http://langfuse-web:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    volumes:
+      - rfinv-data:/data
+    # python:slim ships no curl; use the interpreter already in the image.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 8s
+      retries: 5
+
+  # One-shot batch ingestion: processes whatever is in the shared inbox,
+  # then exits. Reuses the exact same stores as the app via the shared
+  # volume — the documented "re-ingest on model/prompt change" path.
+  ingest:
+    image: rag-for-invoices:local
+    entrypoint: ["rag-for-invoices", "process-inbox"]
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      DATA_DIR: /data
+      RAG_EVENT_LOG: /data/events.jsonl
+    depends_on:
+      ollama:
+        condition: service_healthy
+    volumes:
+      - rfinv-data:/data
+    profiles: ["tooling"]
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - rfinv-models:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # ---- Optional: self-hosted Langfuse v4 (the upstream 7-service shape,     #
+  # ---- condensed to the services it actually needs). Only starts with      #
+  # ---- --profile langfuse. The app keeps working without it: empty keys   #
+  # ---- disable tracing and evaluation falls back to bundled prompts.       #
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:4
+    profiles: ["langfuse"]
+    ports:
+      - "3000:3000"
+    depends_on: &langfuse-deps
+      postgres: { condition: service_healthy }
+      minio: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+    environment: &langfuse-env
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:3000}
+      DATABASE_URL: postgresql://langfuse:${LANGFUSE_PG_PASSWORD:-langfuse}@postgres:5432/postgres
+      TELEMETRY_ENABLED: "false"
+      S3_MEDIA_UPLOAD_BUCKET: langfuse
+      S3_MEDIA_UPLOAD_ENDPOINT: minio:9000
+      S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_ACCESS_KEY_ID:-minio}
+      S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_SECRET_ACCESS_KEY:-minio123}
+      S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_REGION:-us-east-1}
+      S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_ACCESS_KEY_ID:-minio}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_SECRET_ACCESS_KEY:-minio123}
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_REGION:-us-east-1}
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      CLICKHOUSE_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CH_PASSWORD:-langfuse}
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9440
+      LANGFUSE_USE_AWS_CLOUDWATCH: "false"
+      LANGFUSE_INIT_SALT: ${LANGFUSE_INIT_SALT:-rfinv-local-dev-salt}
+      SALT: ${SALT:-rfinv-local-dev-salt}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
+    profiles: ["langfuse"]
+    depends_on: *langfuse-deps
+    environment: *langfuse-env
+
+  postgres:
+    image: postgres:16
+    profiles: ["langfuse"]
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_PG_PASSWORD:-langfuse}
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    profiles: ["langfuse"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${LANGFUSE_S3_ACCESS_KEY_ID:-minio}
+      MINIO_ROOT_PASSWORD: ${LANGFUSE_S3_SECRET_ACCESS_KEY:-minio123}
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    profiles: ["langfuse"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3
+    profiles: ["langfuse"]
+    environment:
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CH_PASSWORD:-langfuse}
+      CLICKHOUSE_DB: default
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse client --query 'SELECT 1' 2>/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+volumes:
+  rfinv-data:
+  rfinv-models:

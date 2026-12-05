@@ -21,22 +21,78 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import secrets
 import threading
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from contextvars import ContextVar, copy_context
+from typing import IO
 
 import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from rag_for_invoices import agent, guardrails, server, ui
+from rag_for_invoices import agent, guardrails, observability, server, ui
 from rag_for_invoices.agent import StreamEvent
 from rag_for_invoices.config import Config, load_config
+from rag_for_invoices.ingestion import loop
 
 logger = logging.getLogger(__name__)
+
+# P4.1 structured logging: the active session's id, stamped onto every log
+# line by _JsonFormatter. Set once per request (task-scoped — asyncio copies
+# the context per request task, so a value set here never bleeds into another
+# request). "-" is the "no session yet" marker (auth / probe / import logs).
+_session_id_ctx: ContextVar[str] = ContextVar("rfinv_session_id", default="-")
+
+
+class _JsonFormatter(logging.Formatter):
+    """One JSON object per line, ``session_id`` ALWAYS present (real id or "-").
+
+    JSON is the ops contract (grep-able, machine-parseable, one-line events);
+    ``msg`` stays a human string so the lines are still readable by hand."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(record.created)),
+            "level": record.levelname,
+            "logger": record.name,
+            "session_id": _session_id_ctx.get(),
+            "msg": record.getMessage(),
+        }
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload)
+
+
+def configure_json_logging(
+    level: int | None = None, stream: IO[str] | None = None
+) -> None:
+    """Idempotent structured-JSON logging on the root logger.
+
+    Installed from the app lifespan (so the suite's TestClient — which never
+    runs the lifespan — leaves the global logging untouched). The handler is
+    tagged so a second install is a no-op, and it ADDS to whatever logging the
+    host already configured rather than replacing it. ``stream`` defaults to
+    ``sys.stderr`` (the uvicorn convention); pass a file-like to redirect —
+    a log-file deployment, or tests."""
+    root = logging.getLogger()
+    if any(getattr(h, "_rfinv_json", False) for h in root.handlers):
+        return
+    handler = logging.StreamHandler(stream)  # None → sys.stderr
+    handler.setFormatter(_JsonFormatter())
+    handler._rfinv_json = True  # type: ignore[attr-defined]
+    if level is None:
+        level = logging.INFO
+    handler.setLevel(level)
+    if root.level == 0 or root.level > level:
+        root.setLevel(level)
+    root.addHandler(handler)
+
 
 _CAP_SESSIONS = 10_000  # in-process memory cap — one node, one writer
 _WINDOW_S = 60.0  # per-caller rate-limit sliding window (spec: per minute)
@@ -193,7 +249,12 @@ def _compose_events(stream):
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, sentinel)
 
-    threading.Thread(target=_worker, daemon=True).start()
+    # Run the worker in a COPY of the request's context: a plain Thread does
+    # not inherit ContextVars, and a mid-stream failure is exactly the log
+    # line that must carry the session id (P4.1 "session_id in every line").
+    threading.Thread(
+        target=copy_context().run, args=(_worker,), daemon=True
+    ).start()
 
     async def _pump_sync():
         while True:
@@ -225,12 +286,45 @@ def _default_ollama_up(cfg: Config) -> bool:
         return False
 
 
+def _store_counts() -> tuple[object, object]:
+    """``(invoice_rows, chunk_count)`` via ``loop``'s config-bound factories —
+    the same seam the pipeline writes through, and the same seam conftest
+    redirects into ``tmp_path`` in tests (so this never touches the real
+    install's db dir here).
+
+    Each store is probed independently and a failure is *reported* as a
+    string, not raised: a readiness probe that 500s on a broken store hides
+    WHICH store broke behind the probe's own failure. Reporting ``error: ...``
+    is the honest answer to "how much is stored" when the store cannot be
+    read. (This is the *opposite* of the retrieval code's fail-loud rule —
+    a health probe's job is to surface a dependency's state, not to serve.)"""
+    try:
+        # all_rows() is a generator — count, don't len (no len() on generators).
+        invoices = sum(1 for _ in loop._sqlite_store().all_rows())
+    except Exception as exc:  # noqa: BLE001 - a probe reports, it does not serve
+        invoices = f"error: {type(exc).__name__}"
+    try:
+        chunks = loop._chroma_store().collection_count()
+    except Exception as exc:  # noqa: BLE001 - a probe reports, it does not serve
+        chunks = f"error: {type(exc).__name__}"
+    return invoices, chunks
+
+
 def create_app(cfg: Config | None = None, chat_fn=None, ollama_up=None) -> FastAPI:
     """App factory — the test seam. `chat_fn(question, session_id)` yields
     StreamEvent; `ollama_up(cfg) -> bool` is the Ollama liveness probe.
     Both are overridable so the contract tests never touch the network."""
     resolved = cfg or load_config()
-    api = FastAPI(title="rag-for-invoices chat")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        # Install structured JSON logging once per process, on the way up.
+        # Runs only when a real server starts (the suite's TestClient never
+        # opens a lifespan context, so global logging stays untouched in tests).
+        configure_json_logging()
+        yield
+
+    api = FastAPI(title="rag-for-invoices chat", lifespan=lifespan)
     api.state.cfg = resolved
     api.state.chat_fn = chat_fn if chat_fn is not None else _default_chat_fn
     api.state.ollama_up = ollama_up if ollama_up is not None else _default_ollama_up
@@ -242,10 +336,50 @@ def create_app(cfg: Config | None = None, chat_fn=None, ollama_up=None) -> FastA
     api.state.rate = _RateWindow()
 
     @api.get("/healthz")
-    def healthz() -> dict[str, str]:
-        # Public on purpose: ops needs a dep-free liveness signal separate
-        # from the Ollama-dependent /chat path.
-        return {"status": "ok"}
+    async def healthz() -> dict[str, object]:
+        # Public on purpose: a dependency-aware readiness probe. HTTP 200
+        # means "the process is up"; the BODY reports which dependencies are
+        # up, how much is stored, and whether the retrieval circuit has
+        # opened. A dependency failure is REPORTED (and logged), never turned
+        # into a 500 — "the process is alive" and "Ollama is reachable" are
+        # different questions (spec §5: chat down → 503, not a dead probe).
+        cfg = api.state.cfg
+
+        probe = api.state.ollama_up
+        try:
+            up = (
+                await probe(cfg)
+                if inspect.iscoroutinefunction(probe)
+                else await asyncio.to_thread(probe, cfg)
+            )
+        except Exception as exc:  # noqa: BLE001 - a probe reports, it does not serve
+            up = False
+            logger.warning("healthz Ollama probe raised: %s", exc)
+
+        # Store counts off the event loop (Chroma's PersistentClient is not
+        # cheap to open); each store reported independently on failure.
+        invoices, chunks = await asyncio.to_thread(_store_counts)
+
+        # Retrieval circuit (P2-4): per-query, recorded in the event spine
+        # the first time a search comes back empty or under-cutoff. Counted
+        # from the FILE (not in-memory state) so it survives a restart —
+        # that is the state ops needs to see after a crash-loop.
+        open_events = sum(
+            1
+            for event in observability.iter_events()
+            if event.get("kind") == "bm25_circuit_open"
+        )
+
+        return {
+            "status": "ok",
+            "ollama": "up" if up else "down",
+            "invoices": invoices,
+            "chunks": chunks,
+            "bm25_circuit": {
+                "open_events": open_events,
+                "state": "open" if open_events else "closed",
+            },
+        }
 
     @api.get("/me")
     def me(request: Request) -> dict[str, object]:
@@ -339,6 +473,11 @@ def create_app(cfg: Config | None = None, chat_fn=None, ollama_up=None) -> FastA
             if sid_provided
             else "session_" + secrets.token_urlsafe(16)
         )
+        # Structured logging (P4.1): stamp this request's session id so every
+        # log line from the handler, the response pump, and the streaming
+        # generator carries it. Task-scoped — asyncio copies the context per
+        # request, so this never bleeds into another concurrent request.
+        _session_id_ctx.set(session_id)
 
         # Session memory: fold the last N turns into the input and fence
         # the fold (F5: history counts as untrusted data too).

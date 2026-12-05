@@ -158,10 +158,16 @@ def load_config() -> Config:
     """Read config from the environment. Call at runtime, not import time,
     so tests can monkeypatch env vars and re-resolve."""
     base_url = _env("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    # DATA_DIR (P4.1): the base dir for the three runtime stores. Unset (or
+    # blank) → the historical in-package layout, so an existing install keeps
+    # working untouched; set → inbox/outbox/db all live under it. A single
+    # knob instead of three: the stores are one unit and shouldn't split.
+    data_dir_raw = _optional("DATA_DIR")
+    data_dir = Path(data_dir_raw).expanduser() if data_dir_raw else PACKAGE_DIR
     return Config(
-        inbox_dir=PACKAGE_DIR / "inbox",
-        outbox_dir=PACKAGE_DIR / "outbox",
-        db_dir=PACKAGE_DIR / "db",
+        inbox_dir=data_dir / "inbox",
+        outbox_dir=data_dir / "outbox",
+        db_dir=data_dir / "db",
         ollama_base_url=base_url,
         ollama_chat_url=f"{base_url}/v1",
         llm_model=_env("LLM_MODEL", "qwen3.8:latest"),
