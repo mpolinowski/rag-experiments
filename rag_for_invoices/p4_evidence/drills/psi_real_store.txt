@@ -1,0 +1,6 @@
+### Real store (thin history — expect no_verdict, exit 0)
+psi_check: baseline=sliding window now=2026-12-06T10:50:27.108503+00:00 min_samples=30 warn=0.1 fail=0.25
+  extraction_score: no_verdict psi=n/a n_baseline=15 n_current=0 (baseline: sliding window) — insufficient samples (baseline n=15, current n=0; need >= 30 on each side)
+  retrieval_top1_confidence: no_verdict psi=n/a n_baseline=0 n_current=192 (baseline: None) — no baseline samples to compare against
+PSI CHECK: ok — no distribution above 'stable' (or insufficient samples for a verdict).
+[exit=0]

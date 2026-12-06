@@ -1,0 +1,6 @@
+### Real event log (last 24h)
+[exit=1]
+
+### Synthetic clean 24h window
+ok: 0 fallback event(s) in the last 24h (alerts above 2) — clean
+[exit=0]

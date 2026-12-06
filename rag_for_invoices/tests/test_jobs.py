@@ -856,6 +856,7 @@ class TestCliReprocess:
             "best": {"attempt": 1, "score": 0.95, "outcome": "SUCCESS", "config": {}},
             "row_id": 7,
             "chunks": 4,
+            "disposition": "outbox",
             "original_path": str(tmp_path / "day" / "invoice1_original.jpg"),
         }
         calls, stores = self._patch(monkeypatch, report=report)
@@ -871,6 +872,7 @@ class TestCliReprocess:
             "  status:   SUCCESS\n"
             "  row_id:   7\n"
             "  chunks:   4\n"
+            "  disposition: outbox\n"
         )
         assert out.err == ""
         assert Path(calls["image"]) == image

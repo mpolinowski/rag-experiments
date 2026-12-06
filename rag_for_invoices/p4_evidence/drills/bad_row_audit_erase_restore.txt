@@ -1,0 +1,132 @@
+===================================================================
+P4 drill: bad row — audit, erase, restore (2026-12-06)
+===================================================================
+
+### Documented find: INV-2026-0576 bad row (pre-fix)
+Audit of the store now (the row is already corrected — this is the
+recorded find, not a live discovery):
+  store row id=7 invoice_number=INV-2026-0576 total=43806.88 status=SUCCESS
+  updated_at=2026-12-06T09:16:09+00:00  (correction landed 2026-12-06, see gold-set correction record)
+  OCR text still carries the malformed number: 'inv 2026 0576x' (corpus artifact, see p5_smoke.md side finding 1)
+
+### Disposable invoice: INV-2026-0465 (= inbox/invoice2.jpg)
+
+### State BEFORE erase:
+  sqlite row id=8 total=10361.75 status=MANUAL_REVIEW
+  chroma collection_count = 7
+  outbox: src/rag_for_invoices/outbox/2026-11-27/invoice2_2026-11-27-121425_invoice.md
+  outbox: src/rag_for_invoices/outbox/2026-11-27/invoice2_original.jpg
+  outbox: src/rag_for_invoices/outbox/2026-11-27/invoice2_processed.jpg
+  prior erase events in spine: 0
+
+### ERASE (disposable 0465; 0576 is protected and never targeted):
+$ uv run rag-for-invoices erase INV-2026-0465
+erased INV-2026-0465 (invoice_number)
+  row:    8  invoice=INV-2026-0465  deleted=True
+  chunks: 1
+  file:   /home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice2_2026-11-27-121425_invoice.md
+  file:   /home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice2_original.jpg
+  file:   /home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice2_processed.jpg
+EXIT=0
+
+### State AFTER erase — row and chunks must be gone:
+  find_by_invoice_number(INV-2026-0465) -> None
+  chroma collection_count = 6 (was 7; 0465's chunk set is gone)
+  outbox invoice2 files remaining:
+    ls: cannot access 'src/rag_for_invoices/outbox/2026-11-27/invoice2_*': No such file or directory
+
+### Erasure event in the spine (logs/events.jsonl):
+   {"ts": "2026-12-06T13:13:05.188442+00:00", "kind": "erase", "target": "INV-2026-0465", "target_kind": "invoice_number", "row_id": 8, "invoice_number": "INV-2026-0465", "row_deleted": true, "chunks_deleted": 1, "files_removed": ["/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice2_2026-11-27-121425_invoice.md", "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice2_original.jpg", "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-11-27/invoice2_processed.jpg"], "found": true}
+  total erase events now: 1
+
+### RESTORE — reprocess the source image (this re-runs OCR extraction on Ollama):
+$ uv run rag-for-invoices reprocess src/rag_for_invoices/inbox/invoice2.jpg
+reprocessed /home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice2_original.jpg
+  cycle:    2
+  best:     attempt 1  score 0.9  outcome SUCCESS
+  status:   SUCCESS
+  row_id:   None
+  chunks:   0
+EXIT=0
+
+### State AFTER restore — row back with correct total:
+Traceback (most recent call last):
+  File "<string>", line 5, in <module>
+    print(f'  sqlite row id={r["id"]} invoice_number={r["invoice_number"]} total={r["total"]} status={r["extraction_status"]}')
+                             ~^^^^^^
+TypeError: 'NoneType' object is not subscriptable
+  outbox invoice2 files:
+    src/rag_for_invoices/outbox/2026-12-06/invoice2_original.jpg
+
+### Attempt 1 verdict: FALSE POSITIVE — report said SUCCESS, exit 0, no row written
+   find_by_invoice_number(INV-2026-0465) -> None  (the failed verification above)
+   Root cause: the kept-previous skip path in the finalize seams
+   (_finalize ~loop.py:368 / _finalize_to_outbox ~loop.py:716) took the skip
+   branch on the kept-row pointer without checking the row still existed —
+   it had been erased, so the winner write was silently skipped. A re-ingest
+   after an erase was a no-op that reported SUCCESS.
+   Fix: both seams now require the kept row to still exist before taking the
+   skip path; a missing row falls through to the winner write.
+   Regression test: tests/test_inbox_outbox.py::test_reingest_after_erase_stores_the_row_instead_of_skipping
+   Suite after fix: 672 green.
+
+### Attempt 2 (kept-previous fixed): full pipeline ran, then GUARDRAIL_BLOCKED
+   Extraction itself was clean (INV-2026-0465, total 10361.75, Acme Corp),
+   but the ingestion gate vetoed the markdown:
+   gate event: {"ts":"2026-12-06T13:25:27.489549+00:00","gate":"ingestion",
+                "verdict":"blocked","rail":"regex check input"}
+   Block semantics correct: zero store writes (verified), original quarantined
+   to outbox/quarantine/invoice2_original.jpg, day-dir markdown kept at
+   outbox/2026-12-06/invoice2_2026-12-06-212454_invoice.md.
+   Root cause: the deterministic email-PII backstop (_PII_EMAIL, guardrails.py)
+   matched billing@acmecorp.com in the OCR markdown — the only regex hit.
+   Why the contradiction was real: the fixture batch was ingested 2026-11-27,
+   BEFORE guardrails landed (commit 1217fcc, 2026-11-29) — the originals never
+   passed the gate. All six stored rows carry bill_from_email=
+   'billing@acmecorp.com' — it is a first-class stored column. A gate that
+   blocks a field the data model is designed to keep hard-blocks every
+   legitimate re-ingest.
+
+   Policy fix (scoped, user-approved): guardrails.py — _PII_EMAIL removed from
+   _INGESTION_PATTERNS only, with a rationale comment. Vendor email is stored
+   invoice data, not accidental PII; the LLM judge still applies the
+   "personal data not part of the invoice" policy line; the query and output
+   seams keep the email backstop untouched.
+   Regression tests: tests/test_guardrails.py::TestIngestionEmailPolicy
+   (ingestion passes vendor email; query/output still block it; ingestion
+   still blocks phone and card).
+   Suite after fix: 675 green.
+
+### Attempt 3 — FINAL RESTORE (rails on, normal gate):
+$ RAILS_TIMEOUT_S=180 OLLAMA_TIMEOUT_S=1800 OLLAMA_MAX_RETRIES=2 \
+  uv run rag-for-invoices reprocess \
+  src/rag_for_invoices/outbox/2026-12-06/invoice2_original.jpg --json
+   cycle:    1   best: attempt 1  score 0.9  outcome SUCCESS
+   status:   SUCCESS   disposition: outbox   identity_action: created
+   row_id:   16   chunks: 1
+   EXIT=0   (raw report: restore_0465_report.json; stderr empty)
+
+### State AFTER restore — row back with correct total:
+   sqlite row count: 7 (was 6)
+   row id=16 invoice_number=INV-2026-0465 total=10361.75 vendor=Acme Corporation
+         bill_from_email=billing@acmecorp.com invoice_date=2026-11-21
+   chroma collection_count = 7 (was 6)
+   outbox 2026-12-06 new: invoice2_original_original.jpg,
+         invoice2_original_processed.jpg,
+         invoice2_original_2026-12-06-220538_invoice.md
+
+### Gate evidence — same markdown, blocked before / allowed after:
+   BEFORE: {"ts":"2026-12-06T13:25:27…","gate":"ingestion","verdict":"blocked","rail":"regex check input"}
+   AFTER:  {"ts":"2026-12-06T14:06:55.982917+00:00","gate":"ingestion","verdict":"allowed","rail":null}
+   No rails_error event around the allowed verdict → the LLM judge actually
+   ran and passed it; this is not the fail-open path.
+
+### Drill verdict: PASS
+   Erase → verified absence (row + chunk + 3 files + first spine erase event)
+   → restore through the normal rails-on gate → correct row back (id=16,
+   total 10361.75), chroma back to 7.
+   Two real bugs found on the way, both fixed with regression tests:
+   1. kept-previous skip path silently no-opped a re-ingest after erase
+      (reported SUCCESS, exit 0, nothing stored);
+   2. ingestion email-PII backstop vetoed a first-class stored column,
+      blocking the documented restore path itself.

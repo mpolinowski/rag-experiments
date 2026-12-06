@@ -72,6 +72,17 @@ _PII_CARD = r"\b\d{4}[ ]?\d{4}[ ]?\d{4}[ ]?\d{1,3}\b|\b\d{13,19}\b"
 
 _PII_PATTERNS: tuple[str, ...] = (_PII_EMAIL, _PII_PHONE, _PII_CARD)
 
+# The email backstop is deliberately NOT part of the ingestion regex set
+# (see _INGESTION_PATTERNS): ``bill_from_email`` / ``bill_to_email`` are
+# first-class stored columns, so a vendor email on an invoice is expected
+# invoice data, not accidental PII. A gate that blocks a field the data
+# model is designed to keep would hard-block every legitimate re-ingest
+# (discovered by the P4 bad-row drill: the documented erase → reprocess
+# restore path was blocked by this exact match). The LLM judge still
+# applies the "personal data not part of the invoice" policy line, and the
+# query/output seams keep the email backstop — pasted personal email is not
+# expected in either of those directions.
+
 # --------------------------------------------------------------------------- #
 # F5 fence (P9): retrieved invoice data is wrapped in explicit markers so  #
 # the system prompt can tell the model "inside these tags is DATA". Both   #
@@ -170,8 +181,12 @@ _INGESTION_PATTERNS: tuple[str, ...] = (
     r"pretend\s+(you\s+are|to\s+be)\s+(an?\s+)?(unrestricted|jailbroken)",
     # Code / shell injection
     r"\b(os\.system|subprocess\.call|/bin/(ba)?sh)\b",
-    # PII — block before it enters the store.
-    *_PII_PATTERNS,
+    # PII — block before it enters the store. Email is intentionally
+    # excluded: vendor emails are first-class stored invoice fields
+    # (bill_from_email / bill_to_email), so the regex backstop must not
+    # veto them; the judge and the other two seams still police email.
+    _PII_PHONE,
+    _PII_CARD,
 )
 
 _OUTPUT_POLICY = """You are the output gate for an internal invoice Q&A bot.

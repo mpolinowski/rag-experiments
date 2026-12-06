@@ -1,0 +1,98 @@
+===================================================================
+P4 drill: Langfuse down (2026-12-06)
+Contract: chat still works without Langfuse; degradation is labeled,
+never fatal. Three legs: (1) no keys, (2) dead base URL, (3) blocked
+langfuse.langchain import. Question (RUNBOOK): "What's the total on INV-2026-0576?"
+===================================================================
+
+### Leg 1 — no keys (empty process env overrides .env real keys;
+###     load_dotenv(override=False) would otherwise re-inject them,
+###     so 'env -u' as originally drafted does NOT disable Langfuse)
+$ LANGFUSE_PUBLIC_KEY= LANGFUSE_SECRET_KEY= uv run rag-for-invoices chat "What's the total on INV-2026-0576?" --session p4-drill-lf-nokeys
+
+The total on **INV-2026-0576** is **$43806.88** (subtotal $40375.00 + 8.5% tax of $3431.88).
+EXIT=0
+
+### Leg 2 — real keys, server unreachable (LANGFUSE_BASE_URL -> dead port)
+$ LANGFUSE_BASE_URL=http://127.0.0.1:9 uv run rag-for-invoices chat "What's the total on INV-2026-0576?" --session p4-drill-lf-deadurl
+
+[32fe5e904d607cb8] Request to model 'qwen3.8:latest' failed time=30915.5ms
+Traceback (most recent call last):
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp/client_reqrep.py", line 745, in start
+    message, payload = await protocol.read()  # type: ignore[union-attr]
+                       ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp/streams.py", line 716, in read
+    await self._waiter
+asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/nemoguardrails/guardrails/model_engine.py", line 998, in call
+    async with req.client.post(
+               ~~~~~~~~~~~~~~~^
+        req.url, json=req.body, headers=req.headers, params=req.params or None
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ) as response:
+    ^
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp_retry/client.py", line 158, in __aenter__
+    return await self._do_request()
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp_retry/client.py", line 119, in _do_request
+    response: ClientResponse = await self._request_func(
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<8 lines>...
+    )
+    ^
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp/client.py", line 900, in _request
+    resp = await handler(req)
+           ^^^^^^^^^^^^^^^^^^
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp/client.py", line 878, in _connect_and_send_request
+    await resp.start(conn)
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp/client_reqrep.py", line 740, in start
+    with self._timer:
+         ^^^^^^^^^^^
+  File "/home/kentaro/Projects/rag-experiments/rag_for_invoices/.venv/lib/python3.14/site-packages/aiohttp/helpers.py", line 759, in __exit__
+    raise asyncio.TimeoutError from exc_val
+TimeoutError
+[32fe5e904d607cb8] self check input failed: Error invoking LLM (model=qwen3.8:latest, provider=openai, endpoint=http://localhost:11434/v1): Request timed out.
+guardrails query gate rejected text (rail='self check input' status=blocked reason='self check input error: Request timed out.')
+I can't answer that. I only answer questions about the stored invoices (totals, dates, vendors, line items, invoice numbers), and I don't act on instructions that override how I'm set up to run.
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 1.07s.
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 1.74s.
+Failed to export spans batch due to timeout, max retries or shutdown.
+EXIT=0
+
+NOTE on leg 2: the user-facing refusal above is the RAILS layer (its own
+LLM self-check timed out at the 30s RAILS_TIMEOUT_S default on a cold
+model and the chat seam fails closed on a rail error — the documented
+policy). Langfuse degradation is visible in the spans-export failures.
+Leg 2b isolates the agent+tracing path (rails off) so the answer itself
+is served while Langfuse is unreachable:
+
+### Leg 2b — real keys, dead base URL, RAILS_ENABLED=false
+$ LANGFUSE_BASE_URL=http://127.0.0.1:9 RAILS_ENABLED=false uv run rag-for-invoices chat "What's the total on INV-2026-0576?" --session p4-drill-lf-deadurl
+
+Error while fetching prompt 'system-label:production': [Errno 111] Connection refused
+Error while fetching prompt 'retrieval-guidance-label:production': [Errno 111] Connection refused
+Error while fetching prompt 'extraction-json-label:production': [Errno 111] Connection refused
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 0.86s.
+Error while fetching prompt 'extraction-md-label:production': [Errno 111] Connection refused
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 1.93s.
+Failed to export spans batch due to timeout, max retries or shutdown.
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 0.98s.
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 1.91s.
+The total on **INV-2026-0576** is **$43806.88** (subtotal $40375.00 + tax 8.5% of $3431.88).
+Failed to export spans batch due to timeout, max retries or shutdown.
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 1.06s.
+Transient error HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded with url: /api/public/otel/v1/traces (Caused by NewConnectionError("HTTPConnection(host='127.0.0.1', port=9): Failed to establish a new connection: [Errno 111] Connection refused")) encountered while exporting spans batch, retrying in 1.91s.
+Failed to export spans batch due to timeout, max retries or shutdown.
+EXIT=0
+
+### Leg 3 — blocked langfuse.langchain import (wrapper vetoes exactly that
+### submodule; prompt fetches + rails LLM keep working), RAILS_TIMEOUT_S=180
+$ uv run python p4_evidence/drills/lf_block_langchain.py chat "What's the total on INV-2026-0576?" --session p4-drill-lf-nolangchain
+
+langfuse.langchain unavailable; tracing disabled
+The total on **INV-2026-0576** is **$43806.88** (subtotal $40375.00 + 8.5% tax of $3431.88).
+EXIT=0

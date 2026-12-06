@@ -509,6 +509,44 @@ class TestProcessInbox:
         assert hist["cycle"] == 2
         assert hist["best_processed_path"] is None
 
+    def test_reingest_after_erase_stores_the_row_instead_of_skipping(
+        self, store, storage, tmp_path, monkeypatch
+    ):
+        # The kept-previous guard must only hold while the kept row exists.
+        # Erase + re-ingest of the same image is the operator's restore path;
+        # a skipped write there would report SUCCESS and restore nothing —
+        # the 2026-12-06 bad-row drill's silent no-op (INV-2026-0465).
+        inbox = tmp_path / "inbox"
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+
+        first = loop.process_inbox(inbox, outbox, store)
+        row_id = first["results"][0]["row_id"]
+
+        # The operator erases the row (disposable fixture data in the drill).
+        assert storage.sqlite().delete_invoice(row_id) is True
+        assert storage.sqlite().get(row_id) is None
+
+        # Same file lands back in the inbox; OCR is good again.
+        _copy_images(inbox, ["invoice1.jpg"])
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(inbox, {"invoice1.jpg": "good"}))
+
+        second = loop.process_inbox(inbox, outbox, store)
+        assert second["processed"] == 1 and second["errors"] == []
+
+        result = second["results"][0]
+        # Not kept-previous: the preserved row is gone, so this cycle wins
+        # and the row is re-created — data, clean_text, and chunks included.
+        assert result["disposition"] == "outbox"
+        assert result["row_id"] is not None and result["row_id"] != row_id
+        assert result["chunks"] > 0
+
+        row = storage.sqlite().get(result["row_id"])
+        assert row["invoice_number"] == "INV-2026-0042"
+        assert row["extraction_status"] == OUTCOME_SUCCESS
+
 
 class TestGuardrailGate:
     """P3's finalize seam, where the OCR text lands in the stores.

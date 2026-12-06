@@ -1,0 +1,376 @@
+{
+  "inbox": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox",
+  "outbox": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox",
+  "processed": 15,
+  "errors": [],
+  "results": [
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice1.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice1_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice1_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice1_2026-12-06-221518_invoice.md",
+      "row_id": 1,
+      "chunks": 1
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice10.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice10_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice10_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice10_2026-12-06-221518_invoice.md",
+      "row_id": 2,
+      "chunks": 1
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice11.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice11_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice11_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice11_2026-12-06-221518_invoice.md",
+      "row_id": 3,
+      "chunks": 1
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice12.jpg",
+      "cycle": 1,
+      "ocr_retries": 4,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "MANUAL_REVIEW",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "MANUAL_REVIEW",
+      "identity_action": "merged",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice12_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice12_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice12_2026-12-06-221518_invoice.md",
+      "row_id": 3,
+      "chunks": 0,
+      "quarantine": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/quarantine/invoice12_original.jpg"
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice13.jpg",
+      "cycle": 1,
+      "ocr_retries": 4,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "MANUAL_REVIEW",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "MANUAL_REVIEW",
+      "identity_action": "merged",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice13_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice13_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice13_2026-12-06-221518_invoice.md",
+      "row_id": 1,
+      "chunks": 0,
+      "quarantine": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/quarantine/invoice13_original.jpg"
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice14.jpg",
+      "cycle": 1,
+      "ocr_retries": 4,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "MANUAL_REVIEW",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "MANUAL_REVIEW",
+      "identity_action": "merged",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice14_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice14_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice14_2026-12-06-221518_invoice.md",
+      "row_id": 2,
+      "chunks": 0,
+      "quarantine": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/quarantine/invoice14_original.jpg"
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice15.jpg",
+      "cycle": 1,
+      "ocr_retries": 4,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "MANUAL_REVIEW",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "MANUAL_REVIEW",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice15_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice15_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice15_2026-12-06-221518_invoice.md",
+      "row_id": 4,
+      "chunks": 1,
+      "quarantine": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/quarantine/invoice15_original.jpg"
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice2.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice2_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice2_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice2_2026-12-06-221518_invoice.md",
+      "row_id": 5,
+      "chunks": 1
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice3.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "MANUAL_REVIEW",
+      "identity_action": "quarantined",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice3_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice3_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice3_2026-12-06-221518_invoice.md",
+      "row_id": 5,
+      "chunks": 0,
+      "conflict": "identity match with conflicting total: new=4475.63 stored=10361.75",
+      "quarantine": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/quarantine/invoice3_original.jpg"
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice4.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "MANUAL_REVIEW",
+      "identity_action": "quarantined",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice4_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice4_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice4_2026-12-06-221518_invoice.md",
+      "row_id": 5,
+      "chunks": 0,
+      "conflict": "identity match with conflicting total: new=43806.88 stored=10361.75",
+      "quarantine": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/quarantine/invoice4_original.jpg"
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice5.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice5_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice5_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice5_2026-12-06-221518_invoice.md",
+      "row_id": 6,
+      "chunks": 1
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice6.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "merged",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice6_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice6_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice6_2026-12-06-221518_invoice.md",
+      "row_id": 6,
+      "chunks": 0
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice7.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "created",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice7_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice7_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice7_2026-12-06-221518_invoice.md",
+      "row_id": 7,
+      "chunks": 1
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice8.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "merged",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice8_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice8_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice8_2026-12-06-221518_invoice.md",
+      "row_id": 7,
+      "chunks": 0
+    },
+    {
+      "image": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox/invoice9.jpg",
+      "cycle": 1,
+      "ocr_retries": 1,
+      "best_score": 0.9,
+      "best": {
+        "attempt": 1,
+        "score": 0.9,
+        "outcome": "SUCCESS",
+        "config": {
+          "clahe_clip": 2.0,
+          "clahe_tile": 8,
+          "sharpen_strength": 0.0
+        }
+      },
+      "disposition": "outbox",
+      "extraction_status": "SUCCESS",
+      "identity_action": "merged",
+      "original_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice9_original.jpg",
+      "processed_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice9_processed.jpg",
+      "markdown_path": "/home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/outbox/2026-12-06/invoice9_2026-12-06-221518_invoice.md",
+      "row_id": 2,
+      "chunks": 0
+    }
+  ]
+}

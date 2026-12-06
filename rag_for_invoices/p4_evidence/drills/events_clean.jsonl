@@ -1,0 +1,4 @@
+{"ts": "2026-12-06T09:41:54.299527+00:00", "kind": "retrieval_confidence", "source": "vector_search", "top1_confidence": 0.71, "hit_count": 7}
+{"ts": "2026-12-06T07:41:54.299527+00:00", "kind": "retrieval_confidence", "source": "vector_search", "top1_confidence": 0.71, "hit_count": 7}
+{"ts": "2026-12-06T04:41:54.299527+00:00", "kind": "retrieval_confidence", "source": "vector_search", "top1_confidence": 0.71, "hit_count": 7}
+{"ts": "2026-12-05T22:41:54.299527+00:00", "kind": "retrieval_confidence", "source": "vector_search", "top1_confidence": 0.71, "hit_count": 7}

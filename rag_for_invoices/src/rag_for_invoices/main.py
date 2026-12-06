@@ -190,6 +190,7 @@ def _reprocess_text(report: dict) -> str:
         f"  status:   {report.get('extraction_status')}",
         f"  row_id:   {report.get('row_id')}",
         f"  chunks:   {report.get('chunks')}",
+        f"  disposition: {report.get('disposition', '-')}",
     ]
     if report.get("quarantine"):
         lines.append(f"  quarantined: {report['quarantine']}")

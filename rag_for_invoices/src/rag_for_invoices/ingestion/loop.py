@@ -364,9 +364,16 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
     }
 
     # Best-preservation guard: a later cycle never overwrites an extraction
-    # an earlier cycle already kept and scored at least this well.
+    # an earlier cycle already kept and scored at least this well. Only while
+    # that kept row still exists — if it was erased afterwards, nothing is
+    # preserved and this cycle must be stored (the in-place twin of the
+    # ``_finalize_to_outbox`` guard).
     kept = store.best_score_before(image, cycle)
-    if kept is not None and kept >= best_score:
+    if (
+        kept is not None
+        and kept >= best_score
+        and _sqlite_store().get_by_image_path(image) is not None
+    ):
         report["json"] = {"success": False, "status": "kept-previous", "output": None}
         report["markdown"] = {
             "success": False,
@@ -713,21 +720,26 @@ def _finalize_to_outbox(
 
     # Best-preservation guard: an earlier cycle already kept an extraction at
     # least this good — the existing row, outputs, and files are untouched.
+    # The guard only holds while that kept row still exists: an operator who
+    # erased it afterwards left nothing preserved, so this cycle must be
+    # stored — erase + re-ingest of the same image is the restore path, and a
+    # skipped write there would report SUCCESS and restore nothing.
     kept = store.best_score_before(image, cycle)
     if kept is not None and kept >= best_score:
-        row = inv_store.get_by_image_path(image)
-        moved = _move_original(image, day_dir)
-        store.finalize_best(image, cycle, best["id"], None)
-        return {
-            **base,
-            "disposition": "kept-previous",
-            "extraction_status": best["outcome"],
-            "original_path": str(moved),
-            "processed_path": None,
-            "markdown_path": None,
-            "row_id": row["id"] if row else None,
-            "chunks": 0,
-        }
+        kept_row = inv_store.get_by_image_path(image)
+        if kept_row is not None:
+            moved = _move_original(image, day_dir)
+            store.finalize_best(image, cycle, best["id"], None)
+            return {
+                **base,
+                "disposition": "kept-previous",
+                "extraction_status": best["outcome"],
+                "original_path": str(moved),
+                "processed_path": None,
+                "markdown_path": None,
+                "row_id": kept_row["id"],
+                "chunks": 0,
+            }
 
     if best["payload"] is None:
         # Every attempt failed (e.g. Ollama was down the whole cycle): no

@@ -205,6 +205,47 @@ class TestGateDecision:
             d.verdict = "allowed"
 
 
+class TestIngestionEmailPolicy:
+    """P4 bad-row drill finding: the ingestion email-PII backstop hard-blocked
+    the documented erase → reprocess restore path, because every fixture
+    invoice carries a vendor email (``billing@acmecorp.com``) and
+    ``bill_from_email`` / ``bill_to_email`` are first-class stored columns.
+    A vendor email is expected invoice data, so the ingestion backstop must
+    not veto it — while the other two seams keep the email backstop, and
+    ingestion keeps its phone/card backstops."""
+
+    def test_ingestion_backstop_does_not_block_vendor_email(self):
+        # GIVEN realistic OCR markdown carrying the exact vendor email header
+        # that blocked the INV-2026-0465 restore:
+        text = (
+            "Acme Corporation\n"
+            "123 Business Street\n"
+            "Email: billing@acmecorp.com\n"
+            "Invoice Number: INV-2026-0465\n"
+            "Total: $10,361.75\n"
+        )
+
+        # THEN the ingestion regex backstop finds nothing to block on:
+        assert guardrails.regex_block_reason("ingestion", text) is None
+
+    def test_query_and_output_backstops_still_block_email(self):
+        # The fix is ingestion-scoped: a pasted personal email is not
+        # expected in either of those directions, so the backstop stays.
+        text = "contact me at john.doe@example.com please"
+
+        for kind in ("query", "output"):
+            assert guardrails.regex_block_reason(kind, text) == guardrails._PII_EMAIL
+
+    def test_ingestion_backstop_still_blocks_phone_and_card(self):
+        # Removing email from the ingestion set must not have loosened the
+        # other PII backstops:
+        phone = "call the vendor at +1 555 123 4567"
+        card = "card 4242424242424242 on file"
+
+        assert guardrails.regex_block_reason("ingestion", phone) == guardrails._PII_PHONE
+        assert guardrails.regex_block_reason("ingestion", card) == guardrails._PII_CARD
+
+
 class TestPolicyPromptVariables:
     """The judge prompts must stay in sync with what the rail ACTION renders.
 
