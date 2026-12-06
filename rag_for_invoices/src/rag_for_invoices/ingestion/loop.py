@@ -39,7 +39,7 @@ from pathlib import Path
 import requests
 from langchain_openai import OpenAIEmbeddings
 
-from .. import langfuse_integration
+from .. import gate_audit, langfuse_integration
 from ..config import load_config
 from ..guardrails import check_ingestion
 from ..storage import ChromaStore, InvoiceStore, clean_text
@@ -459,6 +459,17 @@ def _finalize(image: Path, store: AttemptStore, cycle: int) -> dict:
     # normal win. The JSON/MD/HTML files written above are artifacts, not
     # store writes; they stay on disk.
     decision = check_ingestion(markdown or "")
+    # P4.3: the verdict — whichever branch it takes — lands in the audit
+    # trail from the call site. The gate function doesn't know who asked;
+    # here the "who" is the image. Recording is fail-soft by contract: it
+    # must never change the verdict or the fail-open/blocked behavior below.
+    gate_audit.record_decision(
+        who=str(image),
+        gate="ingestion",
+        decision=decision,
+        text=markdown or "",
+        model=load_config().llm_model,
+    )
     if decision.verdict == "error":
         # Fail OPEN here (the chat seam fails closed — deliberately): a rail
         # infrastructure outage is not a verdict about this text, and an
@@ -772,6 +783,16 @@ def _finalize_to_outbox(
     # ``error`` → fail open, note it, proceed: an unattended scan must not
     # silently drop good extractions over a rail outage.
     decision = check_ingestion(markdown)
+    # P4.3: record at the decision point, BEFORE the blocked early-return
+    # below — a blocked verdict writes no invoice row, but it must still
+    # leave an audit row. Fail-soft: never changes the verdict below.
+    gate_audit.record_decision(
+        who=str(image),
+        gate="ingestion",
+        decision=decision,
+        text=markdown,
+        model=load_config().llm_model,
+    )
     if decision.verdict == "error":
         logger.error(
             "guardrails ingestion gate error (rail=%r): %r",

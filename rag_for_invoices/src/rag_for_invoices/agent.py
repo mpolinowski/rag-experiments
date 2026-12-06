@@ -30,7 +30,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 
-from rag_for_invoices import budget, guardrails, langfuse_integration as lf, prompts
+from rag_for_invoices import budget, gate_audit, guardrails, langfuse_integration as lf, prompts
 from rag_for_invoices.config import Config, load_config
 from rag_for_invoices.guardrails import GateDecision, check_output, check_query
 
@@ -280,7 +280,10 @@ def chat(
     runs the NeMo self-check + regex rail over the text (when
     ``cfg.rails_enabled``). A block or a rail failure returns a fixed refusal
     without building the agent, opening a Langfuse run scope, or making any
-    tool call — a refused question leaves no trace. Fail-closed here: an
+    tool call — a refused question leaves no agent trace. The gate's
+    verdict itself is not silent: every decision (allowed, blocked, error)
+    is recorded in the P4.3 audit trail (the ``gate_events`` table, the
+    local event log, Langfuse when configured). Fail-closed here: an
     ``error`` verdict (the rail couldn't run) is treated the same as a
     block rather than letting the question through unchecked.
 
@@ -295,6 +298,17 @@ def chat(
     budget.reserve_daily_slot(cfg)
     chat_start = time.monotonic()
     decision = check_query(question, cfg)
+    # P4.3: the verdict — whichever branch it takes — lands in the audit
+    # trail from the call site. The gate doesn't know who asked; the
+    # session is the who (a sessionless call is recorded as anonymous).
+    # Fail-soft: it must never change the fail-closed policy below.
+    gate_audit.record_decision(
+        who=session_id if session_id else "anonymous",
+        gate="query",
+        decision=decision,
+        text=question,
+        model=cfg.llm_model,
+    )
     if decision.verdict == "blocked":
         return _BLOCKED_REPLY
     if decision.verdict == "error":
@@ -364,6 +378,14 @@ def chat(
     # Catches system-prompt leaks, toxic language, code, and PII in the
     # output. Fail-closed on error — an unverified answer is worse than none.
     out = check_output(content, cfg)
+    # P4.3: same audit row for the output verdict, before the branches.
+    gate_audit.record_decision(
+        who=session_id if session_id else "anonymous",
+        gate="output",
+        decision=out,
+        text=content,
+        model=cfg.llm_model,
+    )
     if out.verdict == "blocked":
         logger.info(
             "output gate BLOCKED (rail=%r): %r", out.rail, out.reason
@@ -447,7 +469,8 @@ def chat_stream(
     """Answer one question as a closed, typed SSE event stream (Phase 3).
 
     Same seams and same gates as :func:`chat` — query gate BEFORE the run
-    scope (a refused question leaves no trace), the P2-6 caps, the output
+    scope (a refused question leaves no agent trace; the verdict still
+    lands in the P4.3 audit trail), the P2-6 caps, the output
     gate, the A/B prompt draw inside ``build_agent`` — but the run
     ``stream_mode="values"`` states feed a ``["values", "messages"]``
     stream so the per-state budget checks keep their exact meaning while
@@ -479,6 +502,16 @@ def chat_stream(
     # Query gate FIRST, outside the run scope — a refused question must not
     # open a trace. Same fail-closed policy as chat(): no verdict, no pass.
     decision = check_query(question, cfg)
+    # P4.3: record before the veto branches — a refused question is the
+    # verdict we most need in the audit trail (P3.2's streaming vetoes
+    # land here too). Fail-soft: never changes the veto below.
+    gate_audit.record_decision(
+        who=session_id if session_id else "anonymous",
+        gate="query",
+        decision=decision,
+        text=question,
+        model=cfg.llm_model,
+    )
     if decision.verdict == "blocked":
         logger.info(
             "chat_stream refused — query gate BLOCKED (rail=%r): %r",
@@ -556,6 +589,18 @@ def chat_stream(
                     # fast — the NeMo self-check at the end is the full gate.
                     hit = guardrails.regex_block_reason("output", content)
                     if hit is not None:
+                        # P4.3: the mid-stream veto is a gate verdict too —
+                        # record it (fail-soft: record never raises, so it
+                        # is safe inside the streaming loop).
+                        gate_audit.record(
+                            who=session_id if session_id else "anonymous",
+                            gate="output-regex",
+                            verdict="blocked",
+                            text=content,
+                            model="regex",
+                            rail="regex",
+                            reason=hit,
+                        )
                         # A regex hit vetoes the turn right here — no
                         # exception through the loop: the stream stays one
                         # typed path, logged and closed clean.
@@ -589,6 +634,14 @@ def chat_stream(
         yield from _veto("budget", _BUDGET, str(exc))
         return
     out = check_output(content, cfg)
+    # P4.3: output verdict recorded before the veto branches.
+    gate_audit.record_decision(
+        who=session_id if session_id else "anonymous",
+        gate="output",
+        decision=out,
+        text=content,
+        model=cfg.llm_model,
+    )
     if out.verdict == "blocked":
         logger.info("chat_stream output gate BLOCKED (rail=%r): %r", out.rail, out.reason)
         # Buffered: nothing crossed the socket. Live: tokens already did —

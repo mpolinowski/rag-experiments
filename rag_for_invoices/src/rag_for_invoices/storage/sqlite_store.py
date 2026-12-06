@@ -187,6 +187,27 @@ class InvoiceStore:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gate_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                who TEXT NOT NULL,
+                gate TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                rail TEXT,
+                reason TEXT,
+                text_excerpt TEXT,
+                model TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_gate_events_gate_verdict
+            ON gate_events (gate, verdict)
+            """
+        )
         self._conn.commit()
 
     # -- writes --
@@ -612,6 +633,79 @@ class InvoiceStore:
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY id LIMIT ?"
+        try:
+            max_rows = max(1, int(limit))
+        except (TypeError, ValueError):
+            max_rows = 50
+        rows = self._conn.execute(sql, [*params, max_rows]).fetchall()
+        return [dict(r) for r in rows]
+
+    # -- gate audit (P4.3) --
+
+    def record_gate_event(
+        self,
+        *,
+        who: str,
+        gate: str,
+        verdict: str,
+        rail: str | None = None,
+        reason: str | None = None,
+        text: str | None = None,
+        model: str | None = None,
+    ) -> int:
+        """Append one already-decided gate verdict to the ``gate_events``
+        audit table and return its id.
+
+        The caller has the verdict — this only records it (append-only;
+        nothing here re-decides or mutates). ``who`` is the caller's
+        identity (session id or image path), ``gate`` the decision point
+        (``query`` / ``output`` / ``output-regex`` / ``ingestion``),
+        ``rail`` the rail that fired (or ``"regex"`` for the streaming
+        backstop), ``model`` the model whose output was under review, and
+        ``text`` the gated text (stored verbatim — the audit table is the
+        record the gate saw it). Failures propagate: a missing audit row
+        is the silent-gap-in-the-log failure this table exists to prevent.
+        """
+        cursor = self._conn.execute(
+            """
+            INSERT INTO gate_events
+                (who, gate, verdict, rail, reason, text_excerpt, model, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (who, gate, verdict, rail, reason, text, model, self._now()),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid)
+
+    def query_gate_events(
+        self,
+        gate: str | None = None,
+        verdict: str | None = None,
+        who: str | None = None,
+        limit: int | float | str = 50,
+    ) -> list[dict]:
+        """Newest-first lookup over the ``gate_events`` audit table.
+
+        All filters optional and combined with AND; ``gate``, ``verdict``
+        and ``who`` are exact matches. ``limit`` caps the rows (default 50,
+        minimum 1 — garbage coerces to the 50 default). An empty audit log
+        yields ``[]``.
+        """
+        clauses: list[str] = []
+        params: list[object] = []
+        if gate:
+            clauses.append("gate = ?")
+            params.append(str(gate))
+        if verdict:
+            clauses.append("verdict = ?")
+            params.append(str(verdict))
+        if who:
+            clauses.append("who = ?")
+            params.append(str(who))
+        sql = "SELECT * FROM gate_events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id DESC LIMIT ?"
         try:
             max_rows = max(1, int(limit))
         except (TypeError, ValueError):

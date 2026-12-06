@@ -1,7 +1,7 @@
 """FastMCP server: the extraction-side capabilities (P4) and the retrieval
 tools (P5) as one tool surface.
 
-Eight sync tools, JSON dict returns, documented args/returns. Tool
+Twelve sync tools, JSON dict returns, documented args/returns. Tool
 descriptions are plain body prose on purpose: fastmcp 4.x runs the docstring
 through a Google-style parser and drops everything from ``Args:`` /
 ``Returns:`` onward — only text before the first section heading survives
@@ -53,6 +53,14 @@ into the agent-visible description.
         values never spliced into SQL).
         Returns ``{"count", "rows": [<full row dict>, ...]}``; zero rows is a
         normal no-match, not an error.
+
+    ``query_gate_events(gate?, verdict?, who?, limit=50)``
+        The guardrail decision audit trail (P4.3), newest first.
+        Returns ``{"count", "events": [<gate_event row dict>, ...]}`` —
+        ``who`` (session id / image path), ``gate`` (query / output /
+        output-regex / ingestion), ``verdict`` (allowed / blocked / error),
+        ``rail``, ``reason``, ``text_excerpt``, ``model``, ``created_at``.
+        Zero events is a normal no-match, not an error.
 
     ``run_prompt_test()``
         A/B comparison of every prompt variant that exists in Langfuse
@@ -459,6 +467,45 @@ def query_invoices(
     except ValueError as exc:
         return {"count": 0, "rows": [], "error": str(exc)}
     return {"count": len(rows), "rows": rows}
+
+
+@mcp.tool
+def query_gate_events(
+    gate: str | None = None,
+    verdict: str | None = None,
+    who: str | None = None,
+    limit: int = 50,
+) -> dict:
+    """The guardrail decision audit trail (P4.3) — who was gated, at which
+    gate, with which verdict, newest first.
+
+    Every gate verdict lands here from the call site: the chat/query gate,
+    the chat/output gate, the streaming regex backstop, and the ingestion
+    gate on both finalize seams. ``gate`` names the decision point —
+    ``"query"``, ``"output"``, ``"output-regex"`` or ``"ingestion"``;
+    ``verdict`` the gate's own vocabulary — ``"allowed"``, ``"blocked"`` or
+    ``"error"`` (the regex backstop records ``"blocked"`` with
+    ``rail="regex"`` and the matched pattern as ``reason``); ``who`` the
+    caller's identity — a chat session id (or ``"anonymous"``) on the chat
+    seams, the image path on the ingestion seams.
+
+    All parameters are optional and combine with AND; pass only what the
+    question actually constrains. ``gate``, ``verdict`` and ``who`` are
+    exact matches. ``limit`` caps the events returned (default 50).
+
+    Returns ``{"count": int, "events": [<gate_event row dict>, ...]}``
+    newest first — each event carries ``who``, ``gate``, ``verdict``,
+    ``rail``, ``reason``, ``text_excerpt`` (the gated text), ``model`` (the
+    model under review, or ``"regex"``) and ``created_at`` (UTC). ``count``
+    0 is a normal "no such event" answer, not an error.
+    """
+    rows = loop._sqlite_store().query_gate_events(
+        gate=gate,
+        verdict=verdict,
+        who=who,
+        limit=_at_least_one(limit, 50),
+    )
+    return {"count": len(rows), "events": rows}
 
 
 # ── A/B prompt test ───────────────────────────────────────────────────

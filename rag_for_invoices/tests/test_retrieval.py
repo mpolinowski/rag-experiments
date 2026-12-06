@@ -111,6 +111,7 @@ def tools(tmp_path, monkeypatch) -> dict:
         "get_ground_truth",
         "get_skill",
         "query_invoices",
+        "query_gate_events",
         "run_prompt_test",
     }
     return by_name
@@ -455,6 +456,7 @@ class TestRetrievalToolsInBridge:
             "get_ground_truth",
             "get_skill",
             "query_invoices",
+            "query_gate_events",
             "run_prompt_test",
         }
 

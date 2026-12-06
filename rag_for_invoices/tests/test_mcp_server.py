@@ -204,6 +204,7 @@ class TestToolSurface:
             "list_invoices",
             "process_inbox",
             "quarantine_list",
+            "query_gate_events",
             "query_invoices",
             "reprocess",
             "run_prompt_test",
@@ -449,6 +450,7 @@ class TestBridge:
             "get_ground_truth",
             "get_skill",
             "query_invoices",
+            "query_gate_events",
             "run_prompt_test",
         }
         schema = by_name["extract_invoice"].args_schema

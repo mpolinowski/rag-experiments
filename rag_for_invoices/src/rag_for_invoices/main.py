@@ -6,6 +6,7 @@
     rag-for-invoices quarantine-list [--json]
     rag-for-invoices erase <invoice_number | image_hash> [--json]
     rag-for-invoices prune [--json]
+    rag-for-invoices gate-audit [--json]
 
 All commands resolve the rest (models, directories, cutoffs) from the
 environment and the project ``.env`` (see ``config.py``).
@@ -337,6 +338,37 @@ def _quarantine_list(as_json: bool) -> int:
     return 0
 
 
+def _gate_audit(as_json: bool) -> int:
+    from rag_for_invoices.ingestion import loop
+
+    # Factory store, never closed by us: the conftest harness may still
+    # own the shared instance behind that factory.
+    db = loop._sqlite_store()
+    try:
+        events = db.query_gate_events()
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: report, don't re-raise
+        print(f"gate-audit failed: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(events, indent=2))
+        return 0
+    if not events:
+        print("no gate events recorded yet.")
+        return 0
+    for e in events:
+        rail = f" rail={e['rail']}" if e.get("rail") else ""
+        reason = f" — {e['reason']}" if e.get("reason") else ""
+        text = (e.get("text_excerpt") or "").strip().replace("\n", " ")
+        text = text if len(text) <= 60 else text[:57] + "..."
+        print(f"  {e['created_at']}  [{e['gate']:<12}] {e['verdict']:<7}")
+        print(f"      who={e['who']}{rail}{reason}  model={e.get('model') or '-'}")
+        if text:
+            print(f"      text={text!r}")
+    print(f"{len(events)} event(s), newest first.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rag-for-invoices",
@@ -418,6 +450,16 @@ def main(argv: list[str] | None = None) -> int:
         help="print the raw JSON queue (for scripts and the E2E transcript)",
     )
 
+    gate_audit = sub.add_parser(
+        "gate-audit",
+        help="show the guardrail decision audit trail (P4.3), newest first",
+    )
+    gate_audit.add_argument(
+        "--json",
+        action="store_true",
+        help="print the raw JSON events (for scripts and the E2E transcript)",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "chat":
         return _chat(args.question, args.session)
@@ -429,4 +471,6 @@ def main(argv: list[str] | None = None) -> int:
         return _erase(args.target, args.json)
     if args.command == "prune":
         return _prune(args.json)
+    if args.command == "gate-audit":
+        return _gate_audit(args.json)
     return _quarantine_list(args.json)
