@@ -249,9 +249,20 @@ def run_variant(
     runs for the variant's ``agent.chat`` calls — pinned through the
     ``cfg`` kwarg the harness owns, never the process environment.
     ``--rails-on`` (P2-7) flips it to evaluate WITH the rail active;
-    the default keeps A/B runs cheap and unaffected by rail churn."""
-    from rag_for_invoices import agent  # lazy: heavy graph imports
+    the default keeps A/B runs cheap and unaffected by rail churn.
+
+    P5: every successful answer is ALSO scored for grounding —
+    ``grounding.verify_answer`` checks its invoice numbers and amounts
+    against the store, and the verdict lands per result as ``grounded``
+    (the report prints ``N/M grounded``). This metric is INDEPENDENT of
+    the ``GROUNDING_ENABLED`` gate: the gate decides whether live chat
+    serves an answer, the metric decides whether the answer's claims are
+    in the store — the gold-set line is the evidence for turning the
+    gate on. A store error while verifying counts the question as an
+    error row (fail-closed: an unverifiable answer is not scored)."""
+    from rag_for_invoices import agent, grounding  # lazy: heavy graph imports
     from rag_for_invoices.config import load_config
+    from rag_for_invoices.ingestion import loop  # store seam — never closed (conftest shares one)
 
     # Harness-owned rails switch: default OFF so A/B measurements reflect
     # prompt quality without a NeMo judge call per question; ``--rails-on``
@@ -284,12 +295,37 @@ def run_variant(
             errors.append(f"{label}/{qid}: {type(exc).__name__}: {exc}")
             results.append({"id": qid, "question": row["question"], "answer": None, "matched": False})
             continue
+        try:
+            grounded = grounding.verify_answer(
+                answer,
+                loop._sqlite_store(),  # never closed — same factory rule as the gate
+                tolerance=rails_cfg.grounding_amount_tolerance,
+            ).grounded
+        except Exception as exc:  # noqa: BLE001 — a store failure is not a score
+            print(
+                f"[{label}] {qid}: grounding store error {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            errors.append(f"{label}/{qid}: grounding store error: {type(exc).__name__}: {exc}")
+            results.append(
+                {
+                    "id": qid,
+                    "question": row["question"],
+                    "answer": answer,
+                    "matched": score_question(row, answer),
+                    # Fail-closed: an answer that CANNOT be verified is not
+                    # counted as grounded, and the question is an error row.
+                    "grounded": False,
+                }
+            )
+            continue
         results.append(
             {
                 "id": qid,
                 "question": row["question"],
                 "answer": answer,
                 "matched": score_question(row, answer),
+                "grounded": grounded,
             }
         )
     return results, errors
@@ -313,6 +349,13 @@ def print_report(label: str, results: list[dict[str, Any]]) -> None:
             line += f"  ->  {shown}"
         print(line)
     print(f"{label}: {hits}/{len(results)} matched")
+    # P5 grounding line: only scored rows carry the key — pre-P5 result
+    # shapes (and error rows without an answer) simply have no line, and
+    # the match count above is unchanged.
+    scored = [r for r in results if "grounded" in r]
+    if scored:
+        grounded_hits = sum(1 for r in scored if r.get("grounded"))
+        print(f"{label}: {grounded_hits}/{len(scored)} grounded")
 
 
 def check_baseline(

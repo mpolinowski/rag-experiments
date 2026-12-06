@@ -348,6 +348,41 @@ class TestMain:
         assert "testing: 0/2 matched" in out
         assert "production: 2/2 matched" in out
 
+    def test_report_prints_a_grounded_line_only_for_scored_rows(
+        self, evaluate_mod, capsys, monkeypatch, sample_dataset
+    ):
+        """P5: a row carrying the grounded verdict gets a per-label
+        ``N/M grounded`` line; rows WITHOUT the key (pre-P5 result shapes)
+        must not crash the report nor print one — the matched lines stay
+        byte-identical to the pre-P5 output."""
+
+        def fake_run_variant(label, rows, limit, **kwargs):
+            selected = rows if limit is None else rows[:limit]
+            results = [
+                {
+                    "id": r["id"],
+                    "question": r["question"],
+                    "answer": "see the trace",
+                    "matched": True,
+                }
+                for r in selected
+            ]
+            if label == "production":  # 1/2 grounded; testing rows carry no key
+                for row in results:
+                    row["grounded"] = row["id"] != "q2"
+            return results, []
+
+        monkeypatch.setattr(evaluate_mod, "run_variant", fake_run_variant)
+
+        rc = evaluate_mod.main(["--dataset", str(sample_dataset)])
+
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "production: 2/2 matched" in out
+        assert "production: 1/2 grounded" in out
+        assert "testing: 2/2 matched" in out
+        assert "testing: 0/2 grounded" not in out, "unscored rows must print no grounded line"
+
     def test_qids_filters_the_run_to_the_requested_rows(
         self, evaluate_mod, capsys, monkeypatch, sample_dataset
     ):

@@ -65,6 +65,57 @@ back from the production prompts.
 
 ---
 
+## Answer grounding (P5)
+
+The chat seam runs every answer through a **deterministic verifier**
+(`grounding.py`) before it can be delivered: every invoice number the
+answer names must exist in the store, and every amount must match a
+stored money field (total / subtotal / tax / line-item amount or unit
+price) of one of the **named** invoices within the shared rounding
+rule — or be the sum of a subset of the named invoices' stored totals
+(aggregate answers like "3 invoices totalling $2,140.00"). No LLM is
+involved in the verdict; the model can be wrong, the check cannot drift.
+
+**Off by default** (`GROUNDING_ENABLED=false`) — enable it only after
+the P5 evidence landed; the knob is deliberate, like `AB_TEST_OPERATOR`.
+
+- `GROUNDING_MAX_RETRIES` — how many times a failed answer is re-prompted
+  with the **named failing claim(s)** before the agent abstains with a
+  fixed refusal (default 1; 0 = abstain on the first failed verdict).
+- `GROUNDING_AMOUNT_TOLERANCE` — absolute-difference override for amount
+  matching; unset = the shared rule `max(0.02, 1% of reference)`
+  (same regime as extraction-quality scoring — don't run two regimes).
+
+### Behaviour at the seams
+
+- **`chat()`**: verify → on failure, re-prompt once per retry budget with
+  the specific failing claim, re-run the output gates, re-verify. Still
+  failing → fixed refusal naming nothing, verdict `blocked` in
+  `gate_events` with the failing claim(s) in the reason (that's the
+  operator's evidence — the user never sees raw claims).
+- **`chat_stream()`**: the same check runs over the completed answer,
+  **veto-only** — the stream delivers no answer tokens, then the
+  `grounding_blocked` / `grounding_error` veto event. (Buffered mode
+  replays nothing; live mode's client discards on veto. Re-prompting
+  inside a stream is a follow-up, not a P5 scope.)
+- **A store error is never a pass.** The verifier propagates it; the gate
+  maps it to an `error` verdict + fixed refusal (chat) or
+  `grounding_error` veto (stream). A broken lookup that looks like
+  "no matches" is the failure mode this gate exists to refuse.
+- **`evaluate.py`** reports `N/M grounded` per variant regardless of the
+  knob — the gold-set score is the evidence that decides when to turn it
+  on.
+
+### Where to look after a block
+
+1. `gate_events` (or events.jsonl): `gate='grounding'`, `verdict` in
+   `blocked`/`error`, the reason carries the exact failing claim(s).
+2. The store row for the named invoice — is the amount really stored?
+   A correct answer that fails grounding is a *verifier* bug, not a
+   model bug: file it with the claim and the row.
+
+---
+
 ## Pending (P4.5)
 
 Live runbook drills (each to be executed once with artifacts): Ollama

@@ -416,8 +416,175 @@ def test_stream_veto_texts_are_stable_user_safe_constants():
         "budget": agent._BUDGET,
         "output": agent._OUTPUT_BLOCKED,
         "model": agent._MODEL_ERROR,
+        "grounding": agent._GROUNDING_BLOCKED,
     }
     for name, text in expected.items():
         assert isinstance(text, str) and text.strip(), name
         # user-safe: no rail internals by construction — the tests above pin
         # WHICH constant each path serves; this pins that each stays non-empty.
+        assert "os.system" not in text and "rail=" not in text, name
+
+
+# --- P5: the grounding gate on the stream seam --------------------------------
+#
+# The stream seam is VETO-ONLY (no re-prompt mid-answer): an ungrounded
+# verdict or a store error closes the socket with the fixed user text, and
+# the failing claim / exception detail never crosses the wire — it lands in
+# the log and the grounding audit row.
+
+
+def _ground_cfg(**overrides):
+    overrides.setdefault("grounding_enabled", True)
+    return _cfg(**overrides)
+
+
+def _grounding_rows(storage) -> list[dict]:
+    return storage.sqlite().query_gate_events(gate="grounding")
+
+
+def _seed_inv_577(storage) -> int:
+    """A stored invoice whose number matches the claim pattern
+    (``INV-\\d{4}-\\d{4,5}``) — only then can the gate verify an answer's
+    amounts against ITS stored fields. Total EUR 1250.00."""
+    values = Invoice(
+        invoice_number="INV-2026-0577",
+        invoice_date="2026-03-15",
+        currency="EUR",
+        total=1250.0,
+        bill_from={"name": "Nordwind Logistics AB"},
+        bill_to={"name": "Acme Corp"},
+        line_items=[],
+    ).model_dump()
+    row_id = storage.sqlite().upsert_invoice(values, "/seed/INV-2026-0577.png")
+    storage.sqlite().set_tracking(row_id, extraction_status="SUCCESS")
+    return row_id
+
+
+def test_stream_grounding_blocked_is_a_lone_veto_with_zero_tokens(storage):
+    """Buffered mode: an ungrounded amount vetoes the turn BEFORE any token
+    crosses — same zero-leak contract as the output gate, plus the audit row
+    names the failing claim for the operator (the socket only gets the
+    fixed user text)."""
+    _seed_inv_577(storage)  # total EUR 1250.00 — the gate verifies against it
+    bad = "Invoice INV-2026-0577 total was $99,999.99."
+
+    events = list(
+        agent.chat_stream(
+            "What is invoice INV-2026-0577?",
+            model=ScriptedModel(script=[AIMessage(content=bad)]),
+            tools=_no_tools(),
+            cfg=_ground_cfg(chat_stream_buffered=True),
+        )
+    )
+
+    assert _kinds(events) == ["phase", "veto"]
+    assert not any(e.kind == "token" for e in events)
+    assert [e for e in events if e.kind == "veto"][0].text == agent._GROUNDING_BLOCKED
+    assert _terminal(events) == "veto"
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["blocked"]
+    # the wrong-AMOUNT branch (named invoice, mismatched value) — not the
+    # "names no stored invoice" branch:
+    assert "amount $99,999.99" in rows[0]["reason"]
+    assert "does not match any stored value" in rows[0]["reason"]
+
+
+def test_stream_grounding_blocked_live_vetoes_after_the_tokens(storage):
+    """Live mode already shipped the tokens; the veto is THE terminal event
+    (the client discards the held text on veto) — no done after it."""
+    _seed_inv_577(storage)
+    bad = "Invoice INV-2026-0577 total was $99,999.99."
+
+    events = list(
+        agent.chat_stream(
+            "What is invoice INV-2026-0577?",
+            model=ScriptedModel(script=[AIMessage(content=bad)]),
+            tools=_no_tools(),
+            cfg=_ground_cfg(chat_stream_buffered=False),
+        )
+    )
+
+    assert _kinds(events) == ["phase", "phase", "token", "veto"]
+    assert [e for e in events if e.kind == "veto"][0].text == agent._GROUNDING_BLOCKED
+    assert _terminal(events) == "veto"
+    assert events[-1].kind == "veto", "a veto-terminated stream must END on the veto"
+
+
+def test_stream_grounding_store_error_vetoes_fail_closed(storage, monkeypatch):
+    """A store outage at the gate is a FAILURE, not a pass: the socket closes
+    clean with the same fixed user text (the wire cannot distinguish blocked
+    from error — the code is in the log), and the audit row says ``error``."""
+    _seed_inv_577(storage)
+
+    def _explode():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(agent, "_grounding_store", _explode)
+
+    events = list(
+        agent.chat_stream(
+            "What is invoice INV-2026-0577?",
+            model=ScriptedModel(
+                script=[AIMessage(content="Invoice INV-2026-0577 total was EUR 1250.00.")]
+            ),
+            tools=_no_tools(),
+            cfg=_ground_cfg(chat_stream_buffered=True),
+        )
+    )
+
+    assert not any(e.kind == "token" for e in events)
+    assert [e for e in events if e.kind == "veto"][0].text == agent._GROUNDING_BLOCKED
+    assert _terminal(events) == "veto"
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["error"]
+    assert "db down" in rows[0]["reason"]
+
+
+def test_stream_grounding_grounded_passes_and_streams_the_answer(storage):
+    """A grounded amount is served: buffered replay after the gate passes,
+    then a lone done — and the audit records the passing verdict."""
+    _seed_inv_577(storage)
+    good = "Invoice INV-2026-0577 total was EUR 1250.00."
+
+    events = list(
+        agent.chat_stream(
+            "What is invoice INV-2026-0577?",
+            model=ScriptedModel(script=[AIMessage(content=good)]),
+            tools=_no_tools(),
+            cfg=_ground_cfg(chat_stream_buffered=True),
+        )
+    )
+
+    assert [(e.kind, e.text) for e in events] == [
+        ("phase", "retrieving"),
+        ("phase", "final"),
+        ("token", good),
+        ("done", ""),
+    ]
+    assert _terminal(events) == "done"
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["allowed"]
+    assert rows[0]["reason"] == "grounded"
+
+
+def test_stream_grounding_off_runs_no_gate_and_writes_no_audit_row(storage):
+    """Default-off: the gate must not run at all — an ungrounded answer is
+    served verbatim (the pre-P5 behavior) and the audit table stays clean of
+    grounding rows (a silent 'on' would be a policy surprise)."""
+    # Seeded with a claim-pattern number on purpose: if the gate accidentally
+    # ran, this answer would veto and the test would fail loudly.
+    _seed_inv_577(storage)
+    bad = "Invoice INV-2026-0577 total was $99,999.99."
+
+    events = list(
+        agent.chat_stream(
+            "What is invoice INV-2026-0577?",
+            model=ScriptedModel(script=[AIMessage(content=bad)]),
+            tools=_no_tools(),
+            cfg=_cfg(),  # grounding_enabled stays off (the default)
+        )
+    )
+
+    assert _terminal(events) == "done"
+    assert _answer(events) == bad
+    assert _grounding_rows(storage) == []

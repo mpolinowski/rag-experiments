@@ -163,6 +163,18 @@ class Config:
     # the cutoff move to outbox/archive/. 0 = pruning explicitly disabled.
     retention_days: int            # RETENTION_DAYS (default 90)
 
+    # grounding (P5): the deterministic answer verifier. OFF by default
+    # (the gate is opt-in until its evidence lands — MISSION P5 §6):
+    # grounded=True answers pass; a failed verdict re-prompts once with the
+    # named failing claim(s), then abstains with a fixed refusal.
+    grounding_enabled: bool        # GROUNDING_ENABLED (default false)
+    # GROUNDING_MAX_RETRIES: how many times a failed answer is re-prompted
+    # before abstaining (0 = abstain on the first failure).
+    grounding_max_retries: int     # GROUNDING_MAX_RETRIES (default 1)
+    # GROUNDING_AMOUNT_TOLERANCE: absolute-difference override for amount
+    # matching; None = the shared quality._within_tolerance rounding rule.
+    grounding_amount_tolerance: float | None  # GROUNDING_AMOUNT_TOLERANCE (default unset)
+
 
 def load_config() -> Config:
     """Read config from the environment. Call at runtime, not import time,
@@ -211,6 +223,10 @@ def load_config() -> Config:
         chat_rate_limit_per_min=_env_int_opt("CHAT_RATE_LIMIT_PER_MIN", 30),
         chat_stream_buffered=_env_bool("CHAT_STREAM_BUFFERED", False),
         retention_days=_env_int_opt("RETENTION_DAYS", 90),
+        # Phase 5.
+        grounding_enabled=_env_bool("GROUNDING_ENABLED", False),
+        grounding_max_retries=_env_int_opt("GROUNDING_MAX_RETRIES", 1),
+        grounding_amount_tolerance=_env_float_opt("GROUNDING_AMOUNT_TOLERANCE", None),
     )
 
 

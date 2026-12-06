@@ -26,11 +26,18 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 
-from rag_for_invoices import budget, gate_audit, guardrails, langfuse_integration as lf, prompts
+from rag_for_invoices import (
+    budget,
+    gate_audit,
+    grounding,
+    guardrails,
+    langfuse_integration as lf,
+    prompts,
+)
 from rag_for_invoices.config import Config, load_config
 from rag_for_invoices.guardrails import GateDecision, check_output, check_query
 
@@ -53,6 +60,11 @@ _RAIL_ERROR_REPLY = (
 _OUTPUT_BLOCKED_REPLY = (
     "I can't use that answer — it failed the output safety check. "
     "Please try rephrasing your question."
+)
+_GROUNDING_REFUSAL = (
+    "I can't serve that answer — the invoice numbers or amounts in it don't "
+    "match the stored invoices. Please ask for a single invoice at a time, "
+    "or rephrase the question."
 )
 
 
@@ -293,7 +305,22 @@ def chat(
     checked against MAX_OUTPUT_CHARS before it is served. A cap hit raises
     ``budget.BudgetError`` naming the cap — the run fails, it is never
     truncated (an over-long answer is not served, a runaway loop is not
-    cut to fit)."""
+    cut to fit).
+
+    P5 grounding (OFF by default, ``cfg.grounding_enabled``): the final
+    answer is then verified against the stored invoices by
+    ``grounding.verify_answer`` — every invoice number it names must
+    exist, every amount must match a stored money field of one of the
+    NAMED invoices (or be the sum of a subset of their stored totals).
+    A failed verdict re-prompts the model with the specific failing
+    claim(s), up to ``cfg.grounding_max_retries`` times (the retried
+    answer re-runs the length cap and the output gate, fail-closed as
+    the first did); still failing returns the fixed
+    :data:`_GROUNDING_REFUSAL`. Every verdict — allowed, blocked, or
+    ``error`` (a store failure, which is NEVER a pass) — lands in the
+    P4.3 audit trail with the failing claim(s) in the reason, which is
+    where the operator finds the evidence; the user gets only the fixed
+    refusal."""
     cfg = cfg if cfg is not None else load_config()
     budget.reserve_daily_slot(cfg)
     chat_start = time.monotonic()
@@ -397,7 +424,164 @@ def chat(
         )
         return _OUTPUT_BLOCKED_REPLY
 
+    # P5 grounding gate (off by default): verify the answer against the
+    # stored invoices — verify → bounded retry with the named failing
+    # claim(s) → fixed refusal. See _ground_answer.
+    if cfg.grounding_enabled:
+        return _ground_answer(content, question, model, cfg, session_id)
+
     return content
+
+
+def _grounding_store() -> Any:
+    """The store handle the grounding gate verifies against.
+
+    Lazy import: ``loop`` must never import ``agent`` (it would cycle
+    through the server tools). The factory seam is the same one conftest
+    monkeypatches to a shared per-test store — so the returned handle is
+    NEVER closed here (closing it would close a store other code still
+    needs); CPython refcounting drops the temporary at the gate's end.
+    """
+    from rag_for_invoices.ingestion import loop  # lazy: loop never imports agent
+
+    return loop._sqlite_store()
+
+
+def _ground_answer(
+    current: str,
+    question: str,
+    model: Any,
+    cfg: Config,
+    session_id: str | None,
+) -> str:
+    """The P5 gate over a finished ``chat()`` answer: verify → retry → abstain.
+
+    ``current`` already passed the output gate; this check is what decides
+    whether its *claims* are in the store. Fail-closed at every branch:
+
+    * grounded            → pass through (the verdict is audited);
+    * ungrounded, retries left → one re-prompt naming the SPECIFIC failing
+      claim(s), re-run of the length cap + output gate (fail-closed as the
+      first answer's), re-verify — the bound is ``cfg.grounding_max_retries``
+      (0 = abstain on the first failed verdict);
+    * ungrounded, bound spent → :data:`_GROUNDING_REFUSAL` (fixed text,
+      never an echo of the claims — those go to the audit row);
+    * store error         → :data:`_GROUNDING_REFUSAL` with an ``error``
+      verdict: an answer that CANNOT be verified is not an answer that IS
+      verified.
+
+    The retry speaks to the model directly (not through the react graph):
+    the correction is a data-level fix ("claim X failed verification"),
+    not a new question — re-running retrieval for it would add a tool
+    round for no information.
+    """
+    who = session_id if session_id else "anonymous"
+    retry_model = model if model is not None else make_model(cfg)
+
+    attempts = 0
+    while True:
+        try:
+            verdict = grounding.verify_answer(
+                current,
+                _grounding_store(),
+                tolerance=cfg.grounding_amount_tolerance,
+            )
+        except Exception as exc:  # noqa: BLE001 — a store failure is a gate failure
+            logger.error("grounding gate STORE ERROR (fail-closed): %r", exc)
+            gate_audit.record(
+                who=who,
+                gate="grounding",
+                verdict="error",
+                text=current,
+                model=cfg.llm_model,
+                rail="grounding",
+                reason=f"store error: {type(exc).__name__}: {exc}",
+            )
+            return _GROUNDING_REFUSAL
+
+        if verdict.grounded:
+            gate_audit.record(
+                who=who,
+                gate="grounding",
+                verdict="allowed",
+                text=current,
+                model=cfg.llm_model,
+                rail="grounding",
+                reason="grounded",
+            )
+            return current
+
+        if attempts >= cfg.grounding_max_retries:
+            reason = "; ".join(verdict.reasons)
+            logger.error(
+                "grounding gate BLOCKED after %d retry(s): %s", attempts, reason
+            )
+            gate_audit.record(
+                who=who,
+                gate="grounding",
+                verdict="blocked",
+                text=current,
+                model=cfg.llm_model,
+                rail="grounding",
+                reason=reason,
+            )
+            return _GROUNDING_REFUSAL
+
+        attempts += 1
+        reason = "; ".join(verdict.reasons)
+        logger.info(
+            "grounding retry %d/%d — failing claim(s): %s",
+            attempts,
+            cfg.grounding_max_retries,
+            reason,
+        )
+        # One re-prompt with the SPECIFIC failing claim(s) — "claim X failed"
+        # is a data-level correction, not a fresh question. The correction
+        # also names the honest-out option: an invoice without the value in
+        # the store must be admitted as such, not guessed.
+        retry = retry_model.invoke(
+            [
+                SystemMessage(content=system_prompt(cfg)),
+                HumanMessage(content=question),
+                AIMessage(content=current),
+                HumanMessage(
+                    content=(
+                        "Your previous answer failed verification against "
+                        "the stored invoices: "
+                        + reason
+                        + ". Answer the original question again, quoting ONLY "
+                        "values that are stored for the invoices you name. "
+                        "If a value is not stored for that invoice, say so "
+                        "instead of guessing."
+                    )
+                ),
+            ]
+        )
+        new = retry.content
+        # OpenAI-style content can be a list of parts; normalize as chat() does.
+        if isinstance(new, list):
+            parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in new]
+            new = "".join(parts)
+        # The retry is a NEW answer: the same caps and the same output gate,
+        # fail-closed exactly as the first one was.
+        budget.check_output_length(new, cfg)
+        out = check_output(new, cfg)
+        gate_audit.record_decision(
+            who=who,
+            gate="output",
+            decision=out,
+            text=new,
+            model=cfg.llm_model,
+        )
+        if out.verdict == "blocked":
+            logger.info(
+                "grounding retry output gate BLOCKED (rail=%r): %r", out.rail, out.reason
+            )
+            return _OUTPUT_BLOCKED_REPLY
+        if out.verdict == "error":
+            logger.error("grounding retry output gate rail error (fail-closed): %r", out.reason)
+            return _OUTPUT_BLOCKED_REPLY
+        current = new
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +637,10 @@ _BUDGET = (
 )
 _OUTPUT_BLOCKED = "The answer failed the output safety check and was not served."
 _MODEL_ERROR = "The local model service failed mid-turn, so this answer was not served."
+_GROUNDING_BLOCKED = (
+    "The answer failed verification against the stored invoices and was not "
+    "served."
+)
 
 
 def chat_stream(
@@ -488,6 +676,13 @@ def chat_stream(
       runs over EVERY answer chunk (buffered or live, same semantics); a
       hit vetoes the turn immediately, before the NeMo self-check could
       even start — in buffered mode nothing has crossed the socket yet.
+    * the P5 grounding gate (``cfg.grounding_enabled``, off by default)
+      is VETO-ONLY here: the stream cannot re-prompt mid-answer, so a
+      failed verdict vetoes the turn (``grounding_blocked``) and a store
+      error vetoes the same way (``grounding_error``) — an answer that
+      cannot be verified against the store is never served, in buffered
+      or live mode. ``chat()`` gets the bounded retry; the socket does
+      not (a follow-up, not a P5 scope).
     """
     cfg = cfg if cfg is not None else load_config()
     model = make_model(cfg) if model is None else model
@@ -653,6 +848,56 @@ def chat_stream(
         logger.error("chat_stream output gate rail error (rail=%r): %r", out.rail, out.reason)
         yield from _veto("output_rail_error", _OUTPUT_BLOCKED, f"rail={out.rail!r} reason={out.reason!r}")
         return
+
+    # P5 grounding gate (off by default), VETO-ONLY on the stream: verify
+    # the full answer against the stored invoices; a failed verdict or a
+    # store error vetoes the turn. The detail string (failing claim(s) /
+    # exception) is LOGGED, never delivered — the wire carries the fixed
+    # user text and the stable code only.
+    if cfg.grounding_enabled:
+        who = session_id if session_id else "anonymous"
+        try:
+            verdict = grounding.verify_answer(
+                content,
+                _grounding_store(),
+                tolerance=cfg.grounding_amount_tolerance,
+            )
+        except Exception as exc:  # noqa: BLE001 — the socket must close clean
+            logger.error("grounding gate STORE ERROR (veto-only): %r", exc)
+            gate_audit.record(
+                who=who,
+                gate="grounding",
+                verdict="error",
+                text=content,
+                model=cfg.llm_model,
+                rail="grounding",
+                reason=f"store error: {type(exc).__name__}: {exc}",
+            )
+            yield from _veto("grounding_error", _GROUNDING_BLOCKED, f"{type(exc).__name__}: {exc}")
+            return
+        if not verdict.grounded:
+            reason = "; ".join(verdict.reasons)
+            logger.error("grounding gate BLOCKED (veto-only): %s", reason)
+            gate_audit.record(
+                who=who,
+                gate="grounding",
+                verdict="blocked",
+                text=content,
+                model=cfg.llm_model,
+                rail="grounding",
+                reason=reason,
+            )
+            yield from _veto("grounding_blocked", _GROUNDING_BLOCKED, reason)
+            return
+        gate_audit.record(
+            who=who,
+            gate="grounding",
+            verdict="allowed",
+            text=content,
+            model=cfg.llm_model,
+            rail="grounding",
+            reason="grounded",
+        )
 
     if buffered:
         yield StreamEvent("phase", "final")

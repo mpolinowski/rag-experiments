@@ -29,7 +29,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from rag_for_invoices import agent, bridge, budget, server
 from rag_for_invoices.config import load_config
 from rag_for_invoices.guardrails import GateDecision
-from rag_for_invoices.ingestion.invoice_json import Invoice
+from rag_for_invoices.ingestion.invoice_json import Invoice, LineItem
 
 CUTOFF = 0.30
 _ID = count()
@@ -685,3 +685,136 @@ def test_chat_daily_budget_allows_cap_attempts_then_fails(monkeypatch):
 
     with pytest.raises(budget.BudgetError, match="DAILY_CHAT_BUDGET"):
         agent.chat("q", model="m", tools=[], cfg=cfg)
+
+
+# --- P5: answer grounding at the chat seam ---------------------------------
+
+
+def _seed_576(harness) -> int:
+    """The batch's real regression fixture: INV-2026-0576, line $40,375.00,
+    subtotal $140,375.00, total $142,016.88 — the amounts the gate verifies
+    against (a misquote of ANY of them must fail)."""
+    values = Invoice(
+        invoice_number="INV-2026-0576",
+        invoice_date="2026-05-01",
+        currency="USD",
+        subtotal=140375.00,
+        tax_amount=1641.88,
+        total=142016.88,
+        line_items=[
+            LineItem(
+                description="equipment", quantity=1.0, unit_price=40375.00, amount=40375.00
+            )
+        ],
+        bill_from={"name": "Acme Corp"},
+        bill_to={"name": "Globex Corp"},
+    ).model_dump()
+    row_id = harness.sqlite().upsert_invoice(values, "/seed/INV-2026-0576.png")
+    harness.sqlite().set_tracking(row_id, extraction_status="SUCCESS")
+    return row_id
+
+
+def _ground_cfg(**overrides):
+    kwargs = {"daily_chat_budget": 0}
+    kwargs.update(overrides)
+    return replace(load_config(), **kwargs)
+
+
+def _grounding_rows(storage) -> list[dict]:
+    return storage.sqlite().query_gate_events(gate="grounding")
+
+
+def test_grounding_gate_serves_a_grounded_answer_without_retry(storage, monkeypatch):
+    """A grounded first answer passes through untouched: no re-prompt is made
+    (the empty ScriptedModel would raise if the gate reached it) and the audit
+    shows exactly one ``allowed`` row."""
+    _seed_576(storage)
+    answer = "The total for INV-2026-0576 was $142,016.88."
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(1, answer))
+    model = ScriptedModel(script=[])
+    out = agent.chat(
+        "q", model=model, tools=[], cfg=_ground_cfg(grounding_enabled=True)
+    )
+    assert out == answer
+    assert model.script == []
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["allowed"]
+    assert rows[0]["reason"] == "grounded"
+
+
+def test_grounding_gate_retries_once_and_serves_the_corrected_answer(storage, monkeypatch):
+    """A bad amount triggers EXACTLY one re-prompt; the corrected grounded
+    answer is what the caller gets, and the audit records ``allowed`` (the
+    passing verdict), not a block."""
+    _seed_576(storage)
+    bad = "The total for INV-2026-0576 was $99,999.99."
+    good = "The total for INV-2026-0576 was $142,016.88."
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(1, bad))
+    model = ScriptedModel(script=[AIMessage(content=good)])
+    out = agent.chat(
+        "q", model=model, tools=[], cfg=_ground_cfg(grounding_enabled=True)
+    )
+    assert out == good
+    assert model.script == []  # the single scripted retry was consumed
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["allowed"]
+
+
+def test_grounding_gate_abstains_when_the_retry_still_fails(storage, monkeypatch):
+    """Two ungrounded answers exhaust the retry bound (default 1): the caller
+    gets the fixed refusal — never the model's bad text — and the audit row is
+    ``blocked`` naming the failing claim."""
+    _seed_576(storage)
+    bad = "The total for INV-2026-0576 was $99,999.99."
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(1, bad))
+    # The retry returns the same bad claim: the bound is spent, not exceeded —
+    # no third model call happens (an extra one would raise from ScriptedModel).
+    model = ScriptedModel(script=[AIMessage(content=bad)])
+    out = agent.chat(
+        "q", model=model, tools=[], cfg=_ground_cfg(grounding_enabled=True)
+    )
+    assert out == agent._GROUNDING_REFUSAL
+    assert model.script == []
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["blocked"]
+    assert "$99,999.99" in rows[0]["reason"]
+
+
+def test_grounding_gate_refuses_fail_closed_when_the_store_raises(storage, monkeypatch):
+    """A store outage is a gate FAILURE, not a pass: fail-closed refusal, an
+    ``error`` audit row, and no retry (the unverifiable answer is never
+    re-served on the strength of a flaky store)."""
+    _seed_576(storage)
+    monkeypatch.setattr(
+        agent, "build_agent",
+        lambda *a, **k: _NStateStub(1, "The total for INV-2026-0576 was $142,016.88."),
+    )
+
+    def _explode():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(agent, "_grounding_store", _explode)
+    model = ScriptedModel(script=[])  # a retry here would be a bug
+    out = agent.chat(
+        "q", model=model, tools=[], cfg=_ground_cfg(grounding_enabled=True)
+    )
+    assert out == agent._GROUNDING_REFUSAL
+    assert model.script == []
+    rows = _grounding_rows(storage)
+    assert [r["verdict"] for r in rows] == ["error"]
+    assert "db down" in rows[0]["reason"]
+
+
+def test_grounding_gate_off_serves_the_answer_unverified(storage, monkeypatch):
+    """Default-off: even an ungrounded answer is served verbatim and NO
+    grounding audit row is written — the gate must not run at all when the
+    knob is off (a silent 'on' would be a policy surprise)."""
+    _seed_576(storage)  # the amount is stored; the number is NOT
+    bad = "The total for INV-2026-9999 was $99,999.99."
+    monkeypatch.setattr(agent, "build_agent", lambda *a, **k: _NStateStub(1, bad))
+    out = agent.chat(
+        "q", model=ScriptedModel(script=[]), tools=[],
+        cfg=_ground_cfg(grounding_enabled=False),
+    )
+    assert out == bad
+    assert _grounding_rows(storage) == []

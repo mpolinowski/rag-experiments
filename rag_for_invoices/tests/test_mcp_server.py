@@ -155,6 +155,10 @@ def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
         chat_stream_buffered=False,
         # P4.2 retention knob at its production default — same rule as above.
         retention_days=90,
+        # P5 grounding knobs at their production defaults — same rule as above.
+        grounding_enabled=False,
+        grounding_max_retries=1,
+        grounding_amount_tolerance=None,
     )
 
 
