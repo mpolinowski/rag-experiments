@@ -82,3 +82,37 @@ def test_blank_cap_keeps_default(monkeypatch):
     monkeypatch.setenv("MAX_LOOP_STEPS", "   ")
     cfg = config.load_config()
     assert cfg.max_loop_steps == 20
+
+
+# ── P4.4: A/B gate knobs ──────────────────────────────────────────────────
+
+
+def test_ab_test_operator_defaults_to_refusal(monkeypatch):
+    """P4.4: the operator gate defaults OFF — on a box where the operator
+    never explicitly enabled it, ``run_prompt_test`` must refuse.
+
+    ``delenv`` also strips the value ``load_dotenv`` baked into
+    ``os.environ`` at import time (the local .env has it on), so the
+    default under test is the config default — never a box's .env luck."""
+    monkeypatch.delenv("AB_TEST_OPERATOR", raising=False)
+    cfg = config.load_config()
+    assert cfg.ab_test_operator is False
+
+
+def test_ab_test_operator_truthy_env_enables(monkeypatch):
+    """Opting in is deliberate: any non-negative value enables the gate
+    (the ``_env_bool`` contract — a typo should make itself felt, not
+    silently keep a box locked out)."""
+    monkeypatch.setenv("AB_TEST_OPERATOR", "true")
+    cfg = config.load_config()
+    assert cfg.ab_test_operator is True
+
+
+def test_langfuse_ab_ratio_defaults_to_zero(monkeypatch):
+    """P4.4: the promotion gate defaults to 0 — by default, NO live
+    traffic ever receives a "testing"-labeled variant. An unattended
+    box must never serve an untested prompt; raising the ratio is the
+    operator's deliberate act (RUNBOOK.md → A/B)."""
+    monkeypatch.delenv("LANGFUSE_AB_RATIO", raising=False)
+    cfg = config.load_config()
+    assert cfg.langfuse_ab_ratio == 0.0

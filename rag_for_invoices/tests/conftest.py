@@ -150,6 +150,22 @@ def event_log(tmp_path, monkeypatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def ab_log(tmp_path, monkeypatch) -> Path:
+    """P4.4 guard: no test may append verdicts to the real package's
+    AB_LOG.md (the ``logs/`` dir holds live E2E artifacts).
+
+    ``server._ab_log_path`` resolves from ``$RAG_AB_LOG`` at call time —
+    same env-redirect contract as ``event_log``, no module state to reset.
+    Tests that assert on verdict lines request ``ab_log`` by name."""
+    from rag_for_invoices import server
+
+    path = tmp_path / "AB_LOG.md"
+    monkeypatch.setenv("RAG_AB_LOG", str(path))
+    assert server._ab_log_path() == path
+    yield path
+
+
+@pytest.fixture(autouse=True)
 def chat_budget_state(tmp_path, monkeypatch) -> Path:
     """P2-6 guard: no test may tick the real package's daily chat budget.
 

@@ -106,6 +106,11 @@ class Config:
     langfuse_secret_key: str | None
     langfuse_tracing_environment: str
     langfuse_ab_ratio: float
+    # P4.4: operator gate for ``run_prompt_test`` (A/B experiments). Default
+    # OFF: an unattended system never burns shared Ollama on experiment
+    # traffic — running one is an explicit operator act. A refusal is a
+    # refusal, not a run verdict: zero runs and no AB_LOG entry.
+    ab_test_operator: bool     # AB_TEST_OPERATOR
 
     # NeMo Guardrails gate on user queries and on OCR text at ingest time.
     # ON by default: this is a security control, so the default position is
@@ -183,7 +188,11 @@ def load_config() -> Config:
         langfuse_public_key=_optional("LANGFUSE_PUBLIC_KEY"),
         langfuse_secret_key=_optional("LANGFUSE_SECRET_KEY"),
         langfuse_tracing_environment=_env("LANGFUSE_TRACING_ENVIRONMENT", "development"),
-        langfuse_ab_ratio=_env_float("LANGFUSE_AB_RATIO", 0.5),
+        # P4.4: production default 0 — the A/B gate is an explicit operator
+        # act, not a background probability. Rollback of a promotion is
+        # setting this back to 0 (RUNBOOK.md).
+        langfuse_ab_ratio=_env_float("LANGFUSE_AB_RATIO", 0.0),
+        ab_test_operator=_env_bool("AB_TEST_OPERATOR", False),
         rails_enabled=_env_bool("RAILS_ENABLED", True),
         # P2-6 caps: fail the run, never truncate. 0 = explicit opt-out.
         max_loop_steps=_env_int_opt("MAX_LOOP_STEPS", 20),

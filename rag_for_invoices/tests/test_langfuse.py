@@ -302,9 +302,11 @@ def test_prompt_exists_probe_does_not_poison_a_later_fetch(install_client) -> No
 # A/B testing: ratio parsing, run scoping, per-variant resolution             #
 # --------------------------------------------------------------------------- #
 
-def test_ab_ratio_defaults_to_half_without_the_env_var(monkeypatch) -> None:
+def test_ab_ratio_defaults_to_zero_without_the_env_var(monkeypatch) -> None:
+    """P4.4: the promotion gate is OFF by default — a typo'd or missing
+    value must not serve testing variants to live traffic."""
     monkeypatch.delenv("LANGFUSE_AB_RATIO", raising=False)
-    assert lf.ab_ratio() == 0.5
+    assert lf.ab_ratio() == 0.0
 
 
 def test_ab_ratio_parses_and_clamps_values(monkeypatch) -> None:
@@ -314,8 +316,8 @@ def test_ab_ratio_parses_and_clamps_values(monkeypatch) -> None:
         "1": 1.0,
         "1.7": 1.0,        # clamped into [0, 1]
         "-0.2": 0.0,       # clamped into [0, 1]
-        "banana": 0.5,     # garbage -> default, never a crash
-        "": 0.5,           # empty -> default
+        "banana": 0.0,     # garbage -> the 0.0 default, never a crash
+        "": 0.0,           # empty -> the 0.0 default
     }
     for raw, expected in cases.items():
         monkeypatch.setenv("LANGFUSE_AB_RATIO", raw)

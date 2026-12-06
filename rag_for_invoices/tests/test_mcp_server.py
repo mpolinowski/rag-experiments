@@ -129,6 +129,10 @@ def _stub_config(inbox: Path, outbox: Path, dbs: Path) -> Config:
         langfuse_secret_key=None,
         langfuse_tracing_environment="test",
         langfuse_ab_ratio=0.0,
+        # P4.4: the operator gate is ON in this stub — the run_prompt_test
+        # tests drive the tool deliberately; the refusal path has its own
+        # tests against the REAL config (no dirs fixture).
+        ab_test_operator=True,
         rails_enabled=False,
         # P2-6 caps at their production defaults — explicit here because a
         # direct Config(...) without them is a TypeError, which is exactly
@@ -662,6 +666,9 @@ class TestMaxItemsCap:
     def test_langfuse_dataset_capped_to_default(self, monkeypatch):
         """250 items in Langfuse, cap 200 → exactly 200 questions run and
         the cap is named in dataset_source — never a silent oversample."""
+        # These tests drive the real load_config() (no dirs fixture), so the
+        # P4.4 operator gate must be explicitly on — never a hidden .env bet.
+        monkeypatch.setenv("AB_TEST_OPERATOR", "true")
         evaluate = _RowsEvaluate()
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
         monkeypatch.setattr(
@@ -682,6 +689,7 @@ class TestMaxItemsCap:
     def test_local_dataset_capped_to_default(self, monkeypatch):
         """No Langfuse dataset, 250-row local JSONL, cap 200 → the local
         branch is capped the same way (both code paths, one policy)."""
+        monkeypatch.setenv("AB_TEST_OPERATOR", "true")
         evaluate = _RowsEvaluate()
         evaluate.DEFAULT_DATASET = self._rows(250)
         monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
@@ -704,6 +712,7 @@ class TestMaxItemsCap:
         """GOLD_MAX_ITEMS=0 is an opt-OUT, not a failure: all 250 rows run,
         and the source line says nothing about a cap — the operator chose
         this, and it's auditable exactly because it's visible."""
+        monkeypatch.setenv("AB_TEST_OPERATOR", "true")
         monkeypatch.setenv("GOLD_MAX_ITEMS", "0")
         evaluate = _RowsEvaluate()
         evaluate.DEFAULT_DATASET = self._rows(250)
@@ -1115,3 +1124,194 @@ class TestRunSkillGoldAb:
         assert data["tested"] == ["production", "testing", "staging"]
         # No skills_label on any of the chat calls (they should be None).
         assert all(c["skills_label"] is None for c in chat.calls)
+
+
+# -- P4.4: operator gate + AB_LOG ------------------------------------------------
+
+
+class TestOperatorGate:
+    """P4.4: ``AB_TEST_OPERATOR`` is the gate on the tool itself.
+
+    Off = refusal BEFORE any dataset load, prompt lookup, or log write.
+    A refusal is not a verdict — zero runs, and no AB_LOG.md line: the
+    audit trail records decisions the system made, not attempts to make
+    them. Tests drive the real ``load_config()`` (no ``dirs`` fixture) so
+    they never ride on a .env value that happens to be on this box."""
+
+    @staticmethod
+    def _gate_off(monkeypatch) -> None:
+        # delenv, not setenv("false"): the config default (False) is the
+        # contract under test — a test that asserts on an env value it
+        # itself chose would pass even if the default flipped to True.
+        monkeypatch.delenv("AB_TEST_OPERATOR", raising=False)
+
+    def test_gate_off_refuses_r1_r2_before_any_dataset_load(self, monkeypatch):
+        self._gate_off(monkeypatch)
+
+        def explode(*args, **kwargs):
+            raise AssertionError("gate-off must not reach the dataset path")
+
+        monkeypatch.setattr(server, "_load_gold_dataset", explode)
+        monkeypatch.setattr(server, "_evaluate_module", explode)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", explode)
+
+        data = _call("run_prompt_test")
+
+        assert data["experiment"] == server._AB_TEST_EXPERIMENT
+        assert data["status"] == "aborted"
+        assert "AB_TEST_OPERATOR" in data["reason"]
+
+    def test_gate_off_refuses_r3_before_any_dataset_load(self, monkeypatch):
+        self._gate_off(monkeypatch)
+
+        def explode(*args, **kwargs):
+            raise AssertionError("gate-off must not reach the R3 path")
+
+        monkeypatch.setattr(server, "_run_skill_gold_ab", explode)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", explode)
+
+        data = _call("run_prompt_test", skills=True)
+
+        assert data["status"] == "aborted"
+        assert "AB_TEST_OPERATOR" in data["reason"]
+
+    def test_gate_off_writes_no_ab_log_line(self, monkeypatch, ab_log):
+        """A refusal leaves the audit trail untouched — the file must not
+        even be created (header or otherwise)."""
+        self._gate_off(monkeypatch)
+        data = _call("run_prompt_test")
+        assert data["status"] == "aborted"
+        assert not ab_log.exists()
+
+
+class TestAbLog:
+    """P4.4: every verdict — a completed run, an abort, the "no change"
+    report — appends exactly one line to AB_LOG.md. Fail-soft: a broken
+    log path never changes the verdict and never escapes."""
+
+    @staticmethod
+    def _gate_on(monkeypatch) -> None:
+        monkeypatch.setenv("AB_TEST_OPERATOR", "true")
+
+    @staticmethod
+    def _wire_r1_r2(monkeypatch, evaluate):
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        monkeypatch.setattr(agent, "chat", _FakeChat().chat)
+
+    def test_completed_run_logs_a_line_with_the_summary(self, monkeypatch, ab_log):
+        self._gate_on(monkeypatch)
+        evaluate = _RowsEvaluate()
+        evaluate.DEFAULT_DATASET = [
+            {"id": f"g{i}", "question": f"Q{i}?", "answer": f"A{i}"} for i in range(3)
+        ]
+        self._wire_r1_r2(monkeypatch, evaluate)
+
+        data = _call("run_prompt_test")
+        assert data["tested"] == ["production", "testing", "staging"]
+
+        assert ab_log.exists(), "a completed run must leave a verdict line"
+        lines = ab_log.read_text(encoding="utf-8").splitlines()
+        verdicts = [ln for ln in lines if ln.startswith("- ")]
+        assert len(verdicts) == 1
+        assert "R1/R2 / complete" in verdicts[0]
+        assert "All 3 variants tested" in verdicts[0]
+
+    def test_dataset_abort_logs_a_line_with_the_reason(self, monkeypatch, ab_log):
+        self._gate_on(monkeypatch)
+        evaluate = _FakeEvaluate(usage_error="dataset has no questions")
+        self._wire_r1_r2(monkeypatch, evaluate)
+
+        data = _call("run_prompt_test")
+        assert data["status"] == "aborted"
+
+        lines = ab_log.read_text(encoding="utf-8").splitlines()
+        verdicts = [ln for ln in lines if ln.startswith("- ")]
+        assert len(verdicts) == 1
+        assert "R1/R2 / aborted" in verdicts[0]
+        assert "no questions" in verdicts[0]
+
+    def test_r3_pin_failure_abort_logs_a_line(self, monkeypatch, ab_log):
+        self._gate_on(monkeypatch)
+        evaluate = _FakeEvaluate()
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: False)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "skill_exists", lambda n, l: True)
+        TestRunSkillGoldAb._arm_text(monkeypatch, {"production": "PROD", "staging": "STAG"})
+
+        data = _call("run_prompt_test", skills=True)
+        assert data["status"] == "aborted"
+
+        lines = ab_log.read_text(encoding="utf-8").splitlines()
+        verdicts = [ln for ln in lines if ln.startswith("- ")]
+        assert len(verdicts) == 1
+        assert "R3 / aborted" in verdicts[0]
+        assert "no fully-present prompt label" in verdicts[0]
+
+    def test_r3_dataset_abort_logs_a_line(self, monkeypatch, ab_log):
+        """R3's second zero-run shape: the pin is fine, but the dataset
+        fails after the gates — still a verdict, still a line."""
+        self._gate_on(monkeypatch)
+        evaluate = _FakeEvaluate(usage_error="dataset has no questions")
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "prompt_exists", lambda n, l: True)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        monkeypatch.setattr(langfuse_integration, "skill_exists", lambda n, l: True)
+        TestRunSkillGoldAb._arm_text(monkeypatch, {"production": "PROD", "staging": "STAG"})
+
+        data = _call("run_prompt_test", skills=True)
+        assert data["status"] == "aborted"
+        assert "no questions" in data["reason"]
+
+        lines = ab_log.read_text(encoding="utf-8").splitlines()
+        verdicts = [ln for ln in lines if ln.startswith("- ")]
+        assert len(verdicts) == 1
+        assert "R3 / aborted" in verdicts[0]
+        assert "no questions" in verdicts[0]
+
+    def test_partial_run_no_change_is_still_a_verdict(self, monkeypatch, ab_log):
+        """'No change' (some variants N/A) is a decision that was made —
+        it gets a line, naming what ran and what was skipped."""
+        self._gate_on(monkeypatch)
+        evaluate = _RowsEvaluate()
+        evaluate.DEFAULT_DATASET = [
+            {"id": f"g{i}", "question": f"Q{i}?", "answer": f"A{i}"} for i in range(2)
+        ]
+        monkeypatch.setattr(server, "_evaluate_module", lambda: evaluate)
+        monkeypatch.setattr(langfuse_integration, "get_dataset_items", lambda name: None)
+        # No prompt carries a testing/staging label: both variants N/A
+        # (production always runs, the label is never consulted for it).
+        monkeypatch.setattr(
+            langfuse_integration,
+            "prompt_exists",
+            lambda n, l: l == "production",
+        )
+        monkeypatch.setattr(agent, "chat", _FakeChat().chat)
+
+        data = _call("run_prompt_test")
+        assert data["tested"] == ["production"]
+        assert data["testing"]["status"] == "na"
+
+        lines = ab_log.read_text(encoding="utf-8").splitlines()
+        verdicts = [ln for ln in lines if ln.startswith("- ")]
+        assert len(verdicts) == 1
+        assert "R1/R2 / complete" in verdicts[0]
+        assert "Not tested" in verdicts[0]
+
+    def test_broken_log_path_never_changes_the_verdict(self, monkeypatch, ab_log):
+        """Fail-soft (the record_event contract): point the log at an
+        EXISTING DIRECTORY so the append raises — the verdict must come
+        back unchanged and no exception may escape."""
+        self._gate_on(monkeypatch)
+        monkeypatch.setenv("RAG_AB_LOG", str(ab_log.parent / "a-directory"))
+        (ab_log.parent / "a-directory").mkdir()
+        evaluate = _FakeEvaluate(usage_error="dataset has no questions")
+        self._wire_r1_r2(monkeypatch, evaluate)
+
+        data = _call("run_prompt_test")  # must not raise
+
+        assert data["status"] == "aborted"
+        assert "no questions" in data["reason"]
+        assert not ab_log.exists()

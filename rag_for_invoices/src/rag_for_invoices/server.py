@@ -88,6 +88,10 @@ a store other code still needs.
 from __future__ import annotations
 
 import importlib.util
+import logging
+import os
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -96,7 +100,7 @@ from fastmcp import FastMCP
 from . import langfuse_integration
 from . import observability
 from . import skills  # single-source the injected-skill name (finding #2)
-from .config import load_config
+from .config import PACKAGE_DIR, load_config
 from .ingestion import loop
 from .ingestion.preprocessing.attempt_store import AttemptStore
 from .prompts import prompt_names
@@ -104,6 +108,8 @@ from .storage import bm25_search as _bm25_rank
 from .storage import normalize_score as _confidence
 
 mcp = FastMCP("rag-for-invoices")
+
+logger = logging.getLogger(__name__)
 
 
 @mcp.tool
@@ -577,6 +583,61 @@ def _load_gold_dataset() -> tuple[list[dict[str, Any]], str]:
     return rows, f"local:{evaluate.DEFAULT_DATASET}{note}"
 
 
+# ── P4.4: A/B verdict log ─────────────────────────────────────────────────
+# One line per verdict — a completed run, an abort, the "no change" report
+# alike — appended to AB_LOG.md. Per the P4.4 spec deviation (operator
+# decision) this local log is the ONLY verdict writeback: Langfuse receives
+# no A/B verdict event. Gate refusals are NOT logged: a refusal is not a
+# verdict.
+
+
+def _ab_log_path() -> Path:
+    """``$RAG_AB_LOG`` when set, else ``<package>/logs/AB_LOG.md``.
+
+    Resolved at call time (never at import), mirroring
+    ``observability.default_event_path`` — tests and the operator can
+    redirect the log without patching module state."""
+    raw = os.environ.get("RAG_AB_LOG", "").strip()
+    if raw:
+        return Path(raw)
+    return PACKAGE_DIR / "logs" / "AB_LOG.md"
+
+
+# One lock keeps in-process verdict lines whole (tool calls may land on
+# different worker threads); across processes the write is a single short
+# line in append mode, the same argument as observability._write_lock.
+_ab_write_lock = threading.Lock()
+
+_AB_LOG_HEADER = (
+    "# AB_LOG — one line per run_prompt_test verdict (R1/R2 or R3 run).\n"
+    "# Append-only audit trail of prompt decisions; see RUNBOOK.md → A/B.\n"
+)
+
+
+def _log_ab_verdict(run_kind: str, response: dict[str, Any]) -> None:
+    """Append one line to AB_LOG.md for an A/B verdict.
+
+    Fail-soft, exactly like ``observability.record_event``: a broken log
+    path must never change the verdict or escape as a tool error — the
+    MCP contract here is "the failure result is a clear value, never an
+    exception", and a log hiccup is not a verdict either way."""
+    detail = response.get("reason") or response.get("summary") or "<no detail>"
+    outcome = response.get("status", "complete")
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    line = f"- {ts} — {run_kind} / {outcome}: {detail}\n"
+    try:
+        path = _ab_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = not path.exists()
+        with _ab_write_lock:
+            with path.open("a", encoding="utf-8") as fh:
+                if fresh:
+                    fh.write(_AB_LOG_HEADER)
+                fh.write(line)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("AB_LOG append failed (%s): %s", run_kind, exc)
+
+
 def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
     """The R3 gold A/B: same pinned prompt on both arms, skills differ.
 
@@ -620,11 +681,13 @@ def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
             f"{label}: missing {', '.join(missing)}"
             for label, missing in missing_by_label.items()
         )
-        return {
+        response = {
             "experiment": _AB_TEST_EXPERIMENT,
             "status": "aborted",
             "reason": f"no fully-present prompt label to pin — {detail}",
         }
+        _log_ab_verdict("R3", response)
+        return response
 
     # ── 2) Per-arm skill gates (spec §5). ──
     # Production always runs: a skill without a ``production`` version
@@ -648,11 +711,13 @@ def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
     try:
         rows, dataset_source = _load_gold_dataset()
     except Exception as exc:  # noqa: BLE001 — report, never escape
-        return {
+        response = {
             "experiment": _AB_TEST_EXPERIMENT,
             "status": "aborted",
             "reason": f"dataset: {type(exc).__name__}: {exc}",
         }
+        _log_ab_verdict("R3", response)
+        return response
 
     # ── 4) Arms: identical prompt pin & rows, skill text is the variable.
     evaluate = _evaluate_module()
@@ -724,12 +789,18 @@ def _run_skill_gold_ab(prompt_names: list[str]) -> dict[str, Any]:
             elif "reason" in entry:
                 parts.append(f"{arm}: {entry['reason']}")
         response["summary"] = f"R3 skills A/B: {', '.join(parts)}"
+    _log_ab_verdict("R3", response)
     return response
 
 
 @mcp.tool
 def run_prompt_test(skills: bool = False) -> dict[str, Any]:
     """Run the gold dataset against every variant that exists in Langfuse.
+
+    Operator gate (P4.4): ``AB_TEST_OPERATOR`` must be on for this
+    process, otherwise the tool refuses with the abort shape below —
+    BEFORE any dataset load, prompt lookup, or log write. A refusal is
+    not a verdict: zero runs, and no AB_LOG.md line.
 
     ``skills=False`` (default) — the classic R1/R2 prompt A/B: always
     runs "production" (degrades to the hardcoded fallbacks if Langfuse
@@ -775,6 +846,22 @@ def run_prompt_test(skills: bool = False) -> dict[str, Any]:
     from . import langfuse_integration
     from .prompts import prompt_names
 
+    # P4.4 operator gate: an A/B experiment is a deliberate act, not a
+    # convenience. Until AB_TEST_OPERATOR is on, refuse BEFORE any
+    # dataset load, prompt lookup, or log write — zero runs, zero
+    # verdicts, no AB_LOG entry. One gate here covers R1/R2 and the
+    # R3 skills branch alike.
+    if not load_config().ab_test_operator:
+        return {
+            "experiment": _AB_TEST_EXPERIMENT,
+            "status": "aborted",
+            "reason": (
+                "A/B testing is disabled: AB_TEST_OPERATOR is not on for "
+                "this process. Enable it (see RUNBOOK.md → A/B) to run "
+                "experiments from this box."
+            ),
+        }
+
     if skills:
         return _run_skill_gold_ab(prompt_names())
 
@@ -782,11 +869,13 @@ def run_prompt_test(skills: bool = False) -> dict[str, Any]:
     try:
         rows, dataset_source = _load_gold_dataset()
     except Exception as exc:  # noqa: BLE001 — report the failure, never escape it
-        return {
+        response = {
             "experiment": _AB_TEST_EXPERIMENT,
             "status": "aborted",
             "reason": f"dataset: {type(exc).__name__}: {exc}",
         }
+        _log_ab_verdict("R1/R2", response)
+        return response
 
     # Determine which variants to run. Production always runs (the prompt
     # resolver degrades to the hardcoded fallback when Langfuse is off or
@@ -857,6 +946,7 @@ def run_prompt_test(skills: bool = False) -> dict[str, Any]:
     else:
         response["summary"] = f"All 3 variants tested: {', '.join(tested)}."
 
+    _log_ab_verdict("R1/R2", response)
     return response
 
 

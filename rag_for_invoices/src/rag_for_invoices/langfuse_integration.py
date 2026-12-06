@@ -96,7 +96,10 @@ INGESTION_EVENT_NAME = "extraction_attempt"
 FALLBACK_EVENT_NAME = "pipeline_fallback"
 
 # A/B: fraction of drawn runs that may be served the "staging" canary variant.
-DEFAULT_AB_RATIO = 0.5
+# P4.4: default 0 — the gate is an explicit operator act (spec: PROD default
+# is 0), not a background probability; rollback of a promotion = back to 0
+# (RUNBOOK.md), and the run's verdict lands in AB_LOG.md.
+DEFAULT_AB_RATIO = 0.0
 _AB_RATIO_ENV = "LANGFUSE_AB_RATIO"
 
 # The A/B variant of the run currently executing (one draw per run, see
