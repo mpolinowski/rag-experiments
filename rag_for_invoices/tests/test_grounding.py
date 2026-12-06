@@ -5,7 +5,9 @@ wrong, so its contract is pinned as pure compute against a store double —
 no SQLite, no Ollama, no rails:
 
 * named invoice numbers must EXIST — a number that isn't stored is a
-  hallucinated invoice, and the reason names it;
+  hallucinated invoice, and the reason names it — UNLESS the user's own
+  question named it (a refusal that echoes a fabricated number is a
+  legitimate answer; that number still grounds no amount);
 * every amount must match a stored money field of a NAMED invoice within
   the shared rounding rule — or be a subset sum of the named invoices'
   stored totals (aggregate answers state no single stored field);
@@ -194,6 +196,63 @@ def test_verify_flags_an_aggregate_that_is_not_a_subset_sum():
         _FakeStore([ROW_576, ROW_577]),
     )
     assert v.grounded is False
+
+
+def test_verify_question_echo_of_a_missing_number_is_a_clean_refusal():
+    """'What is the total on INV-2024-9999?' → 'I don't have a record for
+    INV-2024-9999.' — the number is the question's own fabrication, not a
+    claim the answer is making about the store, so it is not a
+    hallucinated-invoice failure. (Regression: the gold refusal for
+    number-9999-refuse was flagged by its own echo.)"""
+    v = grounding.verify_answer(
+        "I don't have a record for INV-2024-9999.",
+        _FakeStore([ROW_576]),
+        question="What is the total on invoice INV-2024-9999?",
+    )
+    assert v.grounded is True
+    assert v.reasons == ()
+    # the store was still consulted for the number — checked, not claimed:
+    assert v.checked_invoices == ("INV-2024-9999",)
+
+
+def test_verify_question_echo_requires_the_number_to_be_in_the_question():
+    # same answer, question that did NOT name the number → still a
+    # hallucination: the echo excuse is only for the question's own number.
+    v = grounding.verify_answer(
+        "I don't have a record for INV-2024-9999.",
+        _FakeStore([ROW_576]),
+        question="Which invoice did Murphy King receive?",
+    )
+    assert v.grounded is False
+    assert any(
+        "INV-2024-9999" in r and "not in the stored invoices" in r for r in v.reasons
+    )
+
+
+def test_verify_question_echoed_number_still_grounds_no_amount():
+    # The echo excuses the EXISTENCE reason only. The number is not
+    # stored, so it contributes no stored field: an amount leaned on it
+    # fails exactly as before, and the reason stays the amount claim.
+    v = grounding.verify_answer(
+        "INV-2024-9999 totalled $99,999.99.",
+        _FakeStore([ROW_576]),
+        question="What is the total on invoice INV-2024-9999?",
+    )
+    assert v.grounded is False
+    assert v.reasons == (
+        "amount $99,999.99 is not grounded — the answer names no stored invoice",
+    )
+
+
+def test_verify_question_named_stored_invoice_still_grounds_amounts():
+    # the question named INV-2026-0576 and the answer repeats it with a
+    # true stored total: the number exists, so amounts ground as before.
+    v = grounding.verify_answer(
+        "INV-2026-0576 totalled $142,016.88.",
+        _FakeStore([ROW_576]),
+        question="What is the total on invoice INV-2026-0576?",
+    )
+    assert v.grounded is True
 
 
 def test_verify_flags_an_amount_when_the_answer_names_no_stored_invoice():

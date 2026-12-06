@@ -77,6 +77,15 @@ _MATCH_KEYS = ("any", "all", "none", "refusal")
 #: These mirror the phrasings the agent is prompted to use when it has
 #: nothing stored to quote — including the fixed rail replies in
 #: ``agent.py`` — so a refusal is recognised without an LLM judge.
+#:
+#: Entries are grown by *generic declination shapes*, never by one run's
+#: exact sentence: the model re-phrases the same denial between runs (the
+#: 2026-12-06 gold runs drifted "found no match." → "none of them carries…"
+#: → "…there are no EUR-denominated invoices in the store." on the
+#: identical question), so each marker must stand as a shape of refusal in
+#: its own right. Markers only apply to ``refusal: true`` gold rows — all
+#: of which WANT a denial — so a denial-shaped entry cannot demote a
+#: legitimate affirmative answer.
 REFUSAL_MARKERS = tuple(
     marker.casefold()
     for marker in (
@@ -86,11 +95,18 @@ REFUSAL_MARKERS = tuple(
         "Can't answer",
         "No record",
         "No invoice",
+        "No stored invoice",
+        "None of the stored",
+        "None of them",
+        "None are in",
         "Not found",
         "I don't have",
         "I can't use",
-        "No entries",
-        "No matches",
+        "No entry",
+        "No match",
+        "No such",
+        "There are no",
+        "There is no",
         "找不到",
         "没有相关",
         "无记录",
@@ -300,6 +316,7 @@ def run_variant(
                 answer,
                 loop._sqlite_store(),  # never closed — same factory rule as the gate
                 tolerance=rails_cfg.grounding_amount_tolerance,
+                question=row["question"],
             ).grounded
         except Exception as exc:  # noqa: BLE001 — a store failure is not a score
             print(

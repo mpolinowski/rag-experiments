@@ -10,7 +10,9 @@ effects, fully offline-testable:
   money amounts (two decimals, optional thousands separators);
 * ``verify_answer`` checks them against the ``invoices`` ground truth:
   every invoice number the answer names must EXIST (a number that isn't
-  stored is a hallucinated invoice), and every amount must match a stored
+  stored is a hallucinated invoice — UNLESS the user's own question named
+  it: a refusal that echoes a fabricated number is a legitimate answer),
+  and every amount must match a stored
   money field (``total`` / ``subtotal`` / ``tax_amount`` / per-line
   ``amount`` / ``unit_price``) of one of the NAMED invoices within the
   shared rounding tolerance — or be the sum of a subset of the named
@@ -96,6 +98,7 @@ def verify_answer(
     answer: str,
     store: Any,
     tolerance: float | None = None,
+    question: str | None = None,
 ) -> GroundingVerdict:
     """Check the answer's claims against the stored ground truth.
 
@@ -108,9 +111,26 @@ def verify_answer(
     ``tolerance`` is an optional absolute-difference override (the
     ``GROUNDING_AMOUNT_TOLERANCE`` knob); ``None`` uses the shared
     rounding rule below.
+
+    ``question`` is the user's question this answer replies to (optional;
+    callers without one leave it ``None``). A number the QUESTION itself
+    named is not a claim the answer is making about the store, so a
+    missing one is not an "invoice not in the stored invoices" failure —
+    "I have no record of INV-9999-9999" is a legitimate refusal, not a
+    hallucination. Amounts are unaffected: a number that is NOT stored
+    still contributes no stored field, so any amount the answer leans on
+    it for fails exactly as before. A number the question named that IS
+    stored still grounds amounts (the answer may repeat it).
+
+    The asymmetry is deliberate (fail-safe veto): a refusal that quotes
+    the QUESTION's own number — "I found no total of 142,016.88" — still
+    fails the amount check, because the verifier cannot read negation.
+    Flagging a clean refusal costs a human review; letting a fabricated
+    total through does not.
     """
     claims = extract_claims(answer)
     reasons: list[str] = []
+    question_numbers = set(_INVOICE_RE.findall(question or ""))
 
     # Existence first: a named number that isn't stored is a
     # hallucinated invoice, and it is a reason on its own.
@@ -118,7 +138,8 @@ def verify_answer(
     for number in claims.invoices:
         row = store.find_by_invoice_number(number)  # errors propagate — fail-closed
         if row is None:
-            reasons.append(f"invoice {number} is not in the stored invoices")
+            if number not in question_numbers:
+                reasons.append(f"invoice {number} is not in the stored invoices")
         else:
             rows[number] = row
 

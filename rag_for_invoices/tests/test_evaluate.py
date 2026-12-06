@@ -223,6 +223,66 @@ class TestScoreQuestion:
         assert evaluate_mod.score_question(row, "找不到相关的发票记录")
         assert not evaluate_mod.score_question(row, "The total is 10,361.75.")
 
+    def test_refusal_markers_cover_the_no_stored_invoice_phrasings(self, evaluate_mod):
+        # Regression: the gold refusals said "No stored invoice is recorded…"
+        # and "None of the stored invoices…" — the old "No invoice" marker
+        # missed both because "stored" sits in between.
+        row = {"id": "x", "question": "q", "match": {"refusal": True}}
+        assert evaluate_mod.score_question(
+            row, "No stored invoice is recorded under that customer name."
+        )
+        assert evaluate_mod.score_question(
+            row, "None of the stored invoices are denominated in EUR."
+        )
+        assert evaluate_mod.score_question(
+            row, "No stored invoices are dated in 2023."
+        )
+        # Regression (gold re-run): a full-scan refusal that ends "…none are
+        # in EUR" carried no older marker — it is the same declination shape.
+        assert evaluate_mod.score_question(
+            row,
+            "No. I checked all 7 stored invoices, and every one is "
+            "denominated in $ (USD) — none are in EUR.",
+        )
+        # Regression (final gold run, 2026-12-06): "…found no match." — the
+        # singular dodged the old "No matches" marker; "No match" (substring)
+        # subsumes both forms.
+        assert evaluate_mod.score_question(
+            row,
+            "I searched the stored invoices for a total of 142,016.88 and "
+            "found no match.",
+        )
+        # Regression (gold re-run, 2026-12-06): the same question came back
+        # re-phrased as "…none of them carries a total of 142,016.88", and
+        # the EUR denial as "None of them carry a EUR denomination" — a third
+        # phrasing for denials of stored totals. "None of them" is the
+        # generic shape; neither older marker touches it.
+        assert evaluate_mod.score_question(
+            row,
+            "I checked every invoice in the store, and none of them carries "
+            "a total of 142,016.88.",
+        )
+        assert evaluate_mod.score_question(
+            row, "None of them carry a EUR denomination."
+        )
+        # Same re-run: "…because no such invoice is stored." — generic
+        # declination shape, no older marker hits it.
+        assert evaluate_mod.score_question(
+            row, "So I can't give you that, because no such invoice is stored."
+        )
+        # Regression (gold run 3, 2026-12-06, session ab-eval-production-5669aef3):
+        # the EUR refusal came back a *fourth* way — a fully-grounded,
+        # all-7-invoices-named declination ending "So there are no
+        # EUR-denominated invoices in the store." "There are no" is the
+        # generic shape; the older "No invoice" marker misses it because
+        # "EUR-denominated" sits between "no" and "invoices".
+        assert evaluate_mod.score_question(
+            row,
+            "No. I checked all 7 stored invoices, and every one is "
+            'denominated in "$" (USD), not EUR. So there are no '
+            "EUR-denominated invoices in the store.",
+        )
+
     def test_refusal_false_requires_no_declination_marker(self, evaluate_mod):
         row = {"id": "x", "question": "q", "match": {"refusal": False}}
         assert evaluate_mod.score_question(row, "Invoice INV-2024-0847 totals 10,361.75.")

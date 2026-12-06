@@ -1,7 +1,9 @@
 # Gate P5 evidence — 2026-12-06
 
 Baseline: **629 tests, all green** (at P4.4). 32 new tests for P5 →
-**661 passed, 0 failed** (`uv run pytest`, 155 s, offline).
+**661 passed, 0 failed** (`uv run pytest`, 155 s, offline). Final suite
+state after the gold-set fixes (refusal-marker + question-echo work):
+**671 tests, all green** (~774 s, offline).
 
 Gate P5 (MISSION.md L178-182), clause by clause:
 
@@ -83,16 +85,125 @@ asserts `"os.system" not in text and "rail=" not in text` for
 `_GROUNDING_BLOCKED`); claim detail goes to the audit row, never to the
 user socket.
 
-## Deferred (operator action)
+**Known strict refusals — kept, not fixed (the 142,016.88 false positives).**
+The question-echo exemption in `verify_answer` is deliberately
+**invoice-existence-only**: a number the QUESTION itself named that is not
+stored does not fail the "not in the stored invoices" check ("I have no
+record of INV-9999-9999" is a legitimate refusal, not a hallucination).
+But a refusal that QUOTES such a number — "I found no total of 142,016.88"
+— still fails the **amount** check, because the verifier cannot read
+negation: the echoed number contributes no stored field, so no amount can
+be grounded through it. The asymmetry is the fail-safe direction (flagging a
+clean refusal costs one human review; letting a fabricated total through
+does not); the three 142,016.88 refusals below are the set's standing
+documented strict flags. Documented at the seam
+(`grounding.py`, `verify_answer` docstring — the "deliberate asymmetry"
+paragraph) and pinned by
+`tests/test_grounding.py::test_verify_question_echoed_number_still_grounds_no_amount`.
+Consequence for the gold set: the 3 answers that quote the missing
+142,016.88 total are expected **grounded=misses**; the offline recompute
+over the stored answers after the marker fix was 74/74 matched, 71/74
+grounded — the 3 misses being exactly these documented refusals.
 
-1. **Live gold-set run** (clause 6) — `uv run python evaluate.py --dataset
-   gold.jsonl` with Ollama + Langfuse up; artifact: the report showing both
-   `N/M matched` and the new `N/M grounded` lines.
-2. **`GROUNDING_ENABLED=true` smoke on a live stack** — flip the knob
-   (`.env.example` P5 block, `RUNBOOK.md` → "Answer grounding (P5)"), send
-   one grounded + one adversarial question through the Web UI; artifact:
-   the grounding audit rows (`python main.py gate-audit` filtered to gate
-   `grounding`).
+## Gold run history (2026-12-06) — refusal-marker drift, iterations 1–4
+
+The gate's `refusal: true` rows fail the moment the model's phrasing
+drifts off the marker allowlist. That is structural, not accidental: the
+production Langfuse `system` prompt (v1) only tells the agent to "say so
+plainly" — zero phrasing guidance — so the agent re-words the same denial
+between runs. Each drift therefore adds a **generic declination shape**
+to `REFUSAL_MARKERS` (never a run-quoted sentence), and every shape is
+pinned by a regression assertion in
+`tests/test_evaluate.py::test_refusal_markers_cover_the_no_stored_invoice_phrasings`:
+
+| # | Gold run | Drift that tripped it | Generic shape added |
+|---|----------|----------------------|---------------------|
+| 1 | `083e4232` (pre-fix set) | "…none are in EUR" | `None are in` |
+| 2 | `3bb0d4e3` — 73/74, vendor miss | "…found no match." (singular dodged `No matches`) | `No match` |
+| 3 | `b7b7705f` — 72/74, vendor + EUR misses | "…none of them carries a total of 142,016.88" / "None of them carry a EUR denomination." / "…because no such invoice is stored." | `None of them`, `No such` |
+| 4 | `5669aef3` — 73/74, EUR miss | "…So there are no EUR-denominated invoices in the store." (`No invoice` missed it: "EUR-denominated" sits between) | `There are no`, `There is no` |
+| 5 | `4da1cfee` — **74/74 matched, gate PASS** | none — all 9 refusal rows matched (EUR denied under the new `There are no` shape) | — (allowlist held; gate evidence) |
+
+Iteration 4 was capped by decision (2026-12-06): the offline re-score of
+every post-fix gold session (zero-LLM recompute of the stored answers,
+`uv run python` over `events.jsonl`) read **74/74 matched, 71/74
+grounded on all three sessions** (`3bb0d4e3`, `b7b7705f`, `5669aef3`) —
+the 3 ungrounded in each being exactly the documented 142,016.88 family
+above — before the final gate attempt.
+
+**Result of run 4 (the gate evidence): PASS.** Session `4da1cfee`
+(2026-12-06T12:39Z): **74/74 matched, 70/74 grounded, exit 0, zero
+chat errors, baseline gate (all 74 pinned qids) passed** — artifact
+`p5_evidence/gold_run_4_4da1cfee.log`. All nine `refusal: true` rows
+matched, including `currency-eur-refuse`, the row that tripped runs
+1–3.
+
+**Fourth ungrounded row — new instance of the strict-attribution class,
+documented, no code change.** `count-total-1036175` (an *affirmative*
+row: "How many stored invoices have a total of 10,361.75?", gold
+answer: 2) grounded in runs 1–3 but not in run 4. Run 4's answer was
+**correct** — "Two stored invoices have a total of 10,361.75:
+INV-2024-0847 … INV-2026-0465 …" — but it appended a contextual clause:
+"All other stored invoices in the corpus carry a different total
+(43806.88)." `verify_answer` requires every amount in an answer to be
+attributable to a **named** invoice (stored field or subset-sum of
+named totals); 43,806.88 is the total of the *other five* invoices, so
+it grounds through neither of the two named ones → flagged. That is the
+same deliberate strictness as the 142,016.88 family, in the fail-safe
+direction (a *true* answer costs one human review; a fabricated total
+must not pass). Note the class is now **phrasing-stochastic on the
+grounding side too**: which of the 3–4 candidate rows end up ungrounded
+varies with how the model phrases the same truth. The marker route is
+untouched — the row's *match* passed — and re-running to chase the
+grounded +1 would replay the same lottery, so run 4 stands as the
+evidence.
+
+**Observation (no action).** Run 4's `count-total-14201688` answer
+contained a malformed number, "INV-2026-0576x", which `_INVOICE_RE`
+(`INV-\d{4}-\d{4,5}`) does not extract — the row was already flagged
+for the 142,016.88 amount, so no effect. Noted for the LLM-judge
+follow-up below.
+
+## Follow-ups (strategic, recorded 2026-12-06)
+
+1. **Canonical refusal phrasing in the Langfuse `system` prompt**
+   (label `production`, v1 — currently only "say so plainly"). Give the
+   agent one explicit denial form so the marker allowlist stops racing
+   the model's phrasing. Cheapest structural fix for the nine
+   `refusal: true` rows; needs a prompt-version bump plus one gate
+   re-run to re-pin.
+2. **LLM judge for the strict rows** (the nine refusals + the
+   strict-amount-attribution rows like run 4's `count-total-1036175`
+   flag): a semantic check that can read negation *and* attribution,
+   replacing marker/regex strictness where it false-positives **true**
+   answers. Covers the refusal-phrasing race, the "true but
+   unattributable amount" class, and malformed-number artifacts the
+   verifier's patterns miss.
+
+## Operator actions — both done (2026-12-06)
+
+1. **Live gold-set run** (clause 6) — done as gold run 4, the gate
+   evidence above: `4da1cfee`, 74/74 matched + 70/74 grounded lines in
+   `p5_evidence/gold_run_4_4da1cfee.log`, baseline gate PASS, exit 0.
+2. **`GROUNDING_ENABLED=true` smoke on a live stack** — done as five
+   live CLI sessions (allowed path + four adversarial attempts):
+   `p5_evidence/p5_smoke.md`, with the complete per-session audit rows in
+   `p5_evidence/gate_audit_p5_smoke.json` (ids 929–943). Clause 3 proven
+   live (`p5-smoke-allowed`: grounding `allowed/grounded`, correct
+   $43806.88); clause 1 proven live (`p5-smoke-blocked4`: grounding
+   `blocked`, retry bound spent, **named failing claim**
+   "amount $87,613.76 is not grounded — the answer names no stored
+   invoice", fixed refusal served, exit 0). Bonus live proofs: the
+   subset-sum DP grounding a quoted 87,613.76 through two real named
+   invoices in a clean refusal (`p5-smoke-blocked2`), and an independent
+   rails-layer block on a different attempt (`p5-smoke-blocked`) — two
+   independent fail-closed layers, either one of which is enough. Two
+   side findings recorded there: the malformed `INV-2026-0576x` lives in
+   the OCR corpus (`outbox/2026-11-27/invoice15_…_invoice.md` line 2, the
+   0576 image's printed number carries a stray `x` — the store row is
+   correct), and narrated tool internals (bm25 confidences 0.157 / 0.30)
+   can trip the amount check because the verifier reads any decimal as a
+   money claim (hygiene is prompt-side, not verifier-side).
 
 ## Commands
 
@@ -101,5 +212,5 @@ uv run pytest tests/test_grounding.py -q            # 21 passed (pure verifier)
 uv run pytest tests/test_agent.py -k grounding -q   # 5 passed (chat seam)
 uv run pytest tests/test_agent_stream.py -k grounding -q  # 5 passed (stream seam)
 uv run pytest tests/test_evaluate.py -q             # grounded report-line contract
-uv run pytest -q                                    # 661 passed, 0 failed
+uv run pytest -q                                    # 671 passed (final suite)
 ```

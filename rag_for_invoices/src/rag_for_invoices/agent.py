@@ -485,6 +485,7 @@ def _ground_answer(
                 current,
                 _grounding_store(),
                 tolerance=cfg.grounding_amount_tolerance,
+                question=question,
             )
         except Exception as exc:  # noqa: BLE001 — a store failure is a gate failure
             logger.error("grounding gate STORE ERROR (fail-closed): %r", exc)
@@ -861,6 +862,7 @@ def chat_stream(
                 content,
                 _grounding_store(),
                 tolerance=cfg.grounding_amount_tolerance,
+                question=question,
             )
         except Exception as exc:  # noqa: BLE001 — the socket must close clean
             logger.error("grounding gate STORE ERROR (veto-only): %r", exc)
