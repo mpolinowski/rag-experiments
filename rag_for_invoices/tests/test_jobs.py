@@ -612,6 +612,90 @@ class TestReprocess:
         # Same bytes all the way through.
         assert second.read_bytes() == moved.read_bytes() == (INBOX / "invoice13.jpg").read_bytes()
 
+    def test_successful_reprocess_of_quarantined_copy_archives_resolved(
+        self, tmp_path, store, monkeypatch,
+    ):
+        """A review-queue copy that wins on reprocess must not vanish.
+        ``_move_original`` already consumes it into the day dir and the
+        success path deletes the job row — without the archive the case
+        would leave the review queue with only the event log remembering
+        it. It lands under ``quarantine/resolved/`` instead: gone from the
+        open work, visible as a resolved trace."""
+        outbox = tmp_path / "outbox"
+        quarantine = outbox / "quarantine"
+        quarantine.mkdir(parents=True)
+        copy = quarantine / "invoice1_original.jpg"
+        copy.write_bytes((INBOX / "invoice1.jpg").read_bytes())
+        with JobStore(db_path=store.db_path) as job:
+            job.upsert(copy, STATE_MANUAL_REVIEW, detail=f"ERROR — quarantined: {copy}")
+
+        _mock_generate_dispatch(monkeypatch, _b64_to_kind(INBOX, {"invoice1.jpg": "good"}))
+
+        report = loop.reprocess(copy, store, outbox=outbox)
+
+        assert report["extraction_status"] == OUTCOME_SUCCESS
+        # The queue copy is consumed by _move_original into the day dir…
+        assert not copy.exists()
+        assert Path(report["original_path"]).name == "invoice1_original_original.jpg"
+        # …and the job row is deleted with it…
+        assert self._job_row(store, copy) is None
+        # …but the bytes survive as the resolved archive…
+        resolved = quarantine / "resolved" / "invoice1_original.jpg"
+        assert report["quarantine_resolved"] == str(resolved)
+        assert resolved.read_bytes() == (INBOX / "invoice1.jpg").read_bytes()
+        # …and the queue reads clean: no open files, the case under resolved.
+        queue = loop.quarantine_list(store, outbox)
+        assert queue["files"] == []
+        assert queue["resolved"] == ["invoice1_original.jpg"]
+        assert queue["jobs"] == []
+
+
+# -- _archive_resolved_copy: the unit around the archive -------------------------
+
+
+class TestArchiveResolvedCopy:
+    def _setup(self, tmp_path) -> tuple[Path, Path, Path, dict]:
+        outbox = tmp_path / "outbox"
+        quarantine = outbox / "quarantine"
+        quarantine.mkdir(parents=True)
+        image = quarantine / "invoice1_original.jpg"
+        image.write_bytes(b"img-bytes")
+        day = tmp_path / "2026-12-06"
+        day.mkdir()
+        src = day / "invoice1_original_original.jpg"
+        src.write_bytes(b"img-bytes")
+        report = {"original_path": str(src)}
+        return image, outbox, src, report
+
+    def test_non_quarantine_source_is_a_noop(self, tmp_path):
+        outbox = tmp_path / "outbox"
+        day = tmp_path / "2026-12-06"
+        day.mkdir()
+        src = day / "invoice1_original.jpg"
+        src.write_bytes(b"img-bytes")
+        inbox_image = tmp_path / "inbox" / "invoice1.jpg"
+        report = {"original_path": str(src)}
+
+        assert loop._archive_resolved_copy(inbox_image, report, outbox) is None
+        assert not (outbox / "quarantine").exists()
+
+    def test_missing_original_is_a_noop(self, tmp_path):
+        image, outbox, src, _ = self._setup(tmp_path)
+        src.unlink()
+
+        assert loop._archive_resolved_copy(image, {}, outbox) is None
+        assert not (outbox / "quarantine" / "resolved").exists()
+
+    def test_collision_gets_a_suffix_like_quarantine(self, tmp_path):
+        image, outbox, src, report = self._setup(tmp_path)
+
+        first = loop._archive_resolved_copy(image, report, outbox)
+        second = loop._archive_resolved_copy(image, report, outbox)
+
+        assert first == outbox / "quarantine" / "resolved" / "invoice1_original.jpg"
+        assert second == outbox / "quarantine" / "resolved" / "invoice1_original_1.jpg"
+        assert second.read_bytes() == b"img-bytes"
+
 
 # -- quarantine_list: the operator's review queue -------------------------------
 
@@ -626,6 +710,7 @@ class TestQuarantineList:
             "quarantine_dir": str(outbox / "quarantine"),
             "jobs": [],
             "files": [],
+            "resolved": [],
         }
 
     def test_terminal_rows_newest_first_plus_sorted_files(self, tmp_path, store):
@@ -835,6 +920,32 @@ class TestCliReprocess:
         assert f"reprocessed {report['original_path']}\n" in out
         assert "  status:   ERROR\n" in out
         assert f"  quarantined: {quarantine}\n" in out
+
+    def test_resolved_archive_is_shown_when_a_queue_copy_was_consumed(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        image = tmp_path / "quarantine" / "invoice1_original.jpg"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"img")
+        resolved = tmp_path / "outbox" / "quarantine" / "resolved" / "invoice1_original.jpg"
+        report = {
+            "cycle": 2,
+            "extraction_status": "SUCCESS",
+            "best": {"attempt": 1, "score": 0.9, "outcome": "SUCCESS", "config": {}},
+            "row_id": 7,
+            "chunks": 4,
+            "original_path": str(tmp_path / "day" / "invoice1_original_original.jpg"),
+            "quarantine_resolved": str(resolved),
+        }
+        self._patch(monkeypatch, report=report)
+
+        code = cli.main(["reprocess", str(image)])
+
+        out = capsys.readouterr().out
+        assert code == 0
+        assert (
+            f"  resolved:   {resolved}  (archived; out of the review queue)\n" in out
+        )
 
     def test_reprocess_exception_is_reported_store_still_closed(
         self, tmp_path, monkeypatch, capsys,

@@ -933,7 +933,12 @@ def _settle_job(image: Path, report: dict, outbox: Path, job: JobStore) -> dict:
     ``MANUAL_REVIEW``: the day-dir original is copied to the quarantine
     dir and the job row keeps the note. A plain winner — or a kept-previous rerun
     of one — needs no human, so the row is deleted and the attempt table
-    stays the audit trail.
+    stays the audit trail. A *successful reprocess of a review-queue copy*
+    additionally archives that copy's bytes under
+    ``<outbox>/quarantine/resolved/`` (``quarantine_resolved`` in the
+    report): ``_move_original`` already carried it into the day dir, so
+    without the archive the item would leave the review queue with no
+    trace at the quarantine location — only the event log.
 
     The rail-``error`` fail-open case deliberately lands here as success:
     the row was written, and an unattended batch must not start flagging
@@ -956,7 +961,43 @@ def _settle_job(image: Path, report: dict, outbox: Path, job: JobStore) -> dict:
         report["quarantine"] = str(dest)
     else:
         job.remove(image)
+        resolved = _archive_resolved_copy(image, report, outbox)
+        if resolved is not None:
+            report["quarantine_resolved"] = str(resolved)
     return report
+
+
+def _archive_resolved_copy(image: Path, report: dict, outbox: Path) -> Path | None:
+    """Archive a successfully-resolved review-queue copy under
+    ``<outbox>/quarantine/resolved/``.
+
+    ``_move_original`` has already carried the copy into the day dir
+    (``report["original_path"]``), and the job row is deleted by the caller
+    — so both queue entries (top-level quarantine file + job row) vanish.
+    The archive is a byte copy, not the reference: the day-dir original and
+    any tracking-row ``original_path`` keep pointing at the day dir. The
+    ``resolved/`` subdir is outside ``quarantine_list``'s top-level file
+    scan, so the queue reads clean while the trace stays where the queue
+    lives. Collisions (a re-resolve of the same stem) get a ``_1``, ``_2``,
+    ... suffix, exactly like ``_quarantine_original``.
+
+    Returns the archive path, or ``None`` when the source was not a copy in
+    the review queue (the common case: reprocess from inbox or day dir)."""
+    quarantine = Path(outbox) / "quarantine"
+    if image.resolve().parent != quarantine.resolve():
+        return None
+    src = Path(report.get("original_path") or "")
+    if not src.is_file():
+        return None
+    dest_dir = quarantine / "resolved"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / image.name
+    counter = 1
+    while dest.exists():
+        dest = dest_dir / f"{image.stem}_{counter}{image.suffix}"
+        counter += 1
+    dest.write_bytes(src.read_bytes())
+    return dest
 
 
 def _process_one_image(
@@ -1097,18 +1138,26 @@ def quarantine_list(store: AttemptStore, outbox: str | Path | None = None) -> di
 
     Every job row in a terminal state (``MANUAL_REVIEW`` with its review
     note, ``ERRORED`` with its crash text, newest first) plus the quarantine
-    dir's contents. ``outbox`` defaults to the config's outbox dir; the
-    quarantine dir is ``<outbox>/quarantine/``."""
+    dir's contents (top-level files only — the ``resolved/`` archive subdir
+    is listed separately as ``resolved``). ``outbox`` defaults to the
+    config's outbox dir; the quarantine dir is ``<outbox>/quarantine/``."""
     if outbox is None:
         outbox = load_config().outbox_dir
     quarantine = Path(outbox) / "quarantine"
     files = sorted(p.name for p in quarantine.iterdir() if p.is_file()) if quarantine.is_dir() else []
+    resolved_dir = quarantine / "resolved"
+    resolved = (
+        sorted(p.name for p in resolved_dir.iterdir() if p.is_file())
+        if resolved_dir.is_dir()
+        else []
+    )
     with JobStore(db_path=store.db_path) as job:
         jobs = [row for row in job.list() if row["state"] in TERMINAL_STATES]
     return {
         "quarantine_dir": str(quarantine),
         "jobs": jobs,
         "files": files,
+        "resolved": resolved,
     }
 
 

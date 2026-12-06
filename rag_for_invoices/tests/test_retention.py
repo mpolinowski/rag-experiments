@@ -154,12 +154,15 @@ def test_outbox_artifacts_find_live_archived_and_quarantine_copies(tmp_path):
     (outbox / "quarantine").mkdir()
     q = outbox / "quarantine" / "acme.png"
     q.write_bytes(b"q")
+    (outbox / "quarantine" / "resolved").mkdir()
+    qres = outbox / "quarantine" / "resolved" / "acme.png"
+    qres.write_bytes(b"q")
     (outbox / "archive" / "2025-12-01").mkdir(parents=True)
     arch = outbox / "archive" / "2025-12-01" / "acme_2025-12-01-000000_invoice.md"
     arch.write_text("old md")
 
     found = retention.outbox_artifacts("acme", ".png", outbox)
-    assert found == sorted({orig, proc, md, q, arch})
+    assert found == sorted({orig, proc, md, q, qres, arch})
 
 
 def test_outbox_artifacts_return_only_files_that_exist(tmp_path):
@@ -195,6 +198,8 @@ def test_erase_by_number_removes_row_chunks_and_every_produced_file(storage, tmp
 
     (outbox / "quarantine").mkdir()
     (outbox / "quarantine" / "acme.png").write_bytes(b"pixels")
+    (outbox / "quarantine" / "resolved").mkdir()
+    (outbox / "quarantine" / "resolved" / "acme.png").write_bytes(b"pixels")
 
     row_id, chunks = _seed_row(storage, source=source)
 
@@ -214,6 +219,7 @@ def test_erase_by_number_removes_row_chunks_and_every_produced_file(storage, tmp
         day / "acme_processed.png",
         day / "acme_2026-01-10-091500_invoice.md",
         outbox / "quarantine" / "acme.png",
+        outbox / "quarantine" / "resolved" / "acme.png",
     }
 
     # Every deletion actually landed.
@@ -223,6 +229,7 @@ def test_erase_by_number_removes_row_chunks_and_every_produced_file(storage, tmp
     assert not (src_dir / "acme.md").exists()
     assert not any(day.iterdir())
     assert not (outbox / "quarantine" / "acme.png").exists()
+    assert not (outbox / "quarantine" / "resolved" / "acme.png").exists()
     # The source image is the operator's input, not our output — it stays.
     assert source.exists()
 

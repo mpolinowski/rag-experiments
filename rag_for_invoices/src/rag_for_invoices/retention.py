@@ -110,10 +110,16 @@ def outbox_artifacts(stem: str, ext: str, outbox_dir: Path) -> list[Path]:
 
     Day-dir artifacts (``<stem>_original<ext>``, ``<stem>_processed<ext>``,
     ``<stem>_<timestamp>_invoice.md``) wherever they live — live day-dirs,
-    archived day-dirs — plus the quarantine copy ``<stem><ext>``. Only files
-    that actually exist are returned; what is already gone was already
-    deleted, and erasure must not pretend it removed something."""
-    candidates: list[Path] = [Path(outbox_dir) / "quarantine" / f"{stem}{ext}"]
+    archived day-dirs — plus the quarantine copy ``<stem><ext>`` and the
+    resolved-archive copy ``resolved/<stem><ext>`` (same invoice bytes, so
+    erasure must cover it). Only files that actually exist are returned;
+    what is already gone was already deleted, and erasure must not pretend
+    it removed something."""
+    quarantine = Path(outbox_dir) / "quarantine"
+    candidates: list[Path] = [
+        quarantine / f"{stem}{ext}",
+        quarantine / "resolved" / f"{stem}{ext}",
+    ]
     prefix, suffix = f"{stem}_", "_invoice.md"
     for day_dir in _day_dirs(Path(outbox_dir)):
         candidates.append(day_dir / f"{stem}_original{ext}")

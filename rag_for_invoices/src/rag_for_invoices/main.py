@@ -193,6 +193,8 @@ def _reprocess_text(report: dict) -> str:
     ]
     if report.get("quarantine"):
         lines.append(f"  quarantined: {report['quarantine']}")
+    if report.get("quarantine_resolved"):
+        lines.append(f"  resolved:   {report['quarantine_resolved']}  (archived; out of the review queue)")
     return "\n".join(lines)
 
 
@@ -324,8 +326,11 @@ def _quarantine_list(as_json: bool) -> int:
         return 0
     jobs = queue.get("jobs", [])
     files = queue.get("files", [])
+    resolved = queue.get("resolved", [])
     if not jobs and not files:
         print("review queue is empty — nothing needs a human.")
+        if resolved:
+            print(f"  (resolved archive: {', '.join(resolved)})")
         return 0
     print(f"review queue ({len(jobs)} job row(s), {len(files)} quarantined file(s)):")
     for job in jobs:
@@ -334,6 +339,8 @@ def _quarantine_list(as_json: bool) -> int:
             print(f"      note: {job['detail']}")
     for name in files:
         print(f"  quarantined  {name}")
+    if resolved:
+        print(f"  (resolved archive: {', '.join(resolved)})")
     print(f"  quarantine dir: {queue['quarantine_dir']}")
     return 0
 
