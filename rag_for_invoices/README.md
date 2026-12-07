@@ -61,12 +61,30 @@ cp .env.example .env             # .env.example documents every variable
 | `BM25_CONFIDENCE_CUTOFF` | `0.30` | raw BM25 score normalized to `[0,1)`; below this the agent skips the BM25 path and falls back to vector search |
 | `LANGFUSE_SECRET_KEY` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_BASE_URL` | empty | tracing (see below). **Leave empty to disable Langfuse entirely — the app runs fine without it.** |
 | `LANGFUSE_TRACING_ENVIRONMENT` | `development` | tag for Langfuse sessions |
-| `LANGFUSE_AB_RATIO` | `0.5` | fraction of drawn runs served the `staging` canary (the rest get `production`); `testing` is pin-only and never drawn |
+| `LANGFUSE_AB_RATIO` | `0` | fraction of drawn runs served the `staging` canary (the rest get `production`); `testing` is pin-only and never drawn |
 | `PROMPT_SYSTEM` / `PROMPT_RETRIEVAL_GUIDANCE` / `PROMPT_EXTRACTION_JSON` / `PROMPT_EXTRACTION_MD` | empty | prompt overrides; empty = in-code POC text in `prompts.py` |
 | `RAILS_ENABLED` | `true` | the guardrails safety gate on chat questions and finalized OCR text (local Ollama judge + regex backstop); `false` bypasses the gate entirely |
+| `GROUNDING_ENABLED` | `false` | **P5 answer grounding**: verifies invoice numbers and amounts in an answer against the SQL store before it ships. Ships dark by design — `evaluate.py` prints `N/M grounded` regardless of this knob; the gold-set evidence decides when to flip it |
+| `GROUNDING_MAX_RETRIES` | `1` | bounded re-prompt budget when the grounding gate fails (chat path; the SSE path is veto-only) |
+| `GROUNDING_AMOUNT_TOLERANCE` | empty | amount-claim tolerance; empty = built-in `max(0.02, 1% of the reference)` |
+| `AB_TEST_OPERATOR` | `false` | exposes the operator-only A/B promotion controls |
+| `CHAT_STREAM_BUFFERED` | `false` | `true` buffers SSE tokens until the output gates pass (a blocked answer is never half-streamed); `false` streams as generated and a veto lands after |
+| `DATA_DIR` | package dir | relocates `inbox/`, `outbox/`, `db/` together |
+| `DAILY_CHAT_BUDGET` | `500` | hard per-day cap on chat answers |
+| `CHAT_TIME_BUDGET_S` | `120` | hard wall-clock cap per chat answer |
+| `MAX_LOOP_STEPS` | `20` | hard cap on agent loop iterations |
+| `MAX_OUTPUT_CHARS` | `8000` | hard output-length cap — an over-length answer *fails*, it is never truncated |
+| `CHAT_RATE_LIMIT_PER_MIN` | `30` | per-session rate limit on the chat API/UI |
+| `CHAT_API_TOKEN` | empty | bearer token protecting `/`, `/ui` and `/chat`; empty = auth off (PoC default) |
+| `SESSION_TTL_S` / `SESSION_WINDOW_TURNS` | `1800` / `10` | chat session lifetime and context window |
+| `RETENTION_DAYS` | `90` | retention/erasure horizon for stored invoices |
+| `RAILS_TIMEOUT_S` / `RAILS_MAX_ATTEMPTS` | `30` / `1` | guardrails judge timeout and attempts |
+| `OLLAMA_TIMEOUT_S` / `OLLAMA_MAX_RETRIES` | `60` / `0` | Ollama client timeout and retries |
+| `GOLD_MAX_ITEMS` | `200` | cap on gold-set evaluation items |
 
-Directories (`inbox/`, `outbox/`, `chroma/`, `db/`) are created relative to
-the package; nothing to configure unless you relocate them.
+Directories (`inbox/`, `outbox/`, `db/` — Chroma lives inside `db/`) are created
+relative to the package, or under `DATA_DIR` when you set it; nothing else to
+configure.
 
 ## Usage
 
@@ -774,10 +792,29 @@ Intentionally not part of this delivery. If you want it later, the shape is:
 # ...or a systemd timer running a unit whose ExecStart is the same command.
 ```
 
+## Verification & gates (P4–P5)
+
+Every chat answer passes a stack of deterministic gates before it reaches you —
+the model is a component, the gates are the system:
+
+| Gate | Enforced at | Behaviour on failure |
+|---|---|---|
+| Daily attempt budget | `agent.chat` | hard cap (`DAILY_CHAT_BUDGET`) |
+| Query safety/relevance (NeMo Guardrails) | `guardrails.check_query` | fixed refusal; an `error` verdict fails **closed** on the chat seam (ingestion seams fail open, by design) |
+| Step / time / output-length caps | agent loop | hard failure — an over-length answer fails, never truncates |
+| Output safety (rails) | `guardrails.check_output` | fixed refusal |
+| **Answer grounding vs. SQL truth (P5)** | `grounding.verify_answer` | **off by default** (`GROUNDING_ENABLED=false`): bounded re-prompt on chat, veto-only on SSE; a store error is never a pass |
+| Gate audit trail | `gate_events` (SQLite) | every decision recorded, fail-soft |
+
+Retention/erasure (`RETENTION_DAYS`, `retention.py`) and the operator-gated A/B
+promotion (`AB_TEST_OPERATOR`) complete the P4 surface. Operational detail,
+failure signatures, and the P4.5 drills live in **`RUNBOOK.md`**; residual
+defects and next-mission items live in **`MISSION_NEXT.md`**.
+
 ## Testing
 
 ```bash
-uv run pytest    # 501 tests, passes with Ollama killed and no models pulled
+uv run pytest    # 675 tests, passes with Ollama killed and no models pulled
 ```
 
 The suite runs fully offline: `tests/conftest.py` replaces the embedding

@@ -94,10 +94,12 @@ the P5 evidence landed; the knob is deliberate, like `AB_TEST_OPERATOR`.
   `gate_events` with the failing claim(s) in the reason (that's the
   operator's evidence — the user never sees raw claims).
 - **`chat_stream()`**: the same check runs over the completed answer,
-  **veto-only** — the stream delivers no answer tokens, then the
-  `grounding_blocked` / `grounding_error` veto event. (Buffered mode
-  replays nothing; live mode's client discards on veto. Re-prompting
-  inside a stream is a follow-up, not a P5 scope.)
+  **veto-only** — the stream ends with the `grounding_blocked` /
+  `grounding_error` veto event. (Buffered mode delivers no answer tokens
+  at all; in live mode the tokens have already streamed when the veto
+  lands, and the bundled UI appends the veto marker rather than
+  discarding. Re-prompting inside a stream is a follow-up, not a P5
+  scope.)
 - **A store error is never a pass.** The verifier propagates it; the gate
   maps it to an `error` verdict + fixed refusal (chat) or
   `grounding_error` veto (stream). A broken lookup that looks like

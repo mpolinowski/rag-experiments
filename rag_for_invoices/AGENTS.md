@@ -9,7 +9,7 @@ values, never inventing them*. All local Ollama, no cloud calls.
 
 ## Ground rules
 
-- **Tests are the contract.** `uv run pytest` from the package root — 237
+- **Tests are the contract.** `uv run pytest` from the package root — 675
   tests, all green before a change ships. New behavior gets a test in the
   same change.
 - **The suite is fully offline** by design: `tests/conftest.py` swaps the
@@ -91,6 +91,12 @@ values, never inventing them*. All local Ollama, no cloud calls.
   in the test suite. The suite's `rails_off` fixture keeps
   `RAILS_ENABLED` false so every gate short-circuits to "allowed" before
   the factory is ever touched. Don't move the import to module top level.
+- **Grounding ships dark on purpose.** `GROUNDING_ENABLED=false` is the
+  default; the gate exists, is tested, and stays off until the gold-set
+  `N/M grounded` evidence says otherwise (`evaluate.py` prints it
+  regardless of the knob). Don't flip it "because it should be on," and
+  don't delete it because it's off — the P5 evidence flow is the whole
+  point. Residual defects and schema latents: `MISSION_NEXT.md`.
 
 ## Known quirks
 
