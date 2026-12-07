@@ -192,7 +192,7 @@ def load_config() -> Config:
         db_dir=data_dir / "db",
         ollama_base_url=base_url,
         ollama_chat_url=f"{base_url}/v1",
-        llm_model=_env("LLM_MODEL", "qwen3.8:latest"),
+        llm_model=_env("LLM_MODEL", "qwen4:latest"),
         ocr_model=_env("OCR_MODEL", "glm-ocr:latest"),
         embedding_model=_env("EMBEDDING_MODEL", "qwen3-embedding:0.6b"),
         bm25_confidence_cutoff=_env_float("BM25_CONFIDENCE_CUTOFF", 0.30),

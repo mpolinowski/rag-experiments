@@ -24,7 +24,7 @@ glm-ocr:latest  ──>  candidate fields  ──>  scoring loop (max 4 attempts
                                                        │
                                                        ▼
    chat question ──> BM25 first (confidence gate) ──> Chroma fallback
-                    ──> tools (SQLite query, store read) ──> qwen3.8:latest answer
+                    ──> tools (SQLite query, store read) ──> qwen4:latest answer
 ```
 
 All four stores are populated for **every finalized invoice**, including
@@ -39,7 +39,7 @@ Requires Python 3.14+ (`pyproject.toml` pins `requires-python >=3.14`;
 
 ```bash
 # 0. Models (skip if already present — the E2E was run on these)
-ollama pull qwen3.8:latest       # LLM / answer generation
+ollama pull qwen4:latest       # LLM / answer generation
 ollama pull glm-ocr:latest       # OCR extraction
 ollama pull qwen3-embedding:0.6b # ChromaDB embeddings
 
@@ -55,7 +55,7 @@ cp .env.example .env             # .env.example documents every variable
 | Variable | Default | Purpose |
 |---|---|---|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint |
-| `LLM_MODEL` | `qwen3.8:latest` | chat / answer model |
+| `LLM_MODEL` | `qwen4:latest` | chat / answer model |
 | `OCR_MODEL` | `glm-ocr:latest` | invoice field extraction |
 | `EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | ChromaDB embeddings |
 | `BM25_CONFIDENCE_CUTOFF` | `0.30` | raw BM25 score normalized to `[0,1)`; below this the agent skips the BM25 path and falls back to vector search |

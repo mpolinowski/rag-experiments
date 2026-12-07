@@ -31,7 +31,13 @@ from .config import PACKAGE_DIR
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["default_event_path", "iter_events", "record_event"]
+__all__ = [
+    "default_event_path",
+    "get_search_context",
+    "iter_events",
+    "record_event",
+    "set_search_context",
+]
 
 # Writes come from agent worker threads (``agent.chat`` runs concurrently)
 # and from the ingestion process — one lock keeps in-process lines whole.
@@ -114,3 +120,28 @@ def iter_events(path: Path | str | None = None) -> list[dict]:
         if isinstance(parsed, dict) and "kind" in parsed:
             events.append(parsed)
     return events
+
+
+# ---------------------------------------------------------------------------
+# Harness search attribution — which golden question a retrieval_confidence
+# event belongs to.
+#
+# evaluate.py pins (qid, variant) per question before invoking the agent;
+# the retrieval tools read it back when they record their event. A plain
+# module global, not a ContextVar: retrieval tools may run on worker threads,
+# and a ContextVar is not reliably copied into a thread pool. The harness is
+# sequential, so the global is safe; live chat never sets it, leaving the
+# values None on those events.
+# ---------------------------------------------------------------------------
+_search_context: dict = {"qid": None, "variant": None}
+
+
+def set_search_context(qid: str | None, variant: str | None) -> None:
+    """Pin the (question id, variant) attribution for subsequent retrieval events."""
+    _search_context["qid"] = qid
+    _search_context["variant"] = variant
+
+
+def get_search_context() -> dict:
+    """Return the current attribution pin (values are None for live chat)."""
+    return dict(_search_context)

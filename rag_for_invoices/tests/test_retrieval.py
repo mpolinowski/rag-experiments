@@ -14,7 +14,7 @@ from dataclasses import replace
 
 import pytest
 
-from rag_for_invoices import bridge, server
+from rag_for_invoices import bridge, observability, server
 from rag_for_invoices.config import load_config
 from rag_for_invoices.ingestion.invoice_json import Invoice
 from rag_for_invoices.observability import iter_events
@@ -311,6 +311,26 @@ class TestRetrievalConfidence:
             line for line in read_jsonl(event_log) if line["kind"] == "retrieval_confidence"
         ]
         assert samples == []  # an empty circuit-open line still lands, a sample never
+
+    def test_harness_context_tags_the_sample(self, storage, tools, event_log):
+        # The A/B harness pins (qid, variant) around each gold question; the
+        # tool must stamp both onto the event line so the metrics table joins.
+        _seed_corpus(storage)
+        observability.set_search_context(qid="q-harness", variant="production")
+        try:
+            data = _call(tools, "bm25_search", query="zqxwidget zqxvoltage")
+        finally:
+            observability.set_search_context(None, None)
+
+        samples = [
+            line for line in read_jsonl(event_log) if line["kind"] == "retrieval_confidence"
+        ]
+        assert len(samples) == 1
+        line = samples[0]
+        assert line["qid"] == "q-harness"
+        assert line["variant"] == "production"
+        assert line["hit_count"] == len(data["hits"])
+        assert line["min_confidence"] <= line["avg_confidence"] <= line["top1_confidence"]
 
 
 # -- get_ground_truth ------------------------------------------------------------

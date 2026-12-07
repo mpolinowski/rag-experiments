@@ -59,9 +59,11 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import re
 import sys
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -276,7 +278,7 @@ def run_variant(
     in the store — the gold-set line is the evidence for turning the
     gate on. A store error while verifying counts the question as an
     error row (fail-closed: an unverifiable answer is not scored)."""
-    from rag_for_invoices import agent, grounding  # lazy: heavy graph imports
+    from rag_for_invoices import agent, grounding, observability  # lazy: heavy graph imports
     from rag_for_invoices.config import load_config
     from rag_for_invoices.ingestion import loop  # store seam — never closed (conftest shares one)
 
@@ -292,6 +294,7 @@ def run_variant(
     errors: list[str] = []
     for row in selected:
         qid = row["id"]
+        observability.set_search_context(qid=qid, variant=label)
         try:
             answer = agent.chat(
                 row["question"],
@@ -345,6 +348,9 @@ def run_variant(
                 "grounded": grounded,
             }
         )
+    # Question loop done: unpin attribution so post-run live chat serves stay
+    # unattributed in the event log.
+    observability.set_search_context(None, None)
     return results, errors
 
 
@@ -412,6 +418,161 @@ def check_baseline(
 
 
 # --- main --------------------------------------------------------------------
+
+
+# -- AB_LOG retrieval-metrics table ----------------------------------------
+
+
+def _ab_log_path() -> Path:
+    """``$RAG_AB_LOG`` when set, else the package's ``logs/AB_LOG.md`` —
+    the same resolution ``server._ab_log_path`` uses, resolved at call time
+    so tests can redirect it with an env var instead of patching state."""
+    raw = os.environ.get("RAG_AB_LOG", "").strip()
+    if raw:
+        return Path(raw)
+    from rag_for_invoices.config import PACKAGE_DIR
+
+    return PACKAGE_DIR / "logs" / "AB_LOG.md"
+
+
+def _ts_is_older(ts: str, cutoff: datetime) -> bool:
+    """True when an ISO stamp is strictly before ``cutoff``. An unparseable,
+    naive, or missing stamp counts as current — include it rather than guess."""
+    try:
+        parsed = datetime.fromisoformat(ts)
+    except (ValueError, TypeError):
+        return False
+    if parsed.tzinfo is None:
+        return False
+    return parsed < cutoff
+
+
+def _num(line: dict, key: str, default: float = 0.0) -> float:
+    """One numeric field of an event line, defaulted when absent/wrong type."""
+    value = line.get(key)
+    return float(value) if isinstance(value, (int, float)) else default
+
+
+def _aggregate(lines: list[dict]) -> dict:
+    """Collapse the per-search ``retrieval_confidence`` lines of one source
+    into row-level numbers: calls, hit sum, best top-1, hit-weighted average
+    confidence, lowest single confidence, above-cutoff count."""
+    calls = len(lines)
+    hits = sum(int(_num(line, "hit_count")) for line in lines)
+    best = max((_num(line, "top1_confidence") for line in lines), default=0.0)
+    lowest = min(
+        (_num(line, "min_confidence", _num(line, "top1_confidence")) for line in lines),
+        default=0.0,
+    )
+    avg = (
+        sum(
+            _num(line, "avg_confidence", _num(line, "top1_confidence"))
+            * int(_num(line, "hit_count"))
+            for line in lines
+        )
+        / hits
+        if hits
+        else 0.0
+    )
+    above = sum(int(_num(line, "above_cutoff_count")) for line in lines)
+    return {
+        "calls": calls,
+        "hits": hits,
+        "best": best,
+        "avg": avg,
+        "min": lowest,
+        "above": above,
+    }
+
+
+def _metrics_row(variant: str, qid: str, lines: list[dict]) -> str:
+    """One markdown table row: last search stamp, variant, gold question id,
+    and the bm25/vector aggregates for that question."""
+    bm25 = [line for line in lines if line.get("source") == "bm25"]
+    vec = [line for line in lines if line.get("source") == "vector_search"]
+    b = _aggregate(bm25)
+    v = _aggregate(vec)
+    stamps = sorted(str(line.get("ts", "")) for line in lines if line.get("ts"))
+    when = "—"
+    if stamps:
+        try:
+            when = datetime.fromisoformat(stamps[-1]).astimezone(timezone.utc).strftime("%H:%M:%S")
+        except ValueError:
+            pass
+    return (
+        f"| {when} | {variant} | {qid} "
+        f"| {b['calls']} | {b['hits']} | {b['best']:.3f} | {b['avg']:.3f} | {b['min']:.3f} | {b['above']} "
+        f"| {v['calls']} | {v['hits']} | {v['best']:.3f} | {v['avg']:.3f} | {v['min']:.3f} |"
+    )
+
+
+def _write_ab_metrics_table(
+    order: list[str],
+    rows: list[dict[str, Any]],
+    run_started: datetime,
+    rails_on: bool,
+) -> None:
+    """Append the per-question retrieval-metrics table for one eval run to
+    ``AB_LOG.md`` — one markdown row per (variant, gold question), built from
+    the ``retrieval_confidence`` lines the retrieval tools wrote while this
+    run was live (ts >= run_started, variant in order, qid in the gold rows).
+
+    Fail-soft by contract, same rule as ``observability.record_event``: a
+    broken log path must never fail the eval it observes.
+    """
+    from rag_for_invoices import observability
+
+    try:
+        want_qids = {row["id"] for row in rows}
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for line in observability.iter_events():
+            if line.get("kind") != "retrieval_confidence":
+                continue
+            if _ts_is_older(str(line.get("ts", "")), run_started):
+                continue
+            variant = line.get("variant")
+            qid = line.get("qid")
+            if not isinstance(variant, str) or not isinstance(qid, str):
+                continue
+            if variant not in order or qid not in want_qids:
+                continue
+            groups.setdefault((variant, qid), []).append(line)
+
+        rails_state = "ON" if rails_on else "off"
+        header = (
+            f"\n## Retrieval metrics — {run_started.strftime('%Y-%m-%d %H:%M:%S')} UTC "
+            f"({len(rows)} gold question(s), order: {', '.join(order)}, rails: {rails_state})\n\n"
+            "| ts | variant | qid | bm25 calls | bm25 hits | bm25 best | bm25 avg | bm25 min | bm25 above "
+            "| vec calls | vec hits | vec best | vec avg | vec min |\n"
+            "|------|---------|-----|-----------|----------|----------|---------|---------|-----------"
+            "|----------|--------|---------|--------|--------|\n"
+        )
+        body = [
+            _metrics_row(variant, row["id"], groups.get((variant, row["id"]), []))
+            for variant in order
+            for row in rows
+        ]
+        summary = []
+        for variant in order:
+            vlines = [
+                line for (v, _qid), lines in groups.items() if v == variant for line in lines
+            ]
+            bm = [line for line in vlines if line.get("source") == "bm25"]
+            ve = [line for line in vlines if line.get("source") == "vector_search"]
+            bm_avg = sum(_num(line, "top1_confidence") for line in bm) / len(bm) if bm else 0.0
+            ve_avg = sum(_num(line, "top1_confidence") for line in ve) / len(ve) if ve else 0.0
+            summary.append(
+                f"- {variant}: bm25 top-1 mean {bm_avg:.3f} over {len(bm)} search(es); "
+                f"vector top-1 mean {ve_avg:.3f} over {len(ve)}"
+            )
+        section = header + "\n".join(body) + "\n\n" + "\n".join(summary) + "\n"
+
+        path = _ab_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(section)
+    except Exception as exc:  # noqa: BLE001 - a log hiccup is not an eval failure
+        print(f"warning: AB_LOG metrics table not written ({type(exc).__name__}: {exc})", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -511,9 +672,15 @@ def main(argv: list[str] | None = None) -> int:
             gate = DEFAULT_BASELINE
 
     reports: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
+    run_started = datetime.now(timezone.utc)
     for label in order:
         results, errors = run_variant(label, rows, args.limit, rails_enabled=args.rails_on)
         reports[label] = (results, errors)
+    # --limit truncates per arm inside run_variant, so `rows` still holds the
+    # full dataset here; hand the writer only the questions actually attempted,
+    # otherwise a smoke run's evidence file claims coverage it never measured.
+    executed = {r["id"] for rep in reports.values() for r in rep[0]}
+    _write_ab_metrics_table(order, [r for r in rows if r["id"] in executed], run_started, args.rails_on)
 
     print()
     rails_state = "ON" if args.rails_on else "off"

@@ -340,11 +340,18 @@ def bm25_search(query: str, k: int = 8) -> dict:
     # stay covered by the circuit-open line above, so only hit-bearing
     # responses emit here.
     if hits:
+        confs = [h["confidence"] for h in hits]
+        ctx = observability.get_search_context() or {}
         observability.record_event(
             "retrieval_confidence",
             source="bm25",
             top1_confidence=hits[0]["confidence"],
             hit_count=len(hits),
+            avg_confidence=round(sum(confs) / len(confs), 4),
+            min_confidence=min(confs),
+            above_cutoff_count=sum(1 for h in hits if h["above_cutoff"]),
+            qid=ctx.get("qid"),
+            variant=ctx.get("variant"),
         )
     return {"query": query, "k": k, "cutoff": cutoff, "hits": hits}
 
@@ -382,11 +389,18 @@ def vector_search(query: str, k: int = 8) -> dict:
     # P2-5: same sample as bm25_search, different seam — the PSI check bins
     # both sources together, distinguished by the ``source`` field.
     if hits:
+        confs = [h["confidence"] for h in hits]
+        ctx = observability.get_search_context() or {}
         observability.record_event(
             "retrieval_confidence",
             source="vector_search",
             top1_confidence=hits[0]["confidence"],
             hit_count=len(hits),
+            avg_confidence=round(sum(confs) / len(confs), 4),
+            min_confidence=min(confs),
+            above_cutoff_count=0,  # by design: the cutoff gate belongs to BM25
+            qid=ctx.get("qid"),
+            variant=ctx.get("variant"),
         )
     return {"query": query, "k": k, "hits": hits}
 

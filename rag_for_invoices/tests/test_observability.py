@@ -67,3 +67,14 @@ class TestIterEvents:
         monkeypatch.setenv("RAG_EVENT_LOG", str(expected))
 
         assert obs.default_event_path() == expected
+
+
+class TestSearchContext:
+    def test_set_and_reset_round_trip(self):
+        # Module-global state, so this test pins and then resets its own pair —
+        # it must leave the context cleared for whatever runs next.
+        obs.set_search_context(qid="q-1", variant="production")
+        assert obs.get_search_context() == {"qid": "q-1", "variant": "production"}
+
+        obs.set_search_context(None, None)
+        assert obs.get_search_context() == {"qid": None, "variant": None}

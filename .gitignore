@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 *.egg-info
+_backups
 
 # Virtual environments
 .venv

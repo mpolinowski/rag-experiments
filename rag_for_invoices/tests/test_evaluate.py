@@ -821,3 +821,131 @@ class TestRunVariantAgainstAgent:
         assert results
         assert all(call["skills_label"] == "staging" for call in calls)
         assert all(call["label"] == "production" for call in calls)
+
+
+class TestAbMetricsTable:
+    """The AB_LOG retrieval-metrics table (evaluate.py ``_write_ab_metrics_table``)."""
+
+    @staticmethod
+    def _line(ts, **over):
+        line = {
+            "ts": ts,
+            "kind": "retrieval_confidence",
+            "source": "bm25",
+            "top1_confidence": 0.5,
+            "hit_count": 2,
+            "avg_confidence": 0.4,
+            "min_confidence": 0.2,
+            "above_cutoff_count": 1,
+            "qid": "q1",
+            "variant": "production",
+        }
+        line.update(over)
+        return line
+
+    @staticmethod
+    def _table_rows(ab_log):
+        """Data rows of the markdown table, split into stripped cells."""
+        rows = []
+        for line in ab_log.read_text(encoding="utf-8").splitlines():
+            if line.startswith("| ") and not line.startswith("| ts "):
+                rows.append([cell.strip() for cell in line.split("|")[1:-1]])
+        return rows
+
+    def test_table_has_one_row_per_variant_and_question(
+        self, evaluate_mod, event_log, ab_log
+    ):
+        from datetime import datetime, timedelta, timezone
+
+        run_started = datetime.now(timezone.utc)
+        now = run_started.isoformat()
+        stale = (run_started - timedelta(seconds=10)).isoformat()
+        lines = [
+            self._line(now, top1_confidence=0.8, hit_count=3,
+                       avg_confidence=0.7, min_confidence=0.5, above_cutoff_count=2),
+            self._line(now, top1_confidence=0.6, hit_count=1,
+                       avg_confidence=0.4, min_confidence=0.3, above_cutoff_count=0),
+            self._line(now, source="vector_search", top1_confidence=0.9, hit_count=5,
+                       avg_confidence=0.8, min_confidence=0.6, above_cutoff_count=0),
+            # Rows that must NOT reach the table — stale stamp, no variant,
+            # qid outside the gold set:
+            self._line(stale, variant="testing", qid="q2"),
+            self._line(now, variant=None),
+            self._line(now, qid="q-unknown"),
+        ]
+        with event_log.open("a", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(json.dumps(line) + "\n")
+
+        rows = [{"id": "q1"}, {"id": "q2"}]
+        evaluate_mod._write_ab_metrics_table(
+            ["production", "testing"], rows, run_started, rails_on=False
+        )
+
+        text = ab_log.read_text(encoding="utf-8")
+        assert "order: production, testing" in text
+        assert "rails: off" in text
+        assert "q-unknown" not in text
+
+        table = self._table_rows(ab_log)
+        # One row per (variant, gold question) — unrun combos render as zeros,
+        # never as missing rows.
+        assert len(table) == 4
+        by_key = {(r[1], r[2]): r for r in table}
+        prod_q1 = by_key[("production", "q1")]
+        # Cells: ts, variant, qid, then bm25 calls/hits/best/avg/min/above,
+        # then vector calls/hits/best/avg/min.
+        assert prod_q1[3] == "2"        # bm25 calls
+        assert prod_q1[4] == "4"        # bm25 hits
+        assert prod_q1[5] == "0.800"   # bm25 best top-1
+        assert prod_q1[6] == "0.625"   # hit-weighted avg: (0.7*3 + 0.4*1)/4
+        assert prod_q1[7] == "0.300"   # bm25 lowest confidence
+        assert prod_q1[8] == "2"        # bm25 above-cutoff count
+        assert prod_q1[9] == "1"        # vector calls
+        assert prod_q1[10] == "5"       # vector hits
+        assert prod_q1[11] == "0.900"  # vector best top-1
+        assert prod_q1[13] == "0.600"  # vector lowest confidence
+        assert by_key[("testing", "q2")][3] == "0"
+        assert by_key[("production", "q2")][3] == "0"
+        assert "- production: bm25 top-1 mean 0.700" in text
+
+    def test_writer_failure_warns_but_never_raises(
+        self, evaluate_mod, tmp_path, capsys, monkeypatch
+    ):
+        from datetime import datetime, timezone
+
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setenv("RAG_AB_LOG", str(blocker / "AB_LOG.md"))
+
+        # WHEN the log path is unwritable:
+        evaluate_mod._write_ab_metrics_table(
+            ["production"], [{"id": "q1"}], datetime.now(timezone.utc), rails_on=False
+        )
+
+        # THEN the failure is a warning, never an exception — a log hiccup
+        # must not change the eval's exit code:
+        assert "AB_LOG metrics table not written" in capsys.readouterr().err
+
+    def test_run_variant_pins_search_context_per_question_and_resets(
+        self, evaluate_mod, monkeypatch, sample_dataset
+    ):
+        from rag_for_invoices import agent, observability
+
+        seen = []
+
+        def fake_chat(question, **kwargs):
+            seen.append(observability.get_search_context())
+            return "no"
+
+        monkeypatch.setattr(agent, "chat", fake_chat)
+        rows = evaluate_mod.load_dataset(sample_dataset)
+
+        # WHEN the harness runs the gold questions:
+        results, errors = evaluate_mod.run_variant("production", rows, None)
+
+        # THEN every question was attributed to its own qid + variant, and the
+        # pin is cleared afterwards so live-chat serves stay unattributed:
+        assert errors == []
+        assert seen == [{"qid": r["id"], "variant": "production"} for r in rows]
+        assert observability.get_search_context() == {"qid": None, "variant": None}
