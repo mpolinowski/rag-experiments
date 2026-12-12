@@ -1,0 +1,25 @@
+[project]
+name = "rag-multisearch"
+version = "0.1.0"
+description = "Postgres-only multisearch reproduction: pg_textsearch BM25 + pgvector semantic + RRF hybrid over the rag_for_invoices invoice data"
+readme = "README.md"
+authors = [
+    { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "psycopg[binary,pool]>=3.2",
+    "pgvector>=0.4.0",
+    "fastapi>=0.165.0",
+    "uvicorn>=0.54.0",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+]
+
+[project.scripts]
+rag-multisearch-ingest = "rag_multisearch.ingest:main"
+rag-multisearch-ui = "rag_multisearch.ui:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"

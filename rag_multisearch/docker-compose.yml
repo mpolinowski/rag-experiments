@@ -1,0 +1,29 @@
+# Postgres-only multisearch stack: one container, two extensions, zero
+# external search services. Host port defaults to 5433 — 5432 belongs to the
+# Langfuse Postgres on this machine.
+services:
+  postgres:
+    build: .
+    image: rag-multisearch-pg18
+    # pg_textsearch is a preloaded-library extension: without this the
+    # CREATE EXTENSION fails with "library not loaded".
+    command: ["postgres", "-c", "shared_preload_libraries=pg_textsearch"]
+    ports:
+      - "${PG_PORT:-5433}:5432"
+    environment:
+      POSTGRES_USER: ${PG_USER:-multisearch}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-multisearch}
+      POSTGRES_DB: ${PG_DB:-multisearch}
+    volumes:
+      - pgdata:/var/lib/postgresql
+      # The official image's entrypoint runs *.sql here on FIRST init only
+      # (00 before 01, alphabetically), as the superuser, against POSTGRES_DB.
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-multisearch} -d ${PG_DB:-multisearch}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  pgdata:
