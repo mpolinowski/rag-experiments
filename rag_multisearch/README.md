@@ -13,6 +13,8 @@ Source data: the 7 invoices from `rag_for_invoices`' SQLite ground truth
 (`src/rag_for_invoices/db/invoices.sqlite`), embedded with local Ollama
 (`qwen3-embedding:0.6b`, 1024-dim). No cloud calls anywhere.
 
+![rag-multisearch architecture](./rag_multisearch_architecture.png)
+
 ## Why this exists
 
 `rag_for_invoices` spreads retrieval across three services (SQLite ground
