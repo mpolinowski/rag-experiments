@@ -1,0 +1,9 @@
+Acme Corporation charged Tech Solutions Inc. **$10,361.75** (subtotal $9,550.00 + 8.5% tax of $811.75).
+
+The invoice is **INV-2024-0847**, dated **July 29, 2025**, and it is due **August 28, 2025** (Net 30 days).
+
+The charge covers:
+- Web Development Services — $6,000.00
+- UI/UX Design — $2,500.00
+- Database Setup — $800.00
+- Monthly Hosting — $250.00

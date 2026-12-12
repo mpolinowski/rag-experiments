@@ -1,0 +1,3 @@
+I couldn't find any invoice from Nordwind GmbH in the stored records. I checked both as the billing party and as the customer, and also ran a keyword search — the closest matches were invoices from Acme Corporation, Tech Solutions Inc., and Peninsula Inc., none of which are Nordwind GmbH, and none dated April 2025.
+
+So I can't give you an amount or invoice number for that vendor — no such invoice appears to be in the system. If you have the invoice image, I can process it and add it to the store.

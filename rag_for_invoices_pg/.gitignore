@@ -1,0 +1,14 @@
+# Runtime artifacts — never commit extracted data or databases
+src/rag_for_invoices/outbox/
+src/rag_for_invoices/db/
+# P2-4 fallback event log (JSONL, runtime)
+src/rag_for_invoices/logs/
+data/
+# P1 dedupe/merge evidence (live-store dump, gold run) — keep out of git
+p1_evidence/
+*.sqlite
+*.sqlite3
+MISSION*
+REPORT*
+# Test tooling
+.pytest_cache/

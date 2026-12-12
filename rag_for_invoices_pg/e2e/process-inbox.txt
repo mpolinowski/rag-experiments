@@ -1,0 +1,31 @@
+# E2E transcript — `rag-for-invoices process-inbox` (2026-11-27), stdout verbatim.
+# Note: the "Prompt ... not found during refresh, evicting from cache." lines
+# below are the known P7 Langfuse prompt-cache first-use refresh warnings —
+# harmless, not a failure. The batch report is the "processed 15 image(s)"
+# block; exit code was 0.
+Prompt 'extraction-json-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-md-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-json-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-md-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-json-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-md-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-json-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-md-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-md-label:production' not found during refresh, evicting from cache.
+Prompt 'extraction-json-label:production' not found during refresh, evicting from cache.
+processed 15 image(s) from /home/kentaro/Projects/rag-experiments/rag_for_invoices/src/rag_for_invoices/inbox
+  invoice1.jpg   SUCCESS         score=0.900  row=1  1 chunk(s)  status=SUCCESS
+  invoice10.jpg  SUCCESS         score=0.900  row=2  1 chunk(s)  status=SUCCESS
+  invoice11.jpg  SUCCESS         score=0.900  row=3  1 chunk(s)  status=SUCCESS
+  invoice12.jpg  SUCCESS         score=0.900  row=4  1 chunk(s)  status=SUCCESS
+  invoice13.jpg  SUCCESS         score=0.900  row=5  2 chunk(s)  status=SUCCESS
+  invoice14.jpg  SUCCESS         score=0.900  row=6  1 chunk(s)  status=SUCCESS
+  invoice15.jpg  SUCCESS         score=0.900  row=7  1 chunk(s)  status=SUCCESS
+  invoice2.jpg   SUCCESS         score=0.900  row=8  1 chunk(s)  status=SUCCESS
+  invoice3.jpg   SUCCESS         score=0.900  row=9  1 chunk(s)  status=SUCCESS
+  invoice4.jpg   SUCCESS         score=0.900  row=10  1 chunk(s)  status=SUCCESS
+  invoice5.jpg   SUCCESS         score=0.900  row=11  1 chunk(s)  status=SUCCESS
+  invoice6.jpg   SUCCESS         score=0.900  row=12  1 chunk(s)  status=SUCCESS
+  invoice7.jpg   SUCCESS         score=0.900  row=13  1 chunk(s)  status=SUCCESS
+  invoice8.jpg   SUCCESS         score=0.900  row=14  1 chunk(s)  status=SUCCESS
+  invoice9.jpg   SUCCESS         score=0.900  row=15  1 chunk(s)  status=SUCCESS

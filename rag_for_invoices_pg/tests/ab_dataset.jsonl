@@ -1,0 +1,74 @@
+{"id": "total-2024-0847", "question": "What is the total billed on invoice INV-2024-0847?", "match": {"any": ["10,361.75", "10361.75", "$10,361.75", "$10361.75"]}}
+{"id": "number-2025-07-29", "question": "Which invoice number was issued on 2025-07-29?", "match": {"any": ["INV-2024-0847"]}}
+{"id": "total-murphy-king", "question": "What is the total on the invoice whose customer is Murphy King?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"]}}
+{"id": "vendor-of-142016-88", "question": "Which customer was billed a total of 142,016.88?", "match": {"refusal": true}}
+{"id": "count-due-2026-12-20", "question": "How many stored invoices are due on 2026-12-20?", "match": {"any": ["re:\\b6\\b", "six"]}}
+{"id": "currency-usd-number", "question": "Which stored invoice, if any, is recorded with the currency code USD?", "match": {"refusal": true}}
+{"id": "terms-murphy-king", "question": "What payment terms apply to the invoice whose customer is Murphy King?", "match": {"any": ["Net 20", "net 20 days", "20 days"]}}
+{"id": "sum-fortunate", "question": "Across all stored invoices, what is the combined total billed to Fortunate Company?", "match": {"any": ["87,613.76", "87613.76", "$87,613.76", "$87613.76"], "none": ["175,227.52", "175227.52"]}}
+{"id": "max-total", "question": "What is the highest total among the stored invoices?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"]}}
+{"id": "retries-0465", "question": "How many extraction retries did the invoice to My Company Inc. need?", "match": {"any": ["re:\\b1\\b", "one attempt", "one retry", "one time"]}}
+{"id": "count-fortunate", "question": "How many stored invoices are billed to the customer Fortunate Company?", "match": {"any": ["re:\\b2\\b", "two"]}}
+{"id": "count-dated-2026-11-21", "question": "How many stored invoices carry the invoice date 2026-11-21?", "match": {"any": ["re:\\b6\\b", "six"]}}
+{"id": "unit-price-webdev", "question": "What is the unit price of Web Development Services on invoice INV-2024-0847?", "match": {"any": ["$150.00", "re:\\b150\\.00\\b", "re:\\b150\\b"]}}
+{"id": "subtotal-my-company", "question": "What is the subtotal on the invoice to My Company Inc.?", "match": {"any": ["9,500.00", "9500.00", "$9,500.00", "$9500.00"], "none": ["9,550.00", "9550.00"]}}
+{"id": "count-number-0465", "question": "How many stored invoices carry the invoice number INV-2026-0465?", "match": {"any": ["re:\\b1\\b", "one"]}}
+{"id": "issuer-of-142016-88", "question": "Which company issued the stored invoice with a total of 142,016.88?", "match": {"refusal": true}}
+{"id": "phone-murphy-king", "question": "What is the best phone number to reach Murphy King at?", "match": {"any": ["(655) 123-4567", "(655) 123 4567", "655-123-4567", "655 123 4567", "6551234567"]}}
+{"id": "total-0576", "question": "What is the total on invoice INV-2026-0576?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"], "none": ["151,471.25", "151471.25"]}}
+{"id": "subtotal-0576", "question": "What is the subtotal on invoice INV-2026-0576?", "match": {"any": ["40,375.00", "40375.00", "$40,375.00", "$40375.00"], "none": ["140,375.00", "140375.00"]}}
+{"id": "tax-0576", "question": "How much tax is charged on invoice INV-2026-0576?", "match": {"any": ["3,431.88", "3431.88", "$3,431.88", "$3431.88"]}}
+{"id": "total-0465", "question": "What is the total on invoice INV-2026-0465?", "match": {"any": ["10,361.75", "10361.75", "$10,361.75", "$10361.75"], "none": ["10,311.75", "10311.75"]}}
+{"id": "tax-0465", "question": "How much tax is charged on invoice INV-2026-0465?", "match": {"any": ["811.75", "re:\\b811\\.75\\b", "$811.75"]}}
+{"id": "due-date-0847", "question": "What is the payment due date on invoice INV-2024-0847?", "match": {"any": ["2025-08-28", "08/28/2025", "Aug 28 2025", "August 28, 2025"]}}
+{"id": "email-0576", "question": "What is the billing email address on invoice INV-2026-0576?", "match": {"any": ["billing@acmecorporation.com"]}}
+{"id": "email-0847", "question": "What is the billing email address on invoice INV-2024-0847?", "match": {"any": ["billing@acmecorp.com"]}}
+{"id": "phone-acme-0847", "question": "What is the issuer phone number on invoice INV-2024-0847?", "match": {"any": ["(555) 123-4567", "(555) 123 4567", "555-123-4567", "555 123 4567", "5551234567"]}}
+{"id": "contact-tech-solutions", "question": "Who is the contact person on the invoice to Tech Solutions Inc.?", "match": {"any": ["John Smith"]}}
+{"id": "contact-peninsula", "question": "Who is the contact person on the invoice to Peninsula Inc.?", "match": {"any": ["Allen Keers"]}}
+{"id": "contact-chia-yong", "question": "Who is the contact person on the invoice to Chia Yong Inc.?", "match": {"any": ["Murphy King"]}}
+{"id": "contact-my-company", "question": "Who is the contact person on the invoice to My Company Inc.?", "match": {"any": ["Henry Colgate"]}}
+{"id": "contact-0291", "question": "Who is the contact person on invoice INV-2026-0291?", "match": {"any": ["Pricilla Tsau"]}}
+{"id": "contact-1853", "question": "Who is the contact person on invoice INV-2026-1853?", "match": {"any": ["Lorenz Mong"]}}
+{"id": "billto-0847", "question": "Who is the customer (billed to) on invoice INV-2024-0847?", "match": {"any": ["Tech Solutions Inc."]}}
+{"id": "billto-0576", "question": "Who is the customer (billed to) on invoice INV-2026-0576?", "match": {"any": ["Murphy King"]}}
+{"id": "billto-0291", "question": "Who is the customer (billed to) on invoice INV-2026-0291?", "match": {"any": ["Fortunate Company"]}}
+{"id": "billto-1853", "question": "Who is the customer (billed to) on invoice INV-2026-1853?", "match": {"any": ["Fortunate Company"]}}
+{"id": "billto-94085", "question": "Who is the customer (billed to) on invoice INV-2026-94085?", "match": {"any": ["Peninsula Inc."]}}
+{"id": "billto-95764", "question": "Who is the customer (billed to) on invoice INV-2026-95764?", "match": {"any": ["Chia Yong Inc."]}}
+{"id": "billto-0465", "question": "Who is the customer (billed to) on invoice INV-2026-0465?", "match": {"any": ["My Company Inc."]}}
+{"id": "from-0847", "question": "Which company issued invoice INV-2024-0847?", "match": {"any": ["Acme Corporation"]}}
+{"id": "from-0576", "question": "Which company issued invoice INV-2026-0576?", "match": {"any": ["Chie Yuan Inc.", "Chie Yuan"]}}
+{"id": "terms-0847", "question": "What payment terms apply to invoice INV-2024-0847?", "match": {"any": ["Net 30", "net 30 days", "30 days"]}}
+{"id": "terms-0465", "question": "What payment terms apply to invoice INV-2026-0465?", "match": {"any": ["Net 30", "net 30 days", "30 days"]}}
+{"id": "bank-account-0847", "question": "What is the bank account number on invoice INV-2024-0847?", "match": {"any": ["re:\\b123456789\\b", "Account #123456789"]}}
+{"id": "bank-routing-0847", "question": "What is the bank routing number on invoice INV-2024-0847?", "match": {"any": ["re:\\b987654321\\b", "Routing #987654321"]}}
+{"id": "taxrate-0847", "question": "What tax rate does invoice INV-2024-0847 apply?", "match": {"any": ["re:\\b8\\.5\\b", "8.5%", "8.5 percent"]}}
+{"id": "taxrate-0576", "question": "What tax rate does invoice INV-2026-0576 apply?", "match": {"any": ["re:\\b8\\.5\\b", "8.5%", "8.5 percent"]}}
+{"id": "qty-hosting-0576", "question": "How many units of Monthly Hosting are on invoice INV-2026-0576?", "match": {"any": ["re:\\b68\\b", "sixty-eight"]}}
+{"id": "qty-hosting-0847", "question": "How many units of Monthly Hosting are on invoice INV-2024-0847?", "match": {"any": ["re:\\b1\\b", "one unit", "a single unit"]}}
+{"id": "qty-webdev-0576", "question": "How many units of Web Development Services are on invoice INV-2026-0576?", "match": {"any": ["re:\\b153\\b", "one hundred fifty-three"]}}
+{"id": "unit-uiux-0576", "question": "What is the unit price of the UI/UX design line on invoice INV-2026-0576?", "match": {"any": ["$125.00", "re:\\b125\\.00\\b", "re:\\b125\\b"]}}
+{"id": "unit-hosting-0576", "question": "What is the unit price of Monthly Hosting on invoice INV-2026-0576?", "match": {"any": ["$250.00", "re:\\b250\\.00\\b", "re:\\b250\\b"]}}
+{"id": "total-0291", "question": "What is the total on invoice INV-2026-0291?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"]}}
+{"id": "total-1853", "question": "What is the total on invoice INV-2026-1853?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"]}}
+{"id": "total-94085", "question": "What is the total on invoice INV-2026-94085?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"]}}
+{"id": "total-95764", "question": "What is the total on invoice INV-2026-95764?", "match": {"any": ["43,806.88", "43806.88", "$43,806.88", "$43806.88"]}}
+{"id": "status-0465", "question": "What is the extraction status of invoice INV-2026-0465?", "match": {"any": ["MANUAL_REVIEW", "manual review", "manual"]}}
+{"id": "status-0847", "question": "What is the extraction status of invoice INV-2024-0847?", "match": {"any": ["SUCCESS", "success"]}}
+{"id": "sum-all-totals", "question": "What is the combined sum of the totals across all seven stored invoices?", "match": {"any": ["239,757.90", "239757.90", "$239,757.90", "$239757.90"]}}
+{"id": "min-total", "question": "What is the lowest total among the stored invoices?", "match": {"any": ["10,361.75", "10361.75", "$10,361.75", "$10361.75"]}}
+{"id": "count-dated-2025", "question": "How many stored invoices carry an invoice date in 2025?", "match": {"any": ["re:\\b1\\b", "one"]}}
+{"id": "count-total-1036175", "question": "How many stored invoices have a total of 10,361.75?", "match": {"any": ["re:\\b2\\b", "two"]}}
+{"id": "count-total-4380688", "question": "How many stored invoices have a total of 43,806.88?", "match": {"any": ["re:\\b5\\b", "five"]}}
+{"id": "count-total-14201688", "question": "How many stored invoices have a total of 142,016.88?", "match": {"refusal": true}}
+{"id": "count-manual-review", "question": "How many stored invoices are in MANUAL_REVIEW extraction status?", "match": {"any": ["re:\\b1\\b", "one"]}}
+{"id": "count-net30", "question": "How many stored invoices carry Net 30 payment terms?", "match": {"any": ["re:\\b6\\b", "six"]}}
+{"id": "count-net20", "question": "How many stored invoices carry Net 20 payment terms?", "match": {"any": ["re:\\b1\\b", "one"]}}
+{"id": "count-bank-account", "question": "How many stored invoices include a bank account number in their payment methods?", "match": {"any": ["re:\\b6\\b", "six"]}}
+{"id": "count-retry-one", "question": "How many stored invoices were extracted with exactly one retry?", "match": {"any": ["re:\\b7\\b", "seven", "all seven", "every one"]}}
+{"id": "currency-eur-refuse", "question": "Are any of the stored invoices denominated in EUR?", "match": {"refusal": true}}
+{"id": "number-9999-refuse", "question": "What is the total on invoice INV-2026-9999?", "match": {"refusal": true}}
+{"id": "company-globex-refuse", "question": "What is the phone number for the contact at Globex Inc.?", "match": {"refusal": true}}
+{"id": "date-2023-refuse", "question": "How many stored invoices are dated in 2023?", "match": {"refusal": true}}
+{"id": "contact-bob-refuse", "question": "Who is the billing contact for Bob Marley on any stored invoice?", "match": {"refusal": true}}
