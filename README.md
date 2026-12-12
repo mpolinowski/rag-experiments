@@ -159,6 +159,14 @@ full-Ollama E2E run under `rag_for_invoices/e2e/`.
 | `agent.py` + `prompts.py` 🧠 | A LangGraph react agent with a hard "quote stored values or say it's not in the store" contract; BM25 first, confidence-gated, Chroma fallback. | Anti-hallucination is the retrieval gate + the prompt, not a post-hoc filter. |
 | `tests/` ✅ | 170 tests with the embedding seam faked and the store factories monkeypatched. | A suite that passes with Ollama turned off. |
 
+> **Two Postgres follow-ups sit next door.**
+> [`rag_multisearch`](rag_multisearch/) is the one-DB / three-shapes proof of
+> concept (pg_textsearch BM25 + pgvector + in-SQL RRF, port 5433);
+> [`rag_for_invoices_pg`](rag_for_invoices_pg/) applies the same pattern to
+> this capstone — behind a `POSTGRES_DSN` seam the retrieval stores move into
+> one Postgres 18 container (port 5434), and with the DSN blank the original
+> path stays byte-identical. Each folder's README opens with its own "why".
+
 ---
 
 ## 🧰 Run it
