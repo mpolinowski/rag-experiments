@@ -1,0 +1,29 @@
+[project]
+name = "peta-langgraph"
+version = "0.1.0"
+description = "LangGraph PoC agent consuming INSTAR camera tools through the Peta secrets-vault gateway"
+readme = "README.md"
+authors = [
+    { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "langgraph>=1.0",
+    "langchain>=1.0",
+    "langchain-openai>=1.0",
+    "langchain-mcp-adapters>=0.1",
+    "mcp>=1.9",
+    "python-dotenv>=1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[project.scripts]
+peta-langgraph = "peta_langgraph:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
