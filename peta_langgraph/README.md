@@ -1,15 +1,21 @@
-# peta_langgraph — a lean PoC for Peta
+# A lean PoC for Peta
 
-A LangGraph agent that reads live INSTAR camera state and executes
-human-approved write plans — **while holding zero camera credentials on disk**.
+A lean proof that an agent can work live infrastructure **while holding zero
+camera credentials on disk**. What exists today: the credential-flow PoC — a
+Peta registration script plus a tested, transport-agnostic camera capability
+layer. The LangGraph agent itself (read tools, `interrupt()`-gated write plans)
+is the next phase — see MISSION.md Phase 5.
 
 The agent's entire secret surface is one Peta access token. The camera password
 lives only inside Peta's encrypted vault and is injected into the spawned
-camera MCP server at launch. The falsifiable check for the whole repo:
+rest-gateway container at launch. The falsifiable check for the whole repo:
 
     grep -riE "192\.168\.2\.2[0-9]{2}|INSTAR_DEVICE" src/ .env
     # must return nothing — and the agent still talks to the camera
     # (the literal address is deliberately never written into tracked files)
+
+
+![A lean PoC for Peta - Architecture Chart](./assets/peta_langgraph_architecture.png)
 
 ## Motivation
 
@@ -30,6 +36,17 @@ This repo is a deliberately lean proof of that boundary: one camera, two tools
 (read / write), writes gated behind human approval. No vector store, no wiki RAG,
 no multi-agent machinery. If the boundary holds here, it holds for the next
 integration too.
+
+## What's in the box
+
+| Piece | Status |
+|---|---|
+| `register_camera_server.py` | Live: registers the camera as a Peta RestApi (category 3) server, seeds the vault, grants per-tool permissions |
+| `peta/instar-camera-restapi.yaml` | The Console paste-config matching what the registration script builds |
+| `src/peta_langgraph/camera.py` + `commands.py` | Tested capability layer: three `/param.cgi` response shapes, HTTP-200-with-failure-body quirk, plan validation |
+| `src/peta_langgraph/config.py` | Bootstrap settings only — no camera fields exist, that's the point |
+| `tests/` | Offline test suite (mock camera), the behavioural spec for the CGI contract |
+| LangGraph agent (graph, HITL loop) | Planned — MISSION.md Phase 5 |
 
 ## Setup
 
@@ -57,12 +74,14 @@ containers), Ollama serving `qwen4:latest` on `:11434`.
    API, stores the credential in the vault, and grants per-tool permissions for
    both registered users. The password never touches disk.
 
-4. **Run the agent**
+4. **Smoke-check the bootstrap**
 
         uv run peta-langgraph
 
-   Read-only questions answer directly; write plans pause on an `interrupt()`
-   and execute only after explicit approval.
+   Prints the gateway URL, the LLM backend, and a masked token — proof that
+   `.env` resolves and no camera material enters the process. The agent loop
+   itself (read-only Q&A, `interrupt()`-gated write plans) is Phase 5 in
+   MISSION.md and is not built yet.
 
 ## Console UI
 
@@ -82,7 +101,9 @@ containers), Ollama serving `qwen4:latest` on `:11434`.
 
 ![Peta - UI Custom MCP Tool Added](./assets/Peta_Langgraph_Secrets_Vault_07b.png)
 
-> __Note__: You can find the server configuration used in the screenshots above under `./peta_langgraph/peta/instar-camera-restapi.yaml`
+![Peta - UI Custom MCP Tool Added](./assets/Peta_Langgraph_Secrets_Vault_08.png)
+
+> __Note__: You can find the server configuration used in the screenshots above under `./peta/instar-camera-restapi.yaml`
 
 See `EVIDENCE.md` for the durable proof log and `MISSION.md` for the phase
 plan, issues & resolutions, and response-code classification.

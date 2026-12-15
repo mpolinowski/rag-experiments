@@ -15,7 +15,9 @@ rest-gateway container at launch.
 
 ## 2. Real camera write through Peta — PASS
 
-Harness: `scratch/write_test.py`; raw log: `scratch/write_test_output.txt`.
+Harness: a throwaway probe script kept outside the repo (scratch-only, not
+retained — the repo carries no ad-hoc probes). The table below is the observed
+record of three live legs against the real camera:
 
 | leg | request | body response | observed |
 |---|---|---|---|
@@ -110,11 +112,11 @@ The UI row failed agent-side reads with `ENOTFOUND instar-camera.lan`, then
 | cause | symptom | fix |
 |---|---|---|
 | UI row's `launch_config` argv lacked `--add-host instar-camera.lan:192.168.2.x` and the TLS-tolerance env | `ENOTFOUND` at gateway startup | rewrote the row's launch config via Admin API 2012 with the working argv |
-| core caches the decrypted launch config inside the live stdio process; DB edits do not reach a running runner | `HTTP 401` persisted after a correct credential write | `docker stop` the rest-gateway containers to force respawn from DB state |
+| the decrypted launch config is fixed at container spawn; DB edits do not reach a running gateway container | `HTTP 401` persisted after a correct credential write | `docker stop` the rest-gateway containers to force respawn from DB state |
 
 Operational lesson: **launch-config changes only take effect after the spawned
-gateway container is killed** (core keeps the decrypted config in the live
-stdio process, not per-call). `config_template` is stored plaintext by core by
+gateway container is killed** (the config is fixed at container spawn, not
+re-read per call). `config_template` is stored plaintext by core by
 design; credentials at rest live only in the encrypted `launch_config` blob
 (PBKDF2-SHA256 100k → AES-256-GCM, key = owner token).
 

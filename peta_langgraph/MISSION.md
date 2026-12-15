@@ -2,9 +2,11 @@
 
 **Goal:** Port the INSTAR camera capability out of `~/Projects/instar-wiki-agent`
 into a fresh LangGraph agent in this repo — with one twist: **all camera secrets
-live in Peta's encrypted vault, never in `.env`.** The camera is wrapped by a custom
-MCP server we build, registered in Peta Console, and consumed by the LangGraph agent
-through Peta's gateway (`http://localhost:3002/mcp`, Bearer `peta_api_token`).
+live in Peta's encrypted vault, never in `.env`.** The camera is registered as a
+Peta RestApi (category 3) server; core spawns the `rest-gateway` container with
+vault-resident credentials, and the LangGraph agent consumes it through Peta's
+gateway (`http://localhost:3002/mcp`, Bearer `peta_api_token`). (The transport
+was originally Custom→Stdio; revised to RestApi on 2026-12-15 — Decision #6.)
 
 **Thesis to prove by the end:** this repo contains zero camera credentials (verify with
 `grep -ri "192.168.x.x\|INSTAR_DEVICE" src/ .env`), yet the agent can read camera state and
@@ -21,7 +23,7 @@ execute human-approved write plans — because Peta stores and injects the secre
 | `peta_api_token` authenticates to the gateway | Live MCP `initialize` → 200, session `977542da…`, serverInfo `peta-core 1.2.2` |
 | No tools registered yet | `tools/list` through the gateway → `totalCount: 0` — this is the Phase 4 baseline |
 | Deployment layout | `~/Downloads/peta-core/SETUP/peta-deployment/`; `BACKEND_PORT=3002`, `CONSOLE_PORT=3100`, `PETA_AUTH_AUTOSTART=*** |
-| LLM available locally | Ollama serving `qwen3.8:latest` — the same model the source agent uses (`LLM_BASE_URL=http://localhost:11434/v1`) |
+| LLM available locally | Ollama serves both `qwen3.8:latest` (the source agent's model) and `qwen4:latest` (this PoC's pick, Decision #4) at `http://localhost:11434/v1` |
 | Camera API contract | `/param.cgi` CGI over HTTP Basic auth. Three response line shapes: `key="value";` (flat), `key[N]="value";` (int index), `key['label']="value";` (string index). Unauthenticated requests get an **empty HTTP 200**; refused writes get HTTP 200 with body `response="301"` — both must be treated as failures, not empty state |
 | Source agent graph | `StateGraph`: `evaluator_node → agent_node → tool_node ⇄ approval_node (interrupt-based HITL) → actor_node` (actor is the ONLY write path). `InMemorySaver` checkpointer; resume via `Command` |
 | Source camera layer | `camera.py` (289 lines, pure stdlib urllib) + `commands.py` (622-line static CGI registry, flat/group scopes, deterministic validation). `tests/test_camera.py` (43 KB) is the behavioural spec |
@@ -31,16 +33,16 @@ execute human-approved write plans — because Peta stores and injects the secre
 
 ```
 ┌─────────────────────────────┐        ┌───────────────────────────────┐
-│ LangGraph agent (this repo) │        │ Peta Core :3002 (MCP gateway) │
+│ LangGraph agent (Phase 5)   │        │ Peta Core :3002 (MCP gateway) │
 │ evaluator → agent → tools    │◄──────►│ auth · policy · audit ·       │
 │ approval (interrupt) → actor │  MCP   │ encrypted vault (Postgres)    │
 └─────────────────────────────┘  Bearer └──────────────┬────────────────┘
-                          peta_api_token               │ launches / connects,
-                                                       ▼  injects credentials
+                          peta_api_token               │ lazy-spawns on first request,
+                                                       ▼  injects vault credentials
                                        ┌───────────────────────────────┐
-                                       │ camera MCP server (we build it)│
+                                       │ rest-gateway container         │
                                        │ creds arrive via Peta-injected │
-                                       │ env/headers — never from .env  │
+                                       │ env at launch — never from .env │
                                        └──────────────┬────────────────┘
                                                      │ HTTP Basic auth
                                                      ▼
@@ -48,17 +50,17 @@ execute human-approved write plans — because Peta stores and injects the secre
                                        (192.168.x.x — real device; creds live ONLY in the Peta vault)
 ```
 
-Secret flow: camera URL/user/pass are entered **once** in Console when the custom tool
-is added → Peta encrypts them with the owner token → injected into the camera MCP server
-at launch → the agent never sees them. The only secret in this repo's `.env` is the
-bootstrap `peta_api_token` (unavoidable: it's how the agent authenticates to the vault
-in the first place).
+Secret flow: camera URL/user/pass are entered **once** in Console when the tool
+is added → Peta encrypts them with the owner token → injected into the
+rest-gateway container at launch → the agent never sees them. The only secret in
+this repo's `.env` is the bootstrap `peta_api_token` (unavoidable: it's how the
+agent authenticates to the vault in the first place).
 
 ## Resolved decisions (2026-12-14)
 
 1. **Camera is real**: `192.168.x.x` reachable with the provided login. Unit tests still run against a mock fixture for determinism; a live smoke probe lands in Phase 4.
 2. **Scope: camera tools only.** Wiki search and codebase RAG stay out of this PoC — they are noise relative to the secrets story.
-3. **Transport: Custom → Stdio Command.** The Console Add-Tool form (screenshots 07/08) offers a Connection Type toggle (Remote URL / Stdio Command) on the Custom tab, plus a REST API tab accepting pasted JSON/YAML/OpenAPI 3.x. Stdio keeps the secrets story airtight: Peta spawns the camera MCP server and injects env credentials from the encrypted vault. Fallback if the stdio form lacks env fields: register as Remote URL and store creds via the Admin API.
+3. ~~**Transport: Custom → Stdio Command.**~~ **Superseded by #6.** The Console Add-Tool form (screenshots 07/08) offers a Connection Type toggle (Remote URL / Stdio Command) on the Custom tab, plus a REST API tab accepting pasted JSON/YAML/OpenAPI 3.x. Stdio keeps the secrets story airtight: Peta spawns the camera MCP server and injects env credentials from the encrypted vault. Fallback if the stdio form lacks env fields: register as Remote URL and store creds via the Admin API.
 4. **LLM: `qwen4:latest`** on the shared Ollama (`:11434`, 37 GB, verified) — the same server the assistant's own runtime uses. Keep test runs short and serial to avoid clashing.
 5. **Git: track `peta_langgraph` in the parent `rag-experiments` repo**, matching the sibling-project convention; the parent `.gitignore` already excludes `.env` at any level.
 6. **Transport (revised 2026-12-15): RestApi (category 3), not Custom→Stdio.** Per the user's guide (`Install_Peta_MCP_Server_Gateway_REST_API.txt`), the camera is registered as a Peta RestApi server; core spawns `ghcr.io/dunialabs/mcp-servers/rest-gateway` with `GATEWAY_CONFIG` assembled from the configTemplate plus vault-resident basic auth. The camera credential exists only inside the encrypted vault (`launchConfig.auth`) and the gateway container's runtime env — never in this repo. The gateway enforces HTTPS and rejects private-range IPs, so the config uses a synthetic hostname (`https://instar-camera.lan`) resolved via `--add-host`, with `NODE_TLS_REJECT_UNAUTHORIZED=0` for the camera's self-signed cert. Falsifiable grep verified: **0 hits** for the camera IP anywhere in the repo.
@@ -71,8 +73,8 @@ in the first place).
 
 ### Phase 1 — Repo skeleton & config
 - [x] Git strategy decided: track `peta_langgraph` in the parent `rag-experiments` repo (sibling-project convention; parent `.gitignore` already excludes `.env` at any level).
-- [x] Fill `pyproject.toml` dependencies: `langgraph`, `langchain`, `langchain-mcp-adapters`, an OpenAI-compatible client for Ollama (`langchain-openai` with `base_url=http://localhost:11434/v1`), `mcp` (or `fastmcp`) for the server side, `python-dotenv`, `pytest` (dev).
-- [x] Create package layout: `src/peta_langgraph/{config.py, camera_mcp/, agent/}` + `tests/`.
+- [x] Fill `pyproject.toml` dependencies: `langgraph`, `langchain`, `langchain-mcp-adapters`, an OpenAI-compatible client for Ollama (`langchain-openai` with `base_url=http://localhost:11434/v1`), `python-dotenv`, `pytest` (dev). (The direct `mcp` dep added here for the stdio server was removed 2026-12-15 when that design was deleted — `mcp` remains installed transitively via `langchain-mcp-adapters`.)
+- [x] Create package layout: `src/peta_langgraph/{config.py, camera.py, commands.py}` + `tests/`. (Originally sketched as `{config.py, camera_mcp/, agent/}`; `camera_mcp/` was deleted with the stdio design, and `agent/` arrives with Phase 5.)
 - [x] `config.py`: reads **only** Peta bootstrap settings (`peta_gateway_url`, `peta_api_token`, `LLM_MODEL`, `LLM_BASE_URL`) from `.env`. No camera fields exist — that's the point.
 - [x] Write `.env.example` (Peta values only) and confirm `.gitignore` covers `.env`.
 - **Accept:** `uv sync` clean; `uv run python -c "import peta_langgraph"` works; `.env.example` defines only gateway + LLM keys — no device fields.
@@ -83,11 +85,21 @@ in the first place).
 - [x] Port the pure-logic tests from `tests/test_camera.py` (parsers, plan validation, auth-failure handling) against a **mock camera fixture** (local HTTP server mimicking `/param.cgi`) for determinism; the real camera is confirmed reachable, so Phase 4 adds a live smoke probe.
 - **Accept:** `uv run pytest` green, no network access required.
 
-### Phase 3 — Camera MCP server
-- [x] Build the MCP server exposing a curated tool surface: `camera_read(command_id)` + `camera_state(command_id)` (reads), `camera_apply_plan(plan_json)` (validate → write → read-back verify; the human-approval gate lives in the Phase-4 graph interrupt, mirroring the source design), `camera_command_reference()` (read-only registry dump).
-- [x] Secrets arrive via Peta-injected env (`CAMERA_BASE_URL`, `CAMERA_USERNAME`, `CAMERA_SECRET`) — the server must not read them from any file in this repo.
-- [x] Transport decided: **Custom → Stdio Command** (form confirmed via screenshot 07). Peta spawns our server process and injects env credentials. Fallback if the stdio form lacks env fields: register as Remote URL and store creds via the Admin API.
-- **Accept:** a standalone client lists and calls both tools against the mock camera; `grep -ri passw src/ camera_mcp/` finds no literal credentials.
+### Phase 3 — Camera capability layer + tool surface (transport revised 2026-12-15)
+
+> **Revision (Decision #6):** this phase originally targeted a Custom→Stdio MCP
+> server (`camera_mcp/`, env-injected creds). The transport moved to RestApi
+> (category 3): Peta core spawns the `rest-gateway` container instead of our
+> process, so the stdio module was deleted as dead code and the curated tool
+> surface now lives in the RestApi config that `register_camera_server.py`
+> builds. The capability layer (`camera.py` / `commands.py`) is
+> transport-agnostic and stays — it carries the tested CGI contract (three
+> response shapes, HTTP-200-with-failure-body, plan validation).
+
+- [x] Build the curated tool surface: state reads, validated writes with read-back verification, read-only command registry. Live tool names via the gateway: `instar-cInstar_get_-_10` / `instar-cInstar_set_-_10` (Phase 4); the human-approval gate lives in the Phase-5 graph interrupt, mirroring the source design.
+- [x] Secrets arrive via Peta-injected env into the rest-gateway container at launch — nothing in this repo reads or stores them.
+- [x] Transport: ~~Custom → Stdio Command~~ → **RestApi (category 3)**, Decision #6.
+- **Accept:** `uv run pytest` green against the mock camera; `grep -ri passw src/` finds no literal credentials.
 
 ### Phase 4 — Register in Peta ✅ (done 2026-12-15, via Admin API)
 - [x] Tool registered in Peta: `register_camera_server.py` creates the RestApi (category 3) server **INSTAR Camera** (action 2010), enables it (2012), grants permissions to all users (1002). Wire tool names: `instar-cInstar_get_-_8`, `instar-cInstar_set_-_8`.
@@ -105,7 +117,7 @@ in the first place).
 ### Phase 6 — End-to-end proof & docs
 - [ ] Run the full loop against the real camera (`192.168.x.x`, confirmed reachable); the mock fixture remains the deterministic test target.
 - [ ] **Secrets-hygiene demo:** confirm no tracked file contains the camera IP or device credential values (`git grep` over `peta_langgraph/`); rotate the device creds entirely inside Console and show the agent still works.
-- [ ] README: architecture diagram, the secret-flow story, setup steps; wire in the six `assets/` screenshots.
+- [ ] README: architecture diagram, the secret-flow story, setup steps; wire in the nine `assets/` screenshots (done: 01–08 incl. 07a/07b).
 - [ ] Commit everything; tag `poc-complete`.
 - **Accept:** fresh-clone walkthrough in README reproduces the demo; thesis grep comes up empty.
 
@@ -156,6 +168,6 @@ Full classification with retry policy: `EVIDENCE.md` §6. Caller-bug codes
 - Multi-user/production hardening, real credential rotation.
 
 ## Risks
-- **Stdio form fields unconfirmed** — the Custom tab offers the Stdio Command connection type, but its env/credential fields haven't been seen yet; if they're missing, fall back to Remote URL with creds stored via Admin API. Architecture survives either way; only Phase 3/4 wiring changes.
+- ~~**Stdio form fields unconfirmed**~~ — resolved 2026-12-15 by Decision #6: the transport is RestApi (category 3), so the stdio question is moot. Credentials live in the vault and reach the rest-gateway container at launch.
 - **Camera unreachable** → mock camera carries the whole PoC; that's fine, the thesis is about where secrets live, not about the camera.
 - **Peta approval vs agent interrupt:** the source agent already owns HITL via `interrupt()`; Peta also has `dangerLevel` gating. PoC uses the agent's interrupt (port it as-is); Peta-side dangerLevel is a stretch goal, not a dependency.

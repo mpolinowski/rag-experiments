@@ -2,8 +2,10 @@
 
 Behaviour-identical port of ``instar-wiki-agent/src/instar_wiki_agent/camera.py``
 with one deliberate difference: device settings come from environment variables
-(``CAMERA_BASE_URL`` / ``CAMERA_USERNAME`` / ``CAMERA_SECRET``) that Peta injects
-into this process from its encrypted vault, so no credential lives on disk here.
+(``CAMERA_BASE_URL`` / ``CAMERA_USERNAME`` / ``CAMERA_SECRET``), so no credential
+lives on disk here. In the live design Peta injects the vault secrets into the
+gateway container, not into this process; the env path is what the test suite
+exercises against the mock camera.
 
 Two entry points cover everything (per the "one function per direction" rule):
 
