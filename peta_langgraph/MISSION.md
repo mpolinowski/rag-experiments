@@ -61,6 +61,7 @@ in the first place).
 3. **Transport: Custom → Stdio Command.** The Console Add-Tool form (screenshots 07/08) offers a Connection Type toggle (Remote URL / Stdio Command) on the Custom tab, plus a REST API tab accepting pasted JSON/YAML/OpenAPI 3.x. Stdio keeps the secrets story airtight: Peta spawns the camera MCP server and injects env credentials from the encrypted vault. Fallback if the stdio form lacks env fields: register as Remote URL and store creds via the Admin API.
 4. **LLM: `qwen4:latest`** on the shared Ollama (`:11434`, 37 GB, verified) — the same server the assistant's own runtime uses. Keep test runs short and serial to avoid clashing.
 5. **Git: track `peta_langgraph` in the parent `rag-experiments` repo**, matching the sibling-project convention; the parent `.gitignore` already excludes `.env` at any level.
+6. **Transport (revised 2026-12-15): RestApi (category 3), not Custom→Stdio.** Per the user's guide (`Install_Peta_MCP_Server_Gateway_REST_API.txt`), the camera is registered as a Peta RestApi server; core spawns `ghcr.io/dunialabs/mcp-servers/rest-gateway` with `GATEWAY_CONFIG` assembled from the configTemplate plus vault-resident basic auth. The camera credential exists only inside the encrypted vault (`launchConfig.auth`) and the gateway container's runtime env — never in this repo. The gateway enforces HTTPS and rejects private-range IPs, so the config uses a synthetic hostname (`https://instar-camera.lan`) resolved via `--add-host`, with `NODE_TLS_REJECT_UNAUTHORIZED=0` for the camera's self-signed cert. Falsifiable grep verified: **0 hits** for the camera IP anywhere in the repo.
 
 ---
 
@@ -88,11 +89,11 @@ in the first place).
 - [x] Transport decided: **Custom → Stdio Command** (form confirmed via screenshot 07). Peta spawns our server process and injects env credentials. Fallback if the stdio form lacks env fields: register as Remote URL and store creds via the Admin API.
 - **Accept:** a standalone client lists and calls both tools against the mock camera; `grep -ri passw src/ camera_mcp/` finds no literal credentials.
 
-### Phase 4 — Register in Peta Console  *(the step you're at)*
-- [ ] Add the custom MCP tool in Console (together / with your screenshot of the form): declare credential fields for camera URL/user/pass; values go into the encrypted `launchConfig`, nowhere on disk in this repo.
-- [ ] Verify through the gateway: `tools/list` with `peta_api_token` now returns the camera tools (baseline was `totalCount: 0`).
-- [ ] Verify a real tool call round-trips: agent-side MCP client → gateway → camera MCP server → mock camera → state back.
-- **Accept:** `tools/list` shows camera tools; one `camera_get_state` call through `:3002/mcp` returns parsed fields.
+### Phase 4 — Register in Peta ✅ (done 2026-12-15, via Admin API)
+- [x] Tool registered in Peta: `register_camera_server.py` creates the RestApi (category 3) server **INSTAR Camera** (action 2010), enables it (2012), grants permissions to all users (1002). Wire tool names: `instar-cInstar_get_-_8`, `instar-cInstar_set_-_8`.
+- [x] `tools/list` through the gateway returns **2 tools** (baseline was 0). Two root causes killed the earlier attempts: (1) the gateway's config schema requires `endpoint` (docs say `path` — trust the schema) and enforces HTTPS + blocks private-range IPs (worked around with synthetic hostname `instar-camera.lan` + `--add-host`); (2) the deployed `CapabilitiesService.comparePermissions()` **silently drops** a 1002 permission write unless at least one capability category contains `{enabled: true}` objects — a bare `{"enabled": true}` server entry was always a no-op.
+- [x] Real tool call round-trips: `instar_get cmd=getmdattr` through `:3002/mcp` returned **live motion-detection areas from the real camera** (better than the mock fixture plan). Core lazy-spawns the `rest-gateway` container on first request; `GATEWAY_CONFIG` reaches it via bare `-e NAME` argv passthrough.
+- **Accept:** ✅ met — `tools/list` shows camera tools; a real call returns parsed camera state.
 
 ### Phase 5 — LangGraph agent
 - [ ] Port the graph from `agent.py`: `evaluator_node → agent_node → tool_node → approval_node (interrupt) → actor_node`, `InMemorySaver` checkpointer, resume via `Command`.
@@ -107,6 +108,47 @@ in the first place).
 - [ ] README: architecture diagram, the secret-flow story, setup steps; wire in the six `assets/` screenshots.
 - [ ] Commit everything; tag `poc-complete`.
 - **Accept:** fresh-clone walkthrough in README reproduces the demo; thesis grep comes up empty.
+
+## Issues & Resolutions (2026-12-15)
+
+Durable proof for every line below: `EVIDENCE.md`.
+
+1. **`setmdattr` wrote nothing (`208`), then `204`.** Caller bugs, not device
+   bugs: undeclared MCP arguments are silently dropped by the gateway schema
+   (`208`), and a single `&`-joined `cmd` string gets URL-encoded into one
+   opaque value (`204`). Fix: one declared query parameter per field, with
+   `area=N` repeated per area. Verified `response="200"` with toggle + restore.
+2. **Permission grants silently discarded.** Deployed `CapabilitiesService`
+   drops writes whose capability flags compare unchanged, and requires each
+   capability value to be an object `{enabled: true}`. Fix: grant per-capability
+   objects under both raw and namespaced tool names.
+3. **Gateway schema rejected the LAN camera** (`must use HTTPS`). Fix: RestApi
+   category 3 with a synthetic hostname + `--add-host` + self-signed cert
+   tolerated at runtime; the real IP never lands on disk.
+4. **Key-case split-brain.** Admin API JSON is camelCase (`serverName`),
+   Postgres is snake_case (`user_id` / `userid`). Client code must translate.
+5. **Console UI showed no tools.** The Console's external API is
+   owner-only (`E2003` for role 3). A session logged in with the API token
+   renders empty by design. Log in with the owner token.
+6. **UI-created duplicate row dead on arrival.** The UI row's launch config
+   lacked the `--add-host` argv (→ `ENOTFOUND`), and core caches the
+   decrypted launch config in the live stdio process (→ stale `401` after a
+   credential fix until the gateway container is killed). Repaired via Admin
+   API 2012 + container respawn; both rows then read and wrote the camera.
+   Deduped per owner decision: script row deleted (Admin API 2013), UI row
+   canonical. See `EVIDENCE.md` §7.
+
+### INSTAR application-level response codes
+
+Body codes (`response="<code>"`), not HTTP statuses; HTTP 200 ≠ success.
+Full classification with retry policy: `EVIDENCE.md` §6. Caller-bug codes
+(201, 204, 208, 212, 301) must be fixed, never retried:
+200 SUCCESS · 201 UNKNOWN_PARAM · 202 INVALID_VALUE · 203 NOT_IMPLEMENTED ·
+204 UNKNOWN_COMMAND · 205 READ_CONFIG_ERROR · 206 WRITE_CONFIG_ERROR ·
+207 UNKNOWN · 208 MISSING_PARAM · 209 OS_ERROR · 210 LOGIC_ERROR ·
+211 NO_PERMISSION · 212 INVALID_ACTION · 213 BUSY · 214 INTERNAL_ERROR ·
+215 DISABLED · 216 NOT_AVAIL · 217 NOT_HARDWARE_SUPPORTED · 218 IP_BLOCKED ·
+219 INSUFFICIENT_RIGHTS · 301 SYNTAX_ERROR · 302 UPLOAD_FAILED · 303 UD_SOCKET_ERROR.
 
 ## Out of scope
 - Wiki search / codebase RAG tools (open question 2), Elasticsearch, Chroma.
