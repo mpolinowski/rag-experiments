@@ -9,7 +9,7 @@ values, never inventing them*. All local Ollama, no cloud calls.
 
 ## Ground rules
 
-- **Tests are the contract.** `uv run pytest` from the package root — 675
+- **Tests are the contract.** `uv run pytest` from the package root — 680
   tests, all green before a change ships. New behavior gets a test in the
   same change.
 - **The suite is fully offline** by design: `tests/conftest.py` swaps the
