@@ -96,6 +96,7 @@ This repo is that stack in miniature: **embed documents** → **retrieve from th
 🧠 10..11                 memory (checkpointer) + human-in-the-loop
 📡 langgraph_hello_langfuse  one-node chatbot under LangFuse: tracing + prompt A/B   (hello observability)
 🧾 rag_for_invoices     capstone: OCR extraction loop → 4-way storage → BM25 + Chroma retrieval → agent + MCP tools
+🔐 peta_langgraph       agent → Peta secrets-vault gateway → live camera tools (zero credentials on disk)
 ```
 
 ### 📁 rag_intro
@@ -166,6 +167,23 @@ full-Ollama E2E run under `rag_for_invoices/e2e/`.
 > this capstone — behind a `POSTGRES_DSN` seam the retrieval stores move into
 > one Postgres 18 container (port 5434), and with the DSN blank the original
 > path stays byte-identical. Each folder's README opens with its own "why".
+
+### 📁 peta_langgraph
+
+The odd one out: no retrieval, and the graph itself is still ahead — this folder
+proves the **credential boundary** first. An agent talks to a real INSTAR
+camera through **Peta**, an MCP gateway with an encrypted secrets vault, so the
+agent's entire secret surface is one access token and the camera password never
+touches disk. (The LangGraph agent — read tools, `interrupt()`-gated write
+plans — is the next phase: MISSION.md Phase 5.)
+
+| 📁 Module | What's inside | 🎯 Takeaway |
+| :-- | :-- | :-- |
+| `register_camera_server.py` 🔑 | Registers the live camera as a Peta RestApi (category 3) server via the Admin API: seeds the encrypted vault with basic-auth credentials, grants per-tool permissions. | Credentials are entered **once**, live only in the vault — this repo stores none of them. |
+| `peta/instar-camera-restapi.yaml` 📋 | The Console paste-config matching what the registration script builds: synthetic `https://instar-camera.lan` hostname, `--add-host` to the camera IP, TLS tolerance for the self-signed cert. | The gateway rejects private-range IPs — reach the camera through DNS trickery, not a hardcoded address. |
+| `src/peta_langgraph/camera.py` + `commands.py` 🧪 | Transport-agnostic capability layer: the three `/param.cgi` response shapes, the HTTP-200-with-failure-body quirk, two-phase write plans (validate → apply → read-back verify). | Tested contract knowledge outlives transport choices — the stdio design was deleted, this stayed. |
+| `src/peta_langgraph/config.py` ⚙️ | Bootstrap settings only: gateway URL + API token + LLM backend. **No camera fields exist — that's the point.** | Authority to *request* an operation is separated from the authority to *execute* it. |
+| `tests/` ✅ | 21 offline tests against a mock camera (conftest seam). | The CGI contract is proven with no network in sight. |
 
 ---
 
@@ -281,6 +299,22 @@ uv run pytest                                                  # 170 tests, full
 
 Exit codes: `0` done · `1` failure (the report is still printed — nothing
 hidden) · `2` usage error — cron- and systemd-friendly.
+
+### peta_langgraph
+
+Needs a running **Peta gateway** on `:3002` and a `peta_langgraph/.env` — see
+the folder's `.env.example`; the falsifiable hygiene grep for the whole folder
+lives in its README. Its chat-model target is `qwen4:latest`, though nothing
+consumes the LLM until the Phase-5 agent lands.
+
+```sh
+cd peta_langgraph
+uv sync
+
+peta-langgraph                              # bootstrap smoke print: gateway URL, LLM backend, masked token
+uv run pytest                                 # 21 tests, fully offline
+uv run python register_camera_server.py        # register the camera in Peta (needs peta_owner_token in .env)
+```
 
 **Notes:**
 
