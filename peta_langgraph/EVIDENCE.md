@@ -129,3 +129,73 @@ read `getmdattr` → write `setmdattr enable=0` → read-back `0` → restore
 (`5fb4c4da…`, tools `…-_10`) is canonical. Post-delete verification:
 `/mcp` lists exactly `instar-cInstar_get_-_10` / `instar-cInstar_set_-_10`
 and a live `getmdattr` returns the camera's current state.
+
+## 8. Credential rotation demo (2026-12-16)
+
+The secret-flow contract (config.py reads credentials from the process
+environment only; nothing is persisted by the agent) was proven falsifiable
+by an actual rotation, not by inspection:
+
+| step | action | observed |
+|---|---|---|
+| 1 | old `peta_api_token` used for reads | full MCP surface + live `getmdattr` |
+| 2 | owner destroys the old token in the Peta Console | — |
+| 3 | old token reused against `/mcp` | `HTTPStatusError: Client error '401 Unauthorized' for url 'http://localhost:3002/mcp'` — loud, immediate, nothing cached |
+| 4 | `.env` rotated to the new token (`/tmp/opencode/rotate_env.py`, outside the repo) | single live credential on disk, git-ignored |
+| 5 | new token used for reads | full tool surface + live `getmdattr`; 36/36 tests green; camera at baseline |
+
+The old token stays revoked permanently. The 401 is the demo: a dead
+credential cannot produce a plausible-looking answer, it produces an error.
+No agent code changed for the rotation — the code path is env-only by
+construction, so swapping the value in the environment was the entire
+rotation procedure.
+
+## 9. Gateway write path + Phase 6 acceptance (2026-12-16)
+
+Live write through the gateway executor, full cycle on mdattr area 1 —
+the agent process holds zero camera credentials the whole time (`.env`
+carries exactly three Peta-side keys: `peta_api_token`,
+`peta_master_password`, `peta_owner_token`):
+
+| step | seam | observed |
+|---|---|---|
+| baseline | read tool | `s[1]="72"` |
+| write | set tool via `build_gateway_executor` | body `response="200"`, `applied: True` |
+| executor verify | read-back inside the executor | `{"s": "73"}` — matches |
+| independent verify | fresh read | `s[1]="73"` |
+| restore + verify | set then read-back | `s[1]="72"` |
+
+The full CLI loop ran the same cycle across two turns of one session
+(change 72→73, then restore 73→72), both approve → write → read-back
+verified. The persistent-loop fix from Phase 5 held: no dead-loop
+resurrection on the second turn.
+
+Findings from driving the deployed gateway, in the order they bit:
+
+| finding | detail | consequence |
+|---|---|---|
+| deployed zod ≠ registration source | `register_camera_server.py` declares `area`/`rect` as `"required": False`, and the client-visible schema exposes no top-level `required` list — yet the deployed gateway rejects every call missing them: `MCP error -32602: Input validation error: Invalid arguments for tool instar-cInstar_set: area Required, rect Required` | the set tool as deployed carries **mdattr writes only** (mdattr naturally supplies `area`+`rect`); odattr et al. are rejected before reaching the camera. Trust the deployed gateway's behaviour, not the source that registers it |
+| MCP validation errors are text, not exceptions | zod failures arrive as tool-result content blocks | `_extract_text` normalises all three result shapes (str / content-block list / `(content, artifact)` tuple); the executor judges success only by the body's `response="200"` line — a missing status line is a failure, by design |
+| undeclared args are dropped silently | the gateway schema filters them pre-flight | the executor's coverage gate checks every touched field (+ group key field) against the set tool's declared properties, whole-plan, pre-write; gaps abort with zero writes. Live set schema declares exactly `area, cmd, enable, h, name, polyX, polyY, rect, s, w, x, y` — the mdattr surface |
+| query order is the gateway's choice | the camera requires `cmd` to lead the query | writes landed `response="200"`, so the deployed gateway preserves order — but it is the first suspect if a write ever comes back refused |
+| transient first-call read glitch | the first MCP call of a fresh process once returned a body that parsed empty; retry succeeded | the executor's empty-body read failure surfaced it loudly instead of reporting "no such key" — the fail-loudly design earning its keep |
+
+Secrets-hygiene demo (falsifiable checks, re-run over tracked files):
+
+- `git grep -E "192\.168\.2\.2[0-9]{2}"` over tracked files → **zero hits**
+  (this log keeps the pattern form, never the literal — a proof log carrying
+  the secret would falsify the very demo it records).
+- `git grep -i INSTAR_DEVICE` → 3 hits, all name-only mentions inside the
+  docs explaining the grep pattern itself (EVIDENCE §1, MISSION thesis,
+  README) — no values anywhere.
+- `CAMERA_*` env-var *names* appear only in code and tests that read env
+  by design (the direct-HTTP seam and its test harness); the gateway write
+  path holds none of them. `peta/instar-camera-restapi.yaml` carries a
+  `REPLACE_ME` placeholder, not a credential.
+- Thesis grep `grep -ri "192.168.x.x\|INSTAR_DEVICE" src/ .env` → empty.
+
+Rotation demo: §8 above. What was rotated is the **agent-side token**
+(`peta_api_token`, destroyed in the Peta Console → 401 → rotate → full
+tool surface). Device-credential rotation (the camera password, via the
+device's own admin UI plus a Peta vault re-seed) stays out of scope —
+MISSION.md "Out of scope" reconciled accordingly.

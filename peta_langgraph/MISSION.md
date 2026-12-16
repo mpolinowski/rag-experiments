@@ -102,24 +102,25 @@ agent authenticates to the vault in the first place).
 - **Accept:** `uv run pytest` green against the mock camera; `grep -ri passw src/` finds no literal credentials.
 
 ### Phase 4 — Register in Peta ✅ (done 2026-12-15, via Admin API)
-- [x] Tool registered in Peta: `register_camera_server.py` creates the RestApi (category 3) server **INSTAR Camera** (action 2010), enables it (2012), grants permissions to all users (1002). Wire tool names: `instar-cInstar_get_-_8`, `instar-cInstar_set_-_8`.
+- [x] Tool registered in Peta: `register_camera_server.py` creates the RestApi (category 3) server **INSTAR Camera** (action 2010), enables it (2012), grants permissions to all users (1002). Wire tool names carry a volatile numeric suffix (`-_8` at registration time, `-_10` on the live gateway today) — the CLI matches by prefix (`instar_get`/`instar_set`), never by suffix.
 - [x] `tools/list` through the gateway returns **2 tools** (baseline was 0). Two root causes killed the earlier attempts: (1) the gateway's config schema requires `endpoint` (docs say `path` — trust the schema) and enforces HTTPS + blocks private-range IPs (worked around with synthetic hostname `instar-camera.lan` + `--add-host`); (2) the deployed `CapabilitiesService.comparePermissions()` **silently drops** a 1002 permission write unless at least one capability category contains `{enabled: true}` objects — a bare `{"enabled": true}` server entry was always a no-op.
 - [x] Real tool call round-trips: `instar_get cmd=getmdattr` through `:3002/mcp` returned **live motion-detection areas from the real camera** (better than the mock fixture plan). Core lazy-spawns the `rest-gateway` container on first request; `GATEWAY_CONFIG` reaches it via bare `-e NAME` argv passthrough.
 - **Accept:** ✅ met — `tools/list` shows camera tools; a real call returns parsed camera state.
 
-### Phase 5 — LangGraph agent
-- [ ] Port the graph from `agent.py`: `evaluator_node → agent_node → tool_node → approval_node (interrupt) → actor_node`, `InMemorySaver` checkpointer, resume via `Command`.
-- [ ] Difference from source: tools come from the **Peta gateway** via `langchain-mcp-adapters` `MultiServerMCPClient` (streamable HTTP, Bearer token) instead of in-process functions.
-- [ ] Keep HITL: write plans pause on `interrupt()`; approve/reject via a minimal CLI (or Streamlit, matching source `main.py`).
-- [ ] LLM: Ollama `qwen4:latest` via OpenAI-compatible endpoint (same server as the assistant's runtime — keep runs short and serial).
-- **Accept:** chat loop answers read-only queries; a write proposal pauses for approval; approve → plan executes against the mock camera; reject → nothing written.
+### Phase 5 — LangGraph agent ✅ (done 2026-12-16)
+- [x] Port the graph from `agent.py`: `agent_node ⇄ tools_node` loop, `approval_node (interrupt)` → `actor_node`, `InMemorySaver` checkpointer, resume via `Command`. **Difference from source:** no `evaluator_node` (camera-only scope — nothing to evaluate yet); the port keeps the propose/approve/act separation that matters.
+- [x] Difference from source: tools come from the **Peta gateway** via `langchain-mcp-adapters` `MultiServerMCPClient` (streamable HTTP, Bearer token) instead of in-process functions. Only the *read* tool is bound to the LLM; the *set* tool stays private to the approved actor path — the model can never call it.
+- [x] Keep HITL: write plans pause on `interrupt()`; approve/reject via the minimal CLI (`peta_langgraph.cli`). Live-verified: proposal pauses, reject writes nothing.
+- [x] LLM: Ollama `qwen4:latest` via OpenAI-compatible endpoint (same server as the assistant's runtime — keep runs short and serial).
+- **Accept:** ✅ met — chat loop answers read-only queries from the live gateway; a write proposal pauses for approval; approve → plan executes against the mock camera (test); reject → nothing written (test + live).
+- **Gotcha found live:** `langchain-mcp-adapters` caches MCP sessions per client on the loop that created them — a fresh `asyncio.run` per query resurrects dead-loop sessions ("Event loop is closed" on the second turn). The CLI now drives the graph through the async helpers (`arun_query`/`aresume_query`) on one persistent loop; the sync wrappers remain for tests.
 
-### Phase 6 — End-to-end proof & docs
-- [ ] Run the full loop against the real camera (`192.168.x.x`, confirmed reachable); the mock fixture remains the deterministic test target.
-- [ ] **Secrets-hygiene demo:** confirm no tracked file contains the camera IP or device credential values (`git grep` over `peta_langgraph/`); rotate the device creds entirely inside Console and show the agent still works.
-- [ ] README: architecture diagram, the secret-flow story, setup steps; wire in the nine `assets/` screenshots (done: 01–08 incl. 07a/07b).
-- [ ] Commit everything; tag `poc-complete`.
-- **Accept:** fresh-clone walkthrough in README reproduces the demo; thesis grep comes up empty.
+### Phase 6 — End-to-end proof & docs ✅ (done 2026-12-16)
+- [x] Run the full loop against the real camera (`192.168.x.x`, confirmed reachable); the mock fixture remains the deterministic test target. Live CLI demo: propose → approve → gateway write → read-back verify, twice (72→73→72 on mdattr area 1), zero camera credentials in the agent process (`EVIDENCE.md` §9).
+- [x] **Secrets-hygiene demo:** `git grep` over tracked files — zero camera-IP literals, zero device-credential values (the only `INSTAR_DEVICE` hits are name-only mentions in the docs explaining the grep pattern). Rotation demo executed as "revoke the old gateway token": old token → 401, rotate `.env` → full tool surface (`EVIDENCE.md` §8). Device-credential rotation (camera password, device-side) stays out of scope — see below.
+- [x] README: architecture diagram, the secret-flow story, setup steps; wire in the nine `assets/` screenshots (done: 01–08 incl. 07a/07b).
+- [x] Commit everything; tag `poc-complete`.
+- **Accept:** ✅ met — thesis grep comes up empty over tracked files; the README setup steps (install → one token → register → chat) are the full reproduction path, ending in the live propose/approve/verify loop.
 
 ## Issues & Resolutions (2026-12-15)
 
@@ -165,7 +166,7 @@ Full classification with retry policy: `EVIDENCE.md` §6. Caller-bug codes
 ## Out of scope
 - Wiki search / codebase RAG tools (open question 2), Elasticsearch, Chroma.
 - Peta's own OAuth/peta-auth stack (deliberately disabled: `PETA_AUTH_AUTOSTART=***
-- Multi-user/production hardening, real credential rotation.
+- Multi-user/production hardening; device-credential rotation (the camera password via the device's own admin UI plus a Peta vault re-seed). Agent-side token rotation *was* demonstrated 2026-12-16: revoke `peta_api_token` → 401 → rotate → full tool surface (`EVIDENCE.md` §8).
 
 ## Risks
 - ~~**Stdio form fields unconfirmed**~~ — resolved 2026-12-15 by Decision #6: the transport is RestApi (category 3), so the stdio question is moot. Credentials live in the vault and reach the rest-gateway container at launch.

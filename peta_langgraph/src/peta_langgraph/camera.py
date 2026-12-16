@@ -53,6 +53,18 @@ NO_CAMERA_MESSAGE = (
 _FLAT_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)="([^"]*)";', re.M)
 _IDX_INT_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]="([^"]*)";', re.M)
 _IDX_STR_RE = re.compile(r"""^([A-Za-z_][A-Za-z0-9_]*)\['([^']*)'\]="([^"]*)";""", re.M)
+_RESPONSE_STATUS_RE = re.compile(r'^response="([^"]*)";', re.M)
+
+
+def response_status(body: str) -> str | None:
+    """The device's own status code carried in a response body, or None.
+
+    The camera signals refusals with HTTP 200 and a non-200 code in the body
+    (``response="301"`` etc.), and the gateway relays that same line through
+    its tool output - this is the single place both seams read it.
+    """
+    match = _RESPONSE_STATUS_RE.search(body)
+    return match.group(1) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -183,11 +195,9 @@ def _device_request(device: DeviceSettings, path: str, params: dict[str, str]) -
     # write arrives as HTTP 200 with ``response="…"`` != 200 and the value
     # left unchanged. (``cmd`` must lead the query or the camera refuses -
     # Python builds params in the right order by construction.)
-    status = re.search(r'^response="([^"]*)";', body, re.MULTILINE)
-    if status is not None and status.group(1) != "200":
-        raise RuntimeError(
-            f"Device rejected the request (response='{status.group(1)}')"
-        )
+    status = response_status(body)
+    if status is not None and status != "200":
+        raise RuntimeError(f"Device rejected the request (response='{status}')")
     return body
 
 
@@ -352,4 +362,5 @@ __all__ = [
     "parse_flat",
     "parse_group",
     "read_command",
+    "response_status",
 ]

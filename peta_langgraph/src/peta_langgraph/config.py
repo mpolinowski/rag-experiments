@@ -56,6 +56,7 @@ class Settings:
         """Connection spec for langchain-mcp-adapters MultiServerMCPClient."""
         return {
             "peta": {
+                "transport": "http",
                 "url": self.gateway_url,
                 "headers": self.gateway_headers,
             }

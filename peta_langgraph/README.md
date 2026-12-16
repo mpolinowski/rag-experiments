@@ -1,10 +1,12 @@
 # A lean PoC for Peta
 
 A lean proof that an agent can work live infrastructure **while holding zero
-camera credentials on disk**. What exists today: the credential-flow PoC — a
-Peta registration script plus a tested, transport-agnostic camera capability
-layer. The LangGraph agent itself (read tools, `interrupt()`-gated write plans)
-is the next phase — see MISSION.md Phase 5.
+camera credentials on disk** — and it is proven end-to-end: Peta registration
+script, tested camera capability layer, LangGraph agent with `interrupt()`-gated
+write plans, and a gateway write executor. Approved writes reach the real camera
+through Peta's MCP gateway over MCP; the agent process holds exactly one secret,
+a Peta access token. See MISSION.md for the phase history and EVIDENCE.md for
+the durable proof log.
 
 The agent's entire secret surface is one Peta access token. The camera password
 lives only inside Peta's encrypted vault and is injected into the spawned
@@ -45,8 +47,9 @@ integration too.
 | `peta/instar-camera-restapi.yaml` | The Console paste-config matching what the registration script builds |
 | `src/peta_langgraph/camera.py` + `commands.py` | Tested capability layer: three `/param.cgi` response shapes, HTTP-200-with-failure-body quirk, plan validation |
 | `src/peta_langgraph/config.py` | Bootstrap settings only — no camera fields exist, that's the point |
+| `src/peta_langgraph/agent.py` + `cli.py` | The agent: `propose_change` → `interrupt()` approval → actor write. Only the *read* tool binds to the LLM; the set tool stays private to the executor |
+| `src/peta_langgraph/gateway_write.py` | Approved writes go through the gateway's private set tool over MCP, behind a pre-write field-coverage gate — a write succeeds only when the camera's own `response="200"` body line comes back |
 | `tests/` | Offline test suite (mock camera), the behavioural spec for the CGI contract |
-| LangGraph agent (graph, HITL loop) | Planned — MISSION.md Phase 5 |
 
 ## Setup
 
@@ -74,14 +77,41 @@ containers), Ollama serving `qwen4:latest` on `:11434`.
    API, stores the credential in the vault, and grants per-tool permissions for
    both registered users. The password never touches disk.
 
-4. **Smoke-check the bootstrap**
+4. **Chat with the camera**
 
         uv run peta-langgraph
 
-   Prints the gateway URL, the LLM backend, and a masked token — proof that
-   `.env` resolves and no camera material enters the process. The agent loop
-   itself (read-only Q&A, `interrupt()`-gated write plans) is Phase 5 in
-   MISSION.md and is not built yet.
+    Prints the gateway URL, the LLM backend, and a masked token — proof that
+    `.env` resolves and no camera material enters the process. Read-only
+    questions are answered straight from the gateway; change requests trigger
+    the approval loop below.
+
+## The write path
+
+Describe a change and the agent proposes it; the graph pauses on `interrupt()`
+and the CLI prints the normalized plan. Approve → the executor writes; reject →
+nothing is written, ever.
+
+```
+you> set the motion detection area 1 sensitivity to 73
+--- approval required ---
+plan a08776bb002f:
+  - mdattr/area=1: s=73
+[a]pprove / [r]eject > a
+agent> ... applied ... verified against the device (got: {"s": "73"})
+```
+
+Approved writes flow through the gateway's private set tool over MCP
+(`gateway_write.py`): the executor re-validates the plan, gates every touched
+field against the set tool's declared schema *before* any write (the gateway
+silently drops undeclared arguments — a half-declared plan would be an
+incoherent write), sends the change, and reads it back. Success is judged by
+the camera's own `response="200"` body line, never by HTTP status. The set tool
+is never bound to the LLM — only the executor seam can reach it, and the agent
+process holds no camera credentials at any point. If the gateway exposes no set
+tool but `CAMERA_*` env credentials exist, the direct-HTTP seam
+(`camera.execute_plan`) is the fallback; with neither, approving fails loudly
+instead of writing anything.
 
 ## Console UI
 
