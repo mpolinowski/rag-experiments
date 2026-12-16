@@ -148,7 +148,7 @@ extraction of invoice images (a best-of-4 scoring loop), four-way storage
 (SQLite ground truth + BM25 corpus + ChromaDB + outbox files), and a
 LangGraph agent that answers questions about what was ingested — quoting
 stored values verbatim and never inventing them. Entirely local Ollama
-(adds `glm-ocr:latest` for OCR); **170 offline tests** and a recorded
+(adds `glm-ocr:latest` for OCR); **680 offline tests** and a recorded
 full-Ollama E2E run under `rag_for_invoices/e2e/`.
 
 | 📁 Module | What's inside | 🎯 Takeaway |
@@ -158,7 +158,7 @@ full-Ollama E2E run under `rag_for_invoices/e2e/`.
 | `storage/` 🗄️ | `SqliteStore` (ground truth + BM25 corpus), `ChromaStore` (sentence chunks + embeddings), `AttemptStore` (history) — one writer, three readers. | "Four-way storage" means *every* invoice — including the broken ones — shows up in *every* store. |
 | `server.py` + `bridge.py` 🔌 | A FastMCP server (`list_invoices`, `bm25_search`, `vector_search`, `get_ground_truth`, `query_invoices`, `process_inbox`, `extract_invoice`) bound into LangChain tools through a thin in-process bridge. | MCP tools are just functions with schemas — the CLI, the MCP server and the agent all bottom out in the same `loop` + `storage` code. |
 | `agent.py` + `prompts.py` 🧠 | A LangGraph react agent with a hard "quote stored values or say it's not in the store" contract; BM25 first, confidence-gated, Chroma fallback. | Anti-hallucination is the retrieval gate + the prompt, not a post-hoc filter. |
-| `tests/` ✅ | 170 tests with the embedding seam faked and the store factories monkeypatched. | A suite that passes with Ollama turned off. |
+| `tests/` ✅ | 680 tests with the embedding seam faked and the store factories monkeypatched. | A suite that passes with Ollama turned off. |
 
 > **Two Postgres follow-ups sit next door.**
 > [`rag_multisearch`](rag_multisearch/) is the one-DB / three-shapes proof of
@@ -170,12 +170,12 @@ full-Ollama E2E run under `rag_for_invoices/e2e/`.
 
 ### 📁 peta_langgraph
 
-The odd one out: no retrieval, and the graph itself is still ahead — this folder
-proves the **credential boundary** first. An agent talks to a real INSTAR
-camera through **Peta**, an MCP gateway with an encrypted secrets vault, so the
-agent's entire secret surface is one access token and the camera password never
-touches disk. (The LangGraph agent — read tools, `interrupt()`-gated write
-plans — is the next phase: MISSION.md Phase 5.)
+The odd one out: no retrieval — the point here is the **credential boundary**,
+proven end-to-end. A LangGraph agent talks to a real INSTAR camera through
+**Peta**, an MCP gateway with an encrypted secrets vault: the agent's entire
+secret surface is one access token, the camera password never touches disk, and
+approved writes reach the live camera through the gateway's private set tool —
+the agent process itself holds zero camera credentials.
 
 | 📁 Module | What's inside | 🎯 Takeaway |
 | :-- | :-- | :-- |
@@ -183,7 +183,8 @@ plans — is the next phase: MISSION.md Phase 5.)
 | `peta/instar-camera-restapi.yaml` 📋 | The Console paste-config matching what the registration script builds: synthetic `https://instar-camera.lan` hostname, `--add-host` to the camera IP, TLS tolerance for the self-signed cert. | The gateway rejects private-range IPs — reach the camera through DNS trickery, not a hardcoded address. |
 | `src/peta_langgraph/camera.py` + `commands.py` 🧪 | Transport-agnostic capability layer: the three `/param.cgi` response shapes, the HTTP-200-with-failure-body quirk, two-phase write plans (validate → apply → read-back verify). | Tested contract knowledge outlives transport choices — the stdio design was deleted, this stayed. |
 | `src/peta_langgraph/config.py` ⚙️ | Bootstrap settings only: gateway URL + API token + LLM backend. **No camera fields exist — that's the point.** | Authority to *request* an operation is separated from the authority to *execute* it. |
-| `tests/` ✅ | 21 offline tests against a mock camera (conftest seam). | The CGI contract is proven with no network in sight. |
+| `agent.py` + `cli.py` + `gateway_write.py` 🤖 | The LangGraph agent: only the gateway's *read* tool binds to the LLM; write plans are gated by `interrupt()`, then applied through the gateway's private *set* tool behind a pre-write field-coverage gate. Success is judged by the camera's own `response="200"` body line, never HTTP status. | The write tool stays invisible to the LLM: the model proposes, a human approves, the executor writes, a read-back verifies. |
+| `tests/` ✅ | 46 offline tests — mock camera + fake gateway tools (conftest seam). | The read *and* write contracts are proven with no network in sight. |
 
 ---
 
@@ -294,7 +295,7 @@ uv sync
 
 rag-for-invoices process-inbox                                 # extract inbox/ → outbox/<date>/
 rag-for-invoices chat "What did Nordwind charge in March?"     # ask the store
-uv run pytest                                                  # 170 tests, fully offline
+uv run pytest                                                  # 680 tests, fully offline
 ```
 
 Exit codes: `0` done · `1` failure (the report is still printed — nothing
@@ -304,16 +305,15 @@ hidden) · `2` usage error — cron- and systemd-friendly.
 
 Needs a running **Peta gateway** on `:3002` and a `peta_langgraph/.env` — see
 the folder's `.env.example`; the falsifiable hygiene grep for the whole folder
-lives in its README. Its chat-model target is `qwen4:latest`, though nothing
-consumes the LLM until the Phase-5 agent lands.
+lives in its README. Its chat-model target is `qwen4:latest`.
 
 ```sh
 cd peta_langgraph
 uv sync
 
-peta-langgraph                              # bootstrap smoke print: gateway URL, LLM backend, masked token
-uv run pytest                                 # 21 tests, fully offline
-uv run python register_camera_server.py        # register the camera in Peta (needs peta_owner_token in .env)
+uv run python register_camera_server.py        # once: register the camera in Peta (needs peta_owner_token in .env)
+peta-langgraph                              # chat with the camera: ask questions, approve write plans, read back
+uv run pytest                                 # 46 tests, fully offline
 ```
 
 **Notes:**
