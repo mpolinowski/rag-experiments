@@ -19,7 +19,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 MODEL_TIMEOUT = Timeout(connect=10, read=600, write=30, pool=10)
 
 model = ChatOllama(
-  model=os.getenv("OLLAMA_MODEL", "qwen3.8:latest"),
+  model=os.getenv("OLLAMA_MODEL", "qwen4:latest"),
   base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
   temperature=0.6,
   client_kwargs={"timeout": MODEL_TIMEOUT},

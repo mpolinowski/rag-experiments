@@ -137,7 +137,7 @@ question becomes an inspectable trace.
 
 | 📁 Module | What's inside | 🎯 Takeaway |
 | :-- | :-- | :-- |
-| `config.py` ⚙️ | Loads the folder's `.env` (`OLLAMA_MODEL`, `OLLAMA_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`) via `python-dotenv`, then builds the shared `ChatOllama` model (qwen3.8 via Ollama), the LangFuse client and the `CallbackHandler`. | Secrets live in one `.env`; the rest of the package just imports ready-made objects. |
+| `config.py` ⚙️ | Loads the folder's `.env` (`OLLAMA_MODEL`, `OLLAMA_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`) via `python-dotenv`, then builds the shared `ChatOllama` model (qwen4 via Ollama), the LangFuse client and the `CallbackHandler`. | Secrets live in one `.env`; the rest of the package just imports ready-made objects. |
 | `graph.py` 🕸️ | A `MessagesState` graph with a single `chatbot` node (`START → chatbot → END`). The system prompt is **not in the code** — it's fetched from LangFuse **Prompt Management** with a randomly picked label (`production` or `staging`), and `propagate_attributes(prompt=...)` tags the generation with the exact prompt version it used. | Prompts are config, not code: versioned, swappable and A/B-tested **at runtime**, no redeploy. |
 | `main.py` 💬 | An interactive REPL (type `exit`/`quit` to leave). A "LOGIN" prompt sets the `user_id`, one `session_id` is minted per run, and every turn is wrapped in `propagate_attributes` (trace name, tags, metadata) around `graph.invoke(..., config={"callbacks": [langfuse_handler], ...})`. Prints the answer plus token usage from `usage_metadata`; `langfuse.flush()` ships the telemetry on the way out. | `session_id` + `user_id` is what glues scattered model calls together into **one readable conversation** in LangFuse. |
 
@@ -192,7 +192,7 @@ plans — is the next phase: MISSION.md Phase 5.)
 Every folder is its own `uv` **package** (**Python 3.14**, a `uv.lock` in each).
 They all assume a **local Ollama** serving:
 
-* **`qwen3.8:latest`** — the chat model
+* **`qwen4:latest`** — the chat model
 * **`qwen3-embedding:0.6b`** — the embedding model (`rag_intro`)
 
 …on the OpenAI-compatible endpoint `http://localhost:11434/v1` — that's hardcoded
@@ -201,7 +201,7 @@ in each module, so to point anywhere else just edit those kwargs.
 ```sh
 # once, so Ollama is answering on :11434
 ollama serve              # if it isn't already running
-ollama pull qwen3.8:latest
+ollama pull qwen4:latest
 ollama pull qwen3-embedding:0.6b
 ```
 
@@ -255,7 +255,7 @@ other folders'); at minimum:
 LANGFUSE_PUBLIC_KEY=pk-lf-...
 LANGFUSE_SECRET_KEY=sk-lf-...
 LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or your self-hosted instance
-# OLLAMA_MODEL=qwen3.8:latest                  # optional override
+# OLLAMA_MODEL=qwen4:latest                  # optional override
 # OLLAMA_BASE_URL=http://localhost:11434       # optional override
 ```
 

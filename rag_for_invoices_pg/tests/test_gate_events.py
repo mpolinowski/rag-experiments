@@ -110,7 +110,7 @@ class TestStore:
             rail="pii",
             reason="customer PII in the extraction",
             text="Acme Corp, 42 Rue de Rivoli, Paris",
-            model="qwen3.8:latest",
+            model="qwen4:latest",
         )
         assert isinstance(row_id, int) and row_id >= 1
 
@@ -125,7 +125,7 @@ class TestStore:
         assert row["reason"] == "customer PII in the extraction"
         # the gated text is stored verbatim — the record the gate saw it
         assert row["text_excerpt"] == "Acme Corp, 42 Rue de Rivoli, Paris"
-        assert row["model"] == "qwen3.8:latest"
+        assert row["model"] == "qwen4:latest"
         assert row["created_at"]  # UTC iso, filled by the store
 
 
@@ -185,7 +185,7 @@ class TestRecord:
             text="the gated text",
             rail="code",
             reason="code in the answer",
-            model="qwen3.8:latest",
+            model="qwen4:latest",
         )
 
         # 1) event log JSONL
@@ -195,7 +195,7 @@ class TestRecord:
         assert evt["verdict"] == "blocked"
         assert evt["rail"] == "code"
         assert evt["reason"] == "code in the answer"
-        assert evt["model"] == "qwen3.8:latest"
+        assert evt["model"] == "qwen4:latest"
         assert evt["text"] == "the gated text"
 
         # 2) Langfuse — the exact event the module sends
@@ -204,7 +204,7 @@ class TestRecord:
                 "name": "gate_event",
                 "input": {"who": "sess-1", "gate": "output", "text": "the gated text"},
                 "output": {"verdict": "blocked", "rail": "code", "reason": "code in the answer",
-                           "model": "qwen3.8:latest"},
+                           "model": "qwen4:latest"},
             }
         ]
 
@@ -256,11 +256,11 @@ class TestRecord:
             gate="output",
             decision=guardrails.GateDecision("blocked", "pii", "PII in the answer"),
             text="the answer",
-            model="qwen3.8:latest",
+            model="qwen4:latest",
         )
         [evt] = self._gate_events(event_log)
         assert (evt["gate"], evt["verdict"]) == ("output", "blocked")
-        assert (evt["rail"], evt["reason"], evt["model"]) == ("pii", "PII in the answer", "qwen3.8:latest")
+        assert (evt["rail"], evt["reason"], evt["model"]) == ("pii", "PII in the answer", "qwen4:latest")
         [row] = storage.sqlite().query_gate_events()
         assert (row["gate"], row["verdict"], row["rail"]) == ("output", "blocked", "pii")
 

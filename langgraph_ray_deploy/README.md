@@ -13,7 +13,7 @@ The Ray Serve deployment serves two endpoints:
 ## Prerequisites
 
 - [uv](https://docs.astral.sh/uv/) for managing the Python environment
-- [Ollama](https://ollama.com) running (defaults to `http://localhost:11434`) with the chat model pulled, e.g. `ollama pull qwen3.8:latest`
+- [Ollama](https://ollama.com) running (defaults to `http://localhost:11434`) with the chat model pulled, e.g. `ollama pull qwen4:latest`
 - [Langfuse](https://langfuse.com) (self-hosted or cloud) with a text prompt named `langgraph-ray-serve-prompt` under the label `production` (see [Troubleshooting](#troubleshooting))
 
 ## Setup

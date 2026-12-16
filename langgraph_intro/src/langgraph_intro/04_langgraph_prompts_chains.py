@@ -5,7 +5,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 client = ChatOpenAI(
-    model="qwen3.8:latest",
+    model="qwen4:latest",
     temperature=0.6,
     top_p=0.95,
     base_url="http://localhost:11434/v1",
