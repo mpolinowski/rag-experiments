@@ -1,0 +1,276 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3800" height="2280" viewBox="0 0 3800 2280">
+  <defs>
+    <style>
+      text { font-family: "DejaVu Sans Mono", "JetBrains Mono", monospace; }
+      .h1 { fill: #e2e8f0; font-size: 30px; font-weight: bold; }
+      .h2 { fill: #94a3b8; font-size: 17px; }
+      .title { font-size: 27px; font-weight: bold; }
+      .sub { fill: #94a3b8; font-size: 15px; }
+      .body { fill: #cbd5e1; font-size: 16px; }
+      .dim { fill: #64748b; font-size: 15px; }
+      .boxt { fill: #e2e8f0; font-size: 15px; font-weight: bold; }
+      .boxb { fill: #94a3b8; font-size: 14px; }
+    </style>
+  </defs>
+
+  <rect width="3800" height="2280" fill="#0b1020"/>
+
+  <!-- header -->
+  <text x="40" y="62" class="h1">pipelock_peta_langgraph · architecture · the secrets boundary</text>
+  <text x="40" y="92" class="h2">LangGraph agent → Pipelock boundary → Peta vault gateway → rest-gateway → live INSTAR camera · Phases 5-7 complete · 2026-12-17 · every claim reproducible on demand</text>
+
+  <!-- ============ Panel A: Agent (teal) ============ -->
+  <g>
+    <rect x="40" y="120" width="1210" height="680" rx="14" fill="#101828" stroke="#2dd4bf" stroke-width="2"/>
+    <text x="64" y="164" class="title" fill="#2dd4bf">Agent · LangGraph · StateGraph</text>
+    <text x="64" y="190" class="sub">src/peta_langgraph · distribution pipelock-peta-langgraph · 59 offline tests</text>
+    <text x="64" y="228" class="body">agent_node (LLM) ⇄ tools_node → propose_change → approval (interrupt) → actor_node</text>
+    <text x="64" y="262" class="body">· CLI: uv run pipelock-peta-langgraph — one persistent event loop per session</text>
+    <text x="64" y="290" class="body">· LLM: Ollama qwen4:latest @ :11434 — binds the read tool + propose_change only;</text>
+    <text x="80" y="316" class="body">the gateway set tool is never bound to the model</text>
+    <text x="64" y="344" class="body">· MCP: MultiServerMCPClient · streamable HTTP → http://localhost:8889/mcp</text>
+    <text x="64" y="372" class="body">· headers: Proxy-Authorization (Pipelock consumes) + Authorization (→ Peta)</text>
+    <text x="64" y="400" class="body">· checkpointer: InMemorySaver · resume via Command(resume=…)</text>
+    <text x="64" y="428" class="body">· write path: propose_change validates the whole plan pre-pause; actor is the</text>
+    <text x="80" y="454" class="body">only seam that may write (read never gated)</text>
+    <!-- boxes 2x2 -->
+    <g>
+      <rect x="64" y="500" width="560" height="130" rx="10" fill="#0b1220" stroke="#2dd4bf" stroke-opacity="0.45"/>
+      <text x="84" y="532" class="boxt">config.py</text>
+      <text x="84" y="558" class="boxb">settings · frozen dataclass · dotenv</text>
+      <text x="84" y="580" class="boxb">no camera-credential fields · routing</text>
+      <text x="84" y="602" class="boxb">contract: mediated vs direct gateway</text>
+    </g>
+    <g>
+      <rect x="654" y="500" width="560" height="130" rx="10" fill="#0b1220" stroke="#2dd4bf" stroke-opacity="0.45"/>
+      <text x="674" y="532" class="boxt">camera.py</text>
+      <text x="674" y="558" class="boxb">validate() · execute_plan() — the</text>
+      <text x="674" y="580" class="boxb">direct-HTTP fallback seam (unused</text>
+      <text x="674" y="602" class="boxb">when the gateway set tool exists)</text>
+    </g>
+    <g>
+      <rect x="64" y="650" width="560" height="130" rx="10" fill="#0b1220" stroke="#2dd4bf" stroke-opacity="0.45"/>
+      <text x="84" y="682" class="boxt">commands.py</text>
+      <text x="84" y="708" class="boxb">20 declared specs · mdattr surface ·</text>
+      <text x="84" y="730" class="boxb">per-field query params · FRAME_WIDTH</text>
+      <text x="84" y="752" class="boxb">= 1 validation quirk documented</text>
+    </g>
+    <g>
+      <rect x="654" y="650" width="560" height="130" rx="10" fill="#0b1220" stroke="#2dd4bf" stroke-opacity="0.45"/>
+      <text x="674" y="682" class="boxt">gateway_write.py</text>
+      <text x="674" y="708" class="boxb">executor seam · schema coverage gate</text>
+      <text x="674" y="730" class="boxb">· write + read-back verify · body-code</text>
+      <text x="674" y="752" class="boxb">success (response="200"), never HTTP</text>
+    </g>
+  </g>
+
+  <!-- ============ Panel B: Pipelock (blue) ============ -->
+  <g>
+    <rect x="1290" y="120" width="1210" height="680" rx="14" fill="#101828" stroke="#60a5fa" stroke-width="2"/>
+    <text x="1314" y="164" class="title" fill="#60a5fa">Pipelock · security boundary</text>
+    <text x="1314" y="190" class="sub">docker-compose.yml · ghcr.io/pipelab-org/pipelock:3.8.0</text>
+    <text x="1314" y="228" class="body">· :8889 MCP listener (host publishes 127.0.0.1 only)</text>
+    <text x="1330" y="254" class="body">→ upstream host.docker.internal:3002/mcp</text>
+    <text x="1314" y="282" class="body">· mode: balanced · 66 DLP patterns · tool policy</text>
+    <text x="1330" y="308" class="body">core-credential floor hard-blocks in ANY mode</text>
+    <text x="1314" y="336" class="body">· listener auth: 64-hex token · chmod 600 · gitignored</text>
+    <text x="1330" y="362" class="body">mounted :ro · absent → direct-gateway fallback (tested)</text>
+    <text x="1314" y="390" class="body">· live block: synthetic AWS key in a tool-call arg →</text>
+    <text x="1330" y="416" class="body">-32001 dlp_match (MITRE T1048) — gateway never saw it</text>
+    <text x="1314" y="444" class="body">· :8888 egress proxy ships but is NOT published —</text>
+    <text x="1330" y="470" class="body">nothing routes through it; open relay buys nothing (F1)</text>
+    <text x="1314" y="498" class="body">· SSE limitation: listener buffers the server→client</text>
+    <text x="1330" y="524" class="body">stream; two teardown parse errors, no functional loss</text>
+    <g>
+      <rect x="1314" y="560" width="545" height="130" rx="10" fill="#0b1220" stroke="#60a5fa" stroke-opacity="0.45"/>
+      <text x="1334" y="592" class="boxt">audit</text>
+      <text x="1334" y="618" class="boxb">every MCP method, scanner verdict</text>
+      <text x="1334" y="640" class="boxb">and block is a structured log line</text>
+      <text x="1334" y="662" class="boxb">(docker compose logs pipelock)</text>
+    </g>
+    <g>
+      <rect x="1889" y="560" width="545" height="130" rx="10" fill="#0b1220" stroke="#60a5fa" stroke-opacity="0.45"/>
+      <text x="1909" y="592" class="boxt">deliberately off</text>
+      <text x="1909" y="618" class="boxb">TLS interception (egress is plain</text>
+      <text x="1909" y="640" class="boxb">HTTP to localhost) · containment /</text>
+      <text x="1909" y="662" class="boxb">airlock (single-user PoC)</text>
+    </g>
+    <text x="1314" y="742" class="dim">boundary = one container, one wired interface · restart policy: unless-stopped</text>
+  </g>
+
+  <!-- ============ Panel C: Peta Core (yellow) ============ -->
+  <g>
+    <rect x="2540" y="120" width="1220" height="680" rx="14" fill="#101828" stroke="#eab308" stroke-width="2"/>
+    <text x="2564" y="164" class="title" fill="#eab308">Peta Core · :3002</text>
+    <text x="2564" y="190" class="sub">docker · Postgres vault</text>
+    <text x="2564" y="228" class="body">· MCP gateway /mcp · Bearer auth · role 3 (API token)</text>
+    <text x="2564" y="256" class="body">· encrypted vault · Postgres · PBKDF2-SHA256 100k →</text>
+    <text x="2580" y="282" class="body">AES-256-GCM · key = owner token</text>
+    <text x="2564" y="310" class="body">· Admin API POST /admin: 2010 create · 2011 enable ·</text>
+    <text x="2580" y="336" class="body">2012 update · 2013 delete · 1002 permissions</text>
+    <text x="2564" y="364" class="body">· policy: CapabilitiesService — silently drops bare</text>
+    <text x="2580" y="390" class="body">permission writes unless a capability is enabled</text>
+    <text x="2564" y="418" class="body">· lazy-spawn: rest-gateway container starts on first</text>
+    <text x="2580" y="444" class="body">request; DB edits need a container kill to apply</text>
+    <text x="2564" y="472" class="body">· auth_policy · audit boundary</text>
+    <g>
+      <rect x="2564" y="510" width="565" height="130" rx="10" fill="#0b1220" stroke="#eab308" stroke-opacity="0.45"/>
+      <text x="2584" y="542" class="boxt">server row (canonical)</text>
+      <text x="2584" y="568" class="boxb">5fb4c4da… · category 3 RestApi · created</text>
+      <text x="2584" y="590" class="boxb">via Admin API · UI duplicate deleted</text>
+      <text x="2584" y="612" class="boxb"></text>
+    </g>
+    <g>
+      <rect x="3159" y="510" width="565" height="130" rx="10" fill="#0b1220" stroke="#eab308" stroke-opacity="0.45"/>
+      <text x="3179" y="542" class="boxt">tokens</text>
+      <text x="3179" y="568" class="boxb">role 1 = owner (console only)</text>
+      <text x="3179" y="590" class="boxb">role 3 = API token (the agent's)</text>
+      <text x="3179" y="612" class="boxb">rotate → 401 → full surface back (§8)</text>
+    </g>
+    <text x="2564" y="700" class="dim">the credential holder: answers WHO holds the camera secret —</text>
+    <text x="2564" y="726" class="dim">Pipelock answers WHAT crosses the wire</text>
+  </g>
+
+  <!-- ============ Panel D: Console (purple) ============ -->
+  <g>
+    <rect x="40" y="830" width="1210" height="680" rx="14" fill="#101828" stroke="#a78bfa" stroke-width="2"/>
+    <text x="64" y="874" class="title" fill="#a78bfa">Console · :3100 · owner-only</text>
+    <text x="64" y="900" class="sub">assets/Peta_Langgraph_Secrets_Vault_01-08 (+07a/07b)</text>
+    <text x="64" y="938" class="body">· owner token = role 1; external API answers</text>
+    <text x="80" y="964" class="body">E2003 for role-3 tokens</text>
+    <text x="64" y="992" class="body">· camera credentials are typed HERE → encrypted</text>
+    <text x="80" y="1018" class="body">vault — the only place they ever exist</text>
+    <text x="64" y="1046" class="body">· Tool Configuration: registered servers ·</text>
+    <text x="80" y="1072" class="body">enable/disable · permissions</text>
+    <text x="64" y="1100" class="body">· "Add Tool" dialog (REST API tab) ingests</text>
+    <text x="80" y="1126" class="body">peta/instar-camera-restapi.yaml</text>
+    <text x="64" y="1154" class="body">· screenshots wired into README in order 01→08</text>
+    <g>
+      <rect x="64" y="1200" width="560" height="130" rx="10" fill="#0b1220" stroke="#a78bfa" stroke-opacity="0.45"/>
+      <text x="84" y="1232" class="boxt">owner input</text>
+      <text x="84" y="1258" class="boxb">the source of every secret ·</text>
+      <text x="84" y="1280" class="boxb">never committed · never</text>
+      <text x="84" y="1302" class="boxb">visible to the agent</text>
+    </g>
+    <g>
+      <rect x="654" y="1200" width="560" height="130" rx="10" fill="#0b1220" stroke="#a78bfa" stroke-opacity="0.45"/>
+      <text x="674" y="1232" class="boxt">E2003</text>
+      <text x="674" y="1258" class="boxb">permission denied for non-owner</text>
+      <text x="674" y="1280" class="boxb">tokens — console-only surface,</text>
+      <text x="674" y="1302" class="boxb">enforced by Peta itself</text>
+    </g>
+  </g>
+
+  <!-- ============ Panel E: Tool surface (green) ============ -->
+  <g>
+    <rect x="1290" y="830" width="1210" height="680" rx="14" fill="#101828" stroke="#34d399" stroke-width="2"/>
+    <text x="1314" y="874" class="title" fill="#34d399">Tool surface · RestApi instar-camera</text>
+    <text x="1314" y="900" class="sub">register_camera_server.py · peta/instar-camera-restapi.yaml</text>
+    <text x="1314" y="938" class="body">· registered via Admin API actions 2010 / 2012 / 1002</text>
+    <text x="1314" y="966" class="body">· baseURL https://instar-camera.lan — synthetic hostname,</text>
+    <text x="1330" y="992" class="body">--add-host pins it (gateway blocks private IPs)</text>
+    <text x="1314" y="1020" class="body">· tools: instar-cInstar_get_-_1 / instar-cInstar_set_-_1</text>
+    <text x="1330" y="1046" class="body">numeric suffix is VOLATILE — registry-assigned,</text>
+    <text x="1330" y="1072" class="body">resets across core restarts; CLI matches by PREFIX</text>
+    <text x="1314" y="1100" class="body">· per-field declared query params — the 208×204×200</text>
+    <text x="1330" y="1126" class="body">fix; deployed set tool = mdattr surface only (§3, §9)</text>
+    <text x="1314" y="1154" class="body">· rest-gateway: ghcr.io/dunialabs/mcp-servers/rest-gateway</text>
+    <text x="1330" y="1180" class="body">GATEWAY_CONFIG via bare -e argv passthrough ·</text>
+    <text x="1330" y="1206" class="body">NODE_TLS_REJECT_UNAUTHORIZED=0 (self-signed device)</text>
+    <g>
+      <rect x="1314" y="1250" width="370" height="130" rx="10" fill="#0b1220" stroke="#34d399" stroke-opacity="0.45"/>
+      <text x="1334" y="1282" class="boxt">getmdattr</text>
+      <text x="1334" y="1308" class="boxb">read · areas 1-8 ·</text>
+      <text x="1334" y="1330" class="boxb">flat keys · LLM-bound</text>
+      <text x="1334" y="1352" class="boxb">(read-only)</text>
+    </g>
+    <g>
+      <rect x="1714" y="1250" width="370" height="130" rx="10" fill="#0b1220" stroke="#34d399" stroke-opacity="0.45"/>
+      <text x="1734" y="1282" class="boxt">setmdattr</text>
+      <text x="1734" y="1308" class="boxb">write · rect &amp; poly ·</text>
+      <text x="1734" y="1330" class="boxb">1 box / plan · actor-only,</text>
+      <text x="1734" y="1352" class="boxb">never LLM-bound</text>
+    </g>
+    <g>
+      <rect x="2114" y="1250" width="350" height="130" rx="10" fill="#0b1220" stroke="#34d399" stroke-opacity="0.45"/>
+      <text x="2134" y="1282" class="boxt">body codes</text>
+      <text x="2134" y="1308" class="boxb">200 ok · 204 unknown</text>
+      <text x="2134" y="1330" class="boxb">· 208 missing · 202</text>
+      <text x="2134" y="1352" class="boxb">invalid-value</text>
+    </g>
+  </g>
+
+  <!-- ============ Panel F: Device (red) ============ -->
+  <g>
+    <rect x="2540" y="830" width="1220" height="680" rx="14" fill="#101828" stroke="#f87171" stroke-width="2"/>
+    <text x="2564" y="874" class="title" fill="#f87171">Device · INSTAR camera</text>
+    <text x="2564" y="900" class="sub">/param.cgi · HTTP Basic · credentials injected at spawn, never on disk</text>
+    <text x="2564" y="938" class="body">· body codes ≠ HTTP status: response="200"</text>
+    <text x="2580" y="964" class="body">= success · empty 200 = auth fail · *301* syntax</text>
+    <text x="2564" y="992" class="body">· caller-bug codes 201/204/208/212/S01 — retry</text>
+    <text x="2580" y="1018" class="body">reproduces forever</text>
+    <text x="2564" y="1046" class="body">· verified: setmdattr area=1 s=73/72 → read-back →</text>
+    <text x="2580" y="1072" class="body">restore; 72↔73↔72 twice through the gateway (§9)</text>
+    <text x="2564" y="1100" class="body">· motion areas 1-8 · pixel coordinates despite</text>
+    <text x="2580" y="1126" class="body">validated FRAME_WIDTH=1 (commands.py)</text>
+    <text x="2564" y="1154" class="body">· camera IP + device password exist NOWHERE on disk</text>
+    <g>
+      <rect x="2564" y="1200" width="565" height="130" rx="10" fill="#0b1220" stroke="#f87171" stroke-opacity="0.45"/>
+      <text x="2584" y="1232" class="boxt">read path</text>
+      <text x="2584" y="1258" class="boxb">getmdattr → instar-cInstar_get_-_1</text>
+      <text x="2584" y="1280" class="boxb">LLM may call it (read-only)</text>
+    </g>
+    <g>
+      <rect x="3159" y="1200" width="565" height="130" rx="10" fill="#0b1220" stroke="#f87171" stroke-opacity="0.45"/>
+      <text x="3179" y="1232" class="boxt">write path</text>
+      <text x="3179" y="1258" class="boxb">setmdattr → instar-cInstar_set_-_1</text>
+      <text x="3179" y="1280" class="boxb">gated by approval interrupt + coverage gate</text>
+    </g>
+  </g>
+
+  <!-- ============ Panel G: Secret flow (lime, full width) ============ -->
+  <g>
+    <rect x="40" y="1540" width="3720" height="560" rx="14" fill="#101828" stroke="#a3e635" stroke-width="2"/>
+    <text x="64" y="1584" class="title" fill="#a3e635">Secret flow · the contract</text>
+    <text x="64" y="1610" class="sub">falsifiable — a single grep disproves the whole thesis</text>
+    <text x="64" y="1650" class="body">console input (owner) → encrypted vault — never in the repo · vault → rest-gateway container env at spawn — the only in-process secret</text>
+    <text x="64" y="1682" class="body">agent ↔ Peta: one Peta access token + the listener token — zero camera credentials at any point in the agent process</text>
+    <text x="64" y="1714" class="body">camera IP + device password exist nowhere on disk · rotate the agent token mid-session → every gateway call 401s → full surface restored (§8)</text>
+    <text x="64" y="1746" class="body">grep -riE "192\.168\.2\.2[0-9]{2}|INSTAR_DEVICE" src/ .env pipelock/ → empty (re-run after every change, §1, §10)</text>
+    <g>
+      <rect x="64" y="1800" width="1160" height="130" rx="10" fill="#0b1220" stroke="#a3e635" stroke-opacity="0.45"/>
+      <text x="84" y="1832" class="boxt">agent holds</text>
+      <text x="84" y="1858" class="boxb">1 Peta token + 1 listener token · zero camera</text>
+      <text x="84" y="1880" class="boxb">material · prints masked token at startup</text>
+      <text x="84" y="1902" class="boxb">as proof (.env resolves, nothing else does)</text>
+    </g>
+    <g>
+      <rect x="1264" y="1800" width="1160" height="130" rx="10" fill="#0b1220" stroke="#a3e635" stroke-opacity="0.45"/>
+      <text x="1284" y="1832" class="boxt">vault holds</text>
+      <text x="1284" y="1858" class="boxb">camera credentials · owner key · PBKDF2 →</text>
+      <text x="1284" y="1880" class="boxb">AES-256-GCM at rest · decrypted only into the</text>
+      <text x="1284" y="1902" class="boxb">spawned rest-gateway container</text>
+    </g>
+    <g>
+      <rect x="2464" y="1800" width="1260" height="130" rx="10" fill="#0b1220" stroke="#a3e635" stroke-opacity="0.45"/>
+      <text x="2484" y="1832" class="boxt">what crosses the wire</text>
+      <text x="2484" y="1858" class="boxb">every MCP frame, scanned in both directions</text>
+      <text x="2484" y="1880" class="boxb">by Pipelock (DLP · policy · audit) — the second</text>
+      <text x="2484" y="1902" class="boxb">boundary on top of Peta's credential boundary</text>
+    </g>
+  </g>
+
+  <!-- legend -->
+  <g>
+    <rect x="40" y="2130" width="3720" height="110" rx="14" fill="#0d1424" stroke="#1e293b"/>
+    <circle cx="90" cy="2185" r="12" fill="#2dd4bf"/><text x="115" y="2192" class="h2">Agent · LangGraph</text>
+    <circle cx="430" cy="2185" r="12" fill="#60a5fa"/><text x="455" y="2192" class="h2">Pipelock boundary</text>
+    <circle cx="800" cy="2185" r="12" fill="#eab308"/><text x="825" y="2192" class="h2">Peta Core</text>
+    <circle cx="1060" cy="2185" r="12" fill="#a78bfa"/><text x="1085" y="2192" class="h2">Console (owner)</text>
+    <circle cx="1420" cy="2185" r="12" fill="#34d399"/><text x="1445" y="2192" class="h2">RestApi surface</text>
+    <circle cx="1780" cy="2185" r="12" fill="#f87171"/><text x="1805" y="2192" class="h2">Device</text>
+    <circle cx="2000" cy="2185" r="12" fill="#a3e635"/><text x="2025" y="2192" class="h2">Secret-flow contract</text>
+    <text x="2420" y="2178" class="dim">secrets never touch the agent</text>
+    <text x="2420" y="2204" class="dim">Phases 5-7 complete · 2026-12-17 · tool suffixes volatile (prefix-match)</text>
+  </g>
+</svg>
