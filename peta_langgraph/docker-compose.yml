@@ -1,0 +1,151 @@
+# The Peta stack, locally — the same services the Peta Core checkout's
+# deploy script starts (SETUP/peta-deployment/docker-compose.yml, driven by
+# deploy-peta-local.sh): two Postgres instances, the Core gateway (MCP,
+# :3002) and the Console (UI + token management, :3100).
+#
+# Usage:
+#   1. cp .env.example .env and fill in the "Peta stack" section
+#      (generate every secret with `openssl rand -hex 24`)
+#   2. mkdir -p skills cloudflared   (bind-mount targets, empty locally)
+#   3. docker compose up -d
+#
+# If another Peta deployment is already running, stop it first: the container
+# names and ports 3002/3100/5434/5435 would collide.
+
+services:
+  postgres-core:
+    image: postgres:16
+    container_name: peta-core-postgres-db
+    restart: always
+    environment:
+      POSTGRES_USER: ${CORE_DB_USER}
+      POSTGRES_PASSWORD: ${CORE_DB_PASSWORD}
+      POSTGRES_DB: ${CORE_DB_NAME}
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U peta -d peta_core_postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - '${CORE_DB_PORT}:5432'
+    volumes:
+      - postgres_peta_core:/var/lib/postgresql/data
+    networks:
+      - peta-network
+
+  peta-core:
+    image: petaio/peta-core:latest
+    container_name: peta-core
+    user: root  # TODO: find a better way to handle the user/permissions
+    ports:
+      - '${BACKEND_PORT}:${BACKEND_PORT}'
+    environment:
+      # Note: The container itself will run on $BACKEND_PORT, so we need to set this
+      # to $BACKEND_PORT instead of 3002 (the default).
+      BACKEND_PORT: ${BACKEND_PORT}
+      DATABASE_URL: ${CORE_DATABASE_URL}
+      NODE_ENV: ${NODE_ENV}
+      # Auth: Use an environment variable secret instead of a file for local deployment
+      JWT_SECRET: ${CORE_JWT_SECRET}
+      LOG_LEVEL: ${LOG_LEVEL}
+      LOG_PRETTY: ${LOG_PRETTY}
+      CLOUDFLARED_CONTAINER_NAME: ${CLOUDFLARED_CONTAINER_NAME}
+      LAZY_START_ENABLED: ${LAZY_START_ENABLED}
+      PETA_AUTH_AUTOSTART: ${PETA_AUTH_AUTOSTART}
+      # Result cache configuration
+      RESULT_CACHE_ENABLED: ${RESULT_CACHE_ENABLED}
+      RESULT_CACHE_BACKEND: ${RESULT_CACHE_BACKEND}
+      RESULT_CACHE_STRICT_STARTUP: ${RESULT_CACHE_STRICT_STARTUP}
+      RESULT_CACHE_DEFAULT_TTL_SECONDS: ${RESULT_CACHE_DEFAULT_TTL_SECONDS}
+      RESULT_CACHE_DEFAULT_ADMISSION_POLICY: ${RESULT_CACHE_DEFAULT_ADMISSION_POLICY}
+      RESULT_CACHE_DEFAULT_ADMISSION_WINDOW_SECONDS: ${RESULT_CACHE_DEFAULT_ADMISSION_WINDOW_SECONDS}
+      RESULT_CACHE_MAX_ENTRY_BYTES: ${RESULT_CACHE_MAX_ENTRY_BYTES}
+      RESULT_CACHE_KEY_PREFIX: ${RESULT_CACHE_KEY_PREFIX}
+      RESULT_CACHE_COMPRESS: ${RESULT_CACHE_COMPRESS}
+      RESULT_CACHE_COMPRESSION_MIN_BYTES: ${RESULT_CACHE_COMPRESSION_MIN_BYTES}
+      RESULT_CACHE_DB_SWEEP_INTERVAL_SECONDS: ${RESULT_CACHE_DB_SWEEP_INTERVAL_SECONDS}
+      RESULT_CACHE_DB_SWEEP_BATCH_SIZE: ${RESULT_CACHE_DB_SWEEP_BATCH_SIZE}
+      RESULT_CACHE_MEMORY_MAX_ENTRIES: ${RESULT_CACHE_MEMORY_MAX_ENTRIES}
+      # Only needed when using Redis backend
+      REDIS_URL: ${REDIS_URL}
+    volumes:
+      # Mount docker socket for container management
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Cloudflared tunnel binary (service removed for local deployment)
+      - ./cloudflared:/app/cloudflared
+      # Skills directory
+      - ./skills:/app/skills
+    depends_on:
+      postgres-core:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'curl -f http://localhost:${BACKEND_PORT}/health || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - peta-network
+
+  postgres-console:
+    image: postgres:16
+    container_name: peta-console-postgres-db
+    restart: always
+    environment:
+      POSTGRES_USER: ${CONSOLE_DB_USER}
+      POSTGRES_PASSWORD: ${CONSOLE_DB_PASSWORD}
+      POSTGRES_DB: ${CONSOLE_DB_NAME}
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U peta -d peta_console_postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - '${CONSOLE_DB_PORT}:5432'
+    volumes:
+      - postgres_peta_console:/var/lib/postgresql/data
+    networks:
+      - peta-network
+
+  peta-console:
+    image: petaio/peta-console:latest
+    container_name: peta-console
+    restart: always
+    ports:
+      - '${CONSOLE_PORT}:3000'
+    environment:
+      DATABASE_URL: ${CONSOLE_DATABASE_URL}
+      NODE_ENV: ${NODE_ENV}
+      JWT_SECRET: ${CONSOLE_JWT_SECRET}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      NEXTAUTH_URL: ${NEXTAUTH_URL}
+      MCP_GATEWAY_URL: ${MCP_GATEWAY_URL}
+      # Log synchronization from Peta Core
+      LOG_SYNC_ENABLED: ${LOG_SYNC_ENABLED}
+      LOG_SYNC_INTERVAL_MINUTES: ${LOG_SYNC_INTERVAL_MINUTES}
+      MAX_LOGS_PER_REQUEST: ${MAX_LOGS_PER_REQUEST}
+      LOG_BATCH_SIZE: ${LOG_BATCH_SIZE}
+      LOG_SYNC_TIMEOUT: ${LOG_SYNC_TIMEOUT}
+      LOG_SYNC_RETRY_ATTEMPTS: ${LOG_SYNC_RETRY_ATTEMPTS}
+    depends_on:
+      postgres-console:
+        condition: service_healthy
+      peta-core:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'node -e "fetch(''http://localhost:3000'').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - peta-network
+
+volumes:
+  postgres_peta_core:
+  postgres_peta_console:
+
+networks:
+  peta-network:
+    name: peta-network
+    driver: bridge
