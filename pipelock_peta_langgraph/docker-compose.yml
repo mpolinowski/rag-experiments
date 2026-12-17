@@ -1,15 +1,22 @@
 # Pipelock security boundary for the Peta LangGraph agent.
 #
-# Two interfaces, one container (per Pipelock_Installation.md):
-#   :8888  HTTP/HTTPS egress proxy  — scan any outbound HTTP the agent makes
-#   :8889  MCP listener             — scan every MCP frame between the agent
-#                                     and the Peta gateway (the agent's only
-#                                     tool traffic)
+# One container, one interface wired (per Pipelock_Installation.md):
+#   :8889  MCP listener — scan every MCP frame between the agent and the
+#          Peta gateway (the agent's only tool traffic)
 #
 # The agent connects to http://localhost:8889/mcp instead of directly to the
 # gateway; Pipelock forwards to the Peta gateway on the host (host-gateway).
-# Both ports are published on loopback only — they are internal boundaries,
-# not services to expose.
+# The listener is published on loopback only — it is an internal boundary,
+# not a service to expose.
+#
+# The image also ships an HTTP/HTTPS egress proxy (config listen :8888). It
+# is deliberately NOT published here: nothing in this wiring routes egress
+# HTTP through it (the agent's only remote calls are the gateway via the MCP
+# listener and Ollama direct on localhost), and a published proxy would be
+# an open relay for any local process. Enabling it for real means narrowing
+# pipelock.yaml's api_allowlist first — the generic-agent preset carries no
+# localhost/gateway entries and would break the agent's own calls.
+# See REPORT F1 and README "Pipelock security boundary".
 #
 # Start:   docker compose up -d
 # Stop:    docker compose down
@@ -27,8 +34,8 @@ services:
       - run
       - --config
       - /config/pipelock.yaml
-      - --listen
-      - 0.0.0.0:8888
+      # no --listen: the egress proxy keeps the config's in-container
+      # loopback bind and stays unreachable from the host (not published)
       - --mcp-listen
       - 0.0.0.0:8889
       - --mcp-upstream
@@ -39,7 +46,6 @@ services:
       - ./pipelock/pipelock.yaml:/config/pipelock.yaml:ro
       - ./pipelock/mcp-listener.token:/run/pipelock/mcp-listener.token:ro
     ports:
-      - "127.0.0.1:8888:8888"
       - "127.0.0.1:8889:8889"
     healthcheck:
       test: ["CMD", "/pipelock", "healthcheck"]

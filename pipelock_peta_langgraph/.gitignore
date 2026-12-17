@@ -1,5 +1,12 @@
 REPORT_REPLY.md
 REPORT.md
-
+sales-pitch.md
 # Pipelock MCP listener credential — generated per deployment, never tracked
 pipelock/mcp-listener.token
+
+# Mirrored from the repo root so this folder stays safe when extracted
+# standalone (a bare `git add -A` must never pick up live credentials):
+.env
+.venv/
+__pycache__/
+.pytest_cache/

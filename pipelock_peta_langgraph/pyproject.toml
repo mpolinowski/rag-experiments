@@ -1,7 +1,9 @@
 [project]
-name = "peta-langgraph"
+# Distinct from the sibling peta_langgraph distribution: two projects in one
+# outer repo must not collide on name or console script (REPORT F2).
+name = "pipelock-peta-langgraph"
 version = "0.1.0"
-description = "LangGraph PoC agent consuming INSTAR camera tools through the Peta secrets-vault gateway"
+description = "LangGraph PoC agent consuming INSTAR camera tools through the Peta secrets-vault gateway behind a Pipelock security boundary"
 readme = "README.md"
 authors = [
     { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
@@ -21,8 +23,14 @@ dev = [
 ]
 
 [project.scripts]
-peta-langgraph = "peta_langgraph.cli:main"
+pipelock-peta-langgraph = "peta_langgraph.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.12,<0.14.0"]
 build-backend = "uv_build"
+
+# The distribution is named for the PoC boundary, but the import package
+# stays `peta_langgraph` (it is a fork of the sibling project — renaming the
+# package would churn every import for no benefit).
+[tool.uv.build-backend]
+module-name = "peta_langgraph"
