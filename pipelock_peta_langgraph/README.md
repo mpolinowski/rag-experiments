@@ -1,23 +1,23 @@
-# A lean PoC for Peta
+# Pipelock in front of a live-infra agent
 
-A lean proof that an agent can work live infrastructure **while holding zero
-camera credentials on disk** — and it is proven end-to-end: Peta registration
-script, tested camera capability layer, LangGraph agent with `interrupt()`-gated
-write plans, and a gateway write executor. Approved writes reach the real camera
-through Peta's MCP gateway over MCP; the agent process holds exactly one secret,
-a Peta access token. See MISSION.md for the phase history and EVIDENCE.md for
-the durable proof log.
+This repo is a **Pipelock deployment**: the agent firewall wrapped around a
+working LangGraph agent that controls a real INSTAR camera through Peta's MCP
+gateway. The camera agent is the testbed, not the product — it exists to give
+Pipelock genuine traffic to mediate: real tool calls against real hardware,
+block verdicts reproducible on demand, nothing simulated.
 
-The agent's entire secret surface is one Peta access token. The camera password
-lives only inside Peta's encrypted vault and is injected into the spawned
-rest-gateway container at launch. The falsifiable check for the whole repo:
+What follows: the wiring, the shipped security posture, an honest assessment of
+what the boundary buys and costs — including the parts of the product this PoC
+leaves switched off — and how to run it.
+
+The repo's falsification check still holds — run it yourself:
 
     grep -riE "192\.168\.2\.2[0-9]{2}|INSTAR_DEVICE" src/ .env
     # must return nothing — and the agent still talks to the camera
     # (the literal address is deliberately never written into tracked files)
 
 
-![A lean PoC for Peta - Architecture Chart](./assets/peta_langgraph_architecture.png)
+![Pipelock in front of a live-infra agent — Architecture Chart](./assets/pipelock_peta_langgraph_architecture.png)
 
 ## Motivation
 
@@ -35,8 +35,8 @@ agent could smuggle out anything it could see, and nothing would log the
 attempt. Pipelock adds the second, orthogonal boundary — every MCP request and
 response passes its listener before reaching Peta, and the core-credential
 floor hard-blocks exfiltration even in balanced/warn mode. That block is
-proven live in EVIDENCE.md §10 with a synthetic AWS key: rejected at the
-listener, gateway never saw it.
+proven live with a synthetic AWS key: rejected at the listener, gateway never
+saw it.
 
 What is integrated: a `docker-compose.yml` service runs
 `ghcr.io/pipelab-org/pipelock:3.8.0` in front of the gateway (listener
@@ -80,6 +80,72 @@ integration too.
 | `pipelock/` + `docker-compose.yml` | Pipelock sits in front of the gateway: every MCP request from the agent is DLP-scanned and audited before it reaches Peta (`mode: balanced`, credential floor hard-blocks). See [Pipelock security boundary](#pipelock-security-boundary) |
 | `tests/` | Offline test suite (mock camera), the behavioural spec for the CGI contract |
 
+## Assessment: what Pipelock buys, and what it costs
+
+The sales pitch minus the marketing. Everything below reflects the posture
+this repo actually ships: `pipelock/pipelock.yaml` (generic-agent preset,
+`mode: balanced`) in front of the gateway, wired through `config.py`.
+
+### What it buys
+
+- **A proven exfiltration hard-stop.** During integration, a synthetic AWS key
+  injected into a tool argument was rejected at the listener (`-32001`,
+  `dlp_match`, MITRE T1048) — the gateway never saw the request. 66 DLP
+  patterns plus content-entropy detection on the input path.
+- **A floor that ignores config edits.** The core-credential floor (AWS keys,
+  GitHub tokens, private keys) hard-blocks *regardless of mode*. Downgrading
+  the preset cannot open that door.
+- **Scanning in both directions.** Tool descriptions, call arguments,
+  responses, request bodies — the full wire, not just the outbound half.
+- **Behavioral defense, not just patterns.** Per-session threat scoring with
+  graduated escalation (`adaptive_enforcement`: warn→block once a session is
+  elevated, block-all at critical), a 300-second tool-chain window for
+  multi-step exfiltration, and seed-phrase detection (12+ words,
+  checksum-verified) for wallet-heist patterns.
+- **An audit trail for free.** JSON logging of every verdict — allowed calls
+  included — a redacting flight recorder, and a 10-second dashboard snapshot.
+- **Drop-in wiring.** Split credentials in `mcp_client_config()`, five
+  routing tests, one compose service with a healthcheck, and a documented
+  kill switch. The agent graph did not change.
+
+### What it costs
+
+- **Balanced means warn outside the floor.** Tool policy, tool-chain
+  detection and body scanning only log. Prevention outside the credential
+  floor rides on adaptive escalation — score-based, not rule-based.
+- **The kill switch is silent.** Delete the token file and the agent goes
+  direct to the gateway with no alarm. Fine as a documented off-switch;
+  dangerous as an unnoticed one. Production should monitor the direct path.
+- **A new single point of failure.** Tool access now depends on the Pipelock
+  container. Fail-closed is the right posture, but it is one more moving part
+  to patch — and when it dies, the agent is mute.
+- **SSE is buffered.** Documented under
+  [Pipelock security boundary](#pipelock-security-boundary): zero functional
+  loss today, a real constraint the moment the gateway pushes server→client
+  events.
+- **Latency is unmeasured.** Every frame is scanned in both directions; the
+  parity tests were functional, not performance. Measure before scaling.
+- **It guards the MCP path only.** Anything that bypasses `:8889` — direct
+  gateway calls, the Console, other tooling — is untouched. A checkpoint,
+  not a perimeter.
+- **Part of the product is dormant.** The preset ships half its modules
+  switched off. They are production-build backlog, not decoration:
+
+#### Dormant features
+
+| Feature | State in `pipelock.yaml` | What it does | Production-build note |
+|---|---|---|---|
+| `websocket_proxy` | `enabled: false` | WebSocket mediation: scans text frames (1 MB cap, binary frames off, compression stripped, origin rewrite, 1 h connection cap) | Enable if the agent ever opens a WS connection |
+| `mcp_session_binding` | `enabled: false` (opt-in per config) | Binds an agent's MCP session to its listener session | Worth reconsidering once sessions carry state worth hijacking |
+| `tls_interception` | `enabled: false` | MITM-decrypts the agent's HTTPS egress via a custom CA (24 h cert TTL, 5 MB response cap, passthrough domains) | Needs CA provisioning plus a passthrough policy (Ollama, Peta) |
+| `airlock` | `enabled: false` | Per-session graduated quarantine: soft → hard → drain, driven by threat-level triggers (soft 5 min / hard 15 min timers) | Config comment: enable with deliberate trigger/timer tuning per deployment |
+| `sentry` | `enabled: false` | Ships error/verdict telemetry to Sentry (DSN empty) | Wire up once a DSN exists — decide first whether verdict logs should leave the host at all |
+
+Two more production notes from the same config: `flight_recorder` is enabled
+but **inert** until `dir` and `signing_key_path` are set (run `pipelock init`,
+which generates both), and `reverse_proxy` / `ssrf.ip_allowlist` exist only as
+comments — they are parsed as absent.
+
 ## Setup
 
 Prerequisites: Docker (Peta core on `:3002`, Console on `:3100`, two Postgres
@@ -114,12 +180,11 @@ containers), Ollama serving `qwen4:latest` on `:11434`.
         docker compose up -d pipelock
 
    The listener token is the only secret here and it is gitignored. Verify with
-   `docker compose ps` (expect `healthy`) — `EVIDENCE.md` records the last
-   verified run.
+   `docker compose ps` (expect `healthy`).
 
 5. **Chat with the camera**
 
-        uv run peta-langgraph
+        uv run pipelock-peta-langgraph
 
     Prints the gateway URL, the LLM backend, and a masked token — proof that
     `.env` resolves and no camera material enters the process. Read-only
@@ -168,8 +233,8 @@ generated from the `generic-agent` preset, `mode: balanced`):
 - **Credential exfiltration is hard-blocked.** A tool-call argument carrying
   an AWS access ID, GitHub token, private key, etc. is rejected at the
   listener before the gateway ever sees it — even in balanced mode, where
-  non-core findings only warn. Verified live with a synthetic key; see
-  EVIDENCE.md.
+  non-core findings only warn. Verified live with a synthetic key
+  during integration testing.
 - **Auditable tool traffic.** Every MCP method, scanner verdict and block is
   a structured log line (`docker compose logs pipelock`).
 - **The agent still holds one secret.** The listener token authenticates the
@@ -182,6 +247,14 @@ Pipelock's URL plus two headers: `Proxy-Authorization` (consumed by Pipelock)
 and `Authorization` (forwarded to Peta). Set `PIPELOCK_MCP_URL` to point
 somewhere else; delete the token file and the agent falls back to direct
 gateway access, printing which path it took at startup.
+
+The image also ships an HTTP/HTTPS egress proxy (`:8888`); this wiring
+deliberately does **not** publish it. The agent's only remote traffic is the
+gateway — already mediated on `:8889` — and localhost Ollama, so there is no
+egress HTTP to scan, and a published proxy would be an open relay for local
+processes. If you ever wire egress scanning for real, narrow `api_allowlist`
+first: the generic-agent preset carries no localhost/gateway entries and would
+break the agent's own calls.
 
 Known limitation: Pipelock's HTTP listener buffers SSE responses, so the
 gateway's server→client stream (it pushes nothing in this PoC) is held open
@@ -210,6 +283,3 @@ recorded evidence below uses exactly those.
 ![Peta - UI Custom MCP Tool Added](./assets/Peta_Langgraph_Secrets_Vault_08.png)
 
 > __Note__: You can find the server configuration used in the screenshots above under `./peta/instar-camera-restapi.yaml`
-
-See `EVIDENCE.md` for the durable proof log and `MISSION.md` for the phase
-plan, issues & resolutions, and response-code classification.
