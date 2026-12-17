@@ -3,8 +3,7 @@
 This module deliberately knows nothing about the camera: device credentials
 live encrypted in the Peta vault and are injected into the registered
 REST gateway container at launch time. The only secret here is the gateway
-token that bootstraps the client connection — see MISSION.md for the
-secret-flow contract.
+token that bootstraps the client connection.
 """
 
 from __future__ import annotations

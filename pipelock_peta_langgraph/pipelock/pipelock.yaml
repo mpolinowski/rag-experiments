@@ -1,10 +1,17 @@
-# Deployment notes (peta_langgraph PoC, 2026-12-16):
+# Deployment notes (peta_langgraph PoC, 2026-12-16; updated 2026-12-17):
 #   - preset generic-agent kept as generated; mode: balanced on purpose —
 #     non-core findings warn, but the core-credential floor hard-blocks
-#     regardless (verified live: EVIDENCE.md §10, synthetic AWS key blocked).
-#   - listen addresses are overridden on the command line by docker-compose
-#     (0.0.0.0 inside the container; the host binds 127.0.0.1 only), so the
-#     file's loopback listen line is intentionally not edited.
+#     regardless (verified live: synthetic AWS key blocked at the
+#     listener).
+#   - docker-compose overrides the MCP listener bind on the command line
+#     (--mcp-listen 0.0.0.0:8889 inside the container; the host publishes
+#     loopback only), so the file's listen line is intentionally not edited.
+#   - the egress proxy (fetch_proxy, listen 127.0.0.1:8888 below) is
+#     deliberately NOT published by docker-compose (review F1): nothing in
+#     this wiring routes egress HTTP through it, and a published proxy would
+#     be an open relay for local processes. If egress scanning is ever wired
+#     up, narrow api_allowlist FIRST — the generic-agent preset has no
+#     localhost/gateway entries and the agent's own calls would fail.
 #   - TLS interception stays off: this PoC's egress is plain HTTP to
 #     localhost (Peta gateway, Ollama); nothing needs decrypting.
 #
