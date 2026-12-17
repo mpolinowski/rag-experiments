@@ -97,6 +97,7 @@ This repo is that stack in miniature: **embed documents** → **retrieve from th
 📡 langgraph_hello_langfuse  one-node chatbot under LangFuse: tracing + prompt A/B   (hello observability)
 🧾 rag_for_invoices     capstone: OCR extraction loop → 4-way storage → BM25 + Chroma retrieval → agent + MCP tools
 🔐 peta_langgraph       agent → Peta secrets-vault gateway → live camera tools (zero credentials on disk)
+🛡️ pipelock_peta_langgraph   same PoC + Pipelock firewall in front of the gateway (DLP-scanned MCP traffic)
 ```
 
 ### 📁 rag_intro
@@ -185,6 +186,18 @@ the agent process itself holds zero camera credentials.
 | `src/peta_langgraph/config.py` ⚙️ | Bootstrap settings only: gateway URL + API token + LLM backend. **No camera fields exist — that's the point.** | Authority to *request* an operation is separated from the authority to *execute* it. |
 | `agent.py` + `cli.py` + `gateway_write.py` 🤖 | The LangGraph agent: only the gateway's *read* tool binds to the LLM; write plans are gated by `interrupt()`, then applied through the gateway's private *set* tool behind a pre-write field-coverage gate. Success is judged by the camera's own `response="200"` body line, never HTTP status. | The write tool stays invisible to the LLM: the model proposes, a human approves, the executor writes, a read-back verifies. |
 | `tests/` ✅ | 46 offline tests — mock camera + fake gateway tools (conftest seam). | The read *and* write contracts are proven with no network in sight. |
+
+### 📁 pipelock_peta_langgraph
+
+A copy of `peta_langgraph` with a **second boundary** bolted on:
+[Pipelock](https://github.com/luckyPipewrench/pipelock) — an open-source
+security firewall for AI agents — runs in front of Peta's MCP gateway via
+`docker-compose.yml`. Every MCP frame the agent sends or receives is DLP-scanned
+at the listener before it reaches Peta; core-credential exfiltration hard-blocks
+even in balanced mode (proven live with a synthetic AWS key — the folder's
+EVIDENCE.md §10 records the run). The agent still holds exactly one secret, and
+with the listener token absent the app falls back to direct gateway access.
+→ [folder README](pipelock_peta_langgraph/README.md)
 
 ---
 

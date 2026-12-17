@@ -1,0 +1,129 @@
+# REST API configuration for the Peta Console "Add Tool" dialog (REST API tab).
+# Paste into the UI, replacing the password placeholder with the real camera
+# password - the UI stores it in the encrypted Peta vault, which is where it
+# belongs. Never commit the real password.
+name: instar-camera
+description: >-
+  INSTAR IP camera control surface (live device, reached via the synthetic
+  hostname instar-camera.lan so the real IP never lands on disk). Exposes two
+  tools: instar_get (read) and instar_set (write motion-detection areas).
+baseUrl: https://instar-camera.lan
+auth:
+  type: basic
+  username: admin
+  password: REPLACE_ME_WITH_CAMERA_PASSWORD
+tools:
+  - name: instar_get
+    description: >-
+      Read settings from the INSTAR camera via param.cgi. For motion-detection
+      areas use cmd=getmdattr: with no area the camera returns all 8 areas as
+      array-indexed keys (enable[1]="1"; x[1]="0"; ...); with area=N it returns
+      flat keys for that single area. Other read-only commands: getnetattr,
+      getvideoattr, list_all.
+    endpoint: /param.cgi
+    method: GET
+    parameters:
+      - name: cmd
+        description: >-
+          Camera command. Use getmdattr for motion-detection areas. This tool is
+          read-only.
+        type: string
+        required: true
+        location: query
+      - name: area
+        description: >-
+          Area index 1-8. Omit to read all 8 areas at once (array-indexed
+          response keys); pass a value to read one area (flat response keys).
+        type: string
+        required: false
+        location: query
+  - name: instar_set
+    description: >-
+      Write one motion-detection area on the INSTAR camera (cmd=setmdattr). One
+      area per call; for multi-area changes call once per area. The device
+      validates every value and answers response="200" on success; 208 = missing
+      param, 204 = unknown command, 202 = value rejected. Verified working
+      shape: cmd=setmdattr, area=1, enable=0|1, rect=0 with polyX/polyY
+      (polygon) or rect=1 with x/y/w/h (rectangle). Omitted optional fields
+      keep their current camera values.
+    endpoint: /param.cgi
+    method: GET
+    parameters:
+      - name: cmd
+        description: Must be setmdattr for writes.
+        type: string
+        required: true
+        location: query
+      - name: area
+        description: Area index 1-8 (the area being written).
+        type: string
+        required: true
+        location: query
+      - name: enable
+        description: "1 = enable motion detection in this area, 0 = disable."
+        type: string
+        required: true
+        location: query
+      - name: rect
+        description: >-
+          1 = use rectangular coordinates x/y/w/h; 0 = use polygon coordinates
+          polyX/polyY. The verified working writes use rect=0 with a polygon.
+        type: string
+        required: true
+        location: query
+      - name: polyX
+        description: >-
+          Comma-separated polygon X coordinates (used when rect=0). Vendor docs
+          claim normalised [0,1], but the device works in pixels - trust pixels.
+        type: string
+        required: false
+        location: query
+      - name: polyY
+        description: >-
+          Comma-separated polygon Y coordinates (used when rect=0). Vendor docs
+          claim normalised [0,1], but the device works in pixels - trust pixels.
+        type: string
+        required: false
+        location: query
+      - name: s
+        description: >-
+          Sensitivity, documented range 1-100. Optional; omit to keep the current
+          value.
+        type: string
+        required: false
+        location: query
+      - name: x
+        description: >-
+          Rectangle left edge in pixels, used when rect=1. Documented range
+          [0, FRAME_MAX_SIZE_W - 101]; max width depends on video resolution.
+        type: string
+        required: false
+        location: query
+      - name: y
+        description: >-
+          Rectangle top edge in pixels, used when rect=1. Documented range
+          [0, FRAME_MAX_SIZE_H - 101]; max height depends on video resolution.
+        type: string
+        required: false
+        location: query
+      - name: w
+        description: >-
+          Rectangle width in pixels, used when rect=1. Documented minimum 10;
+          max width depends on video resolution.
+        type: string
+        required: false
+        location: query
+      - name: h
+        description: >-
+          Rectangle height in pixels, used when rect=1. Documented minimum 100;
+          max height depends on video resolution.
+        type: string
+        required: false
+        location: query
+      - name: name
+        description: >-
+          Label for the area, max 32 characters per vendor docs. Optional; the
+          verified writes used an empty string.
+        type: string
+        required: false
+        location: query

@@ -1,0 +1,49 @@
+# Pipelock security boundary for the Peta LangGraph agent.
+#
+# Two interfaces, one container (per Pipelock_Installation.md):
+#   :8888  HTTP/HTTPS egress proxy  — scan any outbound HTTP the agent makes
+#   :8889  MCP listener             — scan every MCP frame between the agent
+#                                     and the Peta gateway (the agent's only
+#                                     tool traffic)
+#
+# The agent connects to http://localhost:8889/mcp instead of directly to the
+# gateway; Pipelock forwards to the Peta gateway on the host (host-gateway).
+# Both ports are published on loopback only — they are internal boundaries,
+# not services to expose.
+#
+# Start:   docker compose up -d
+# Stop:    docker compose down
+# Check:   docker compose exec pipelock /pipelock healthcheck
+
+services:
+  pipelock:
+    image: ghcr.io/pipelab-org/pipelock:3.8.0
+    container_name: pipelock
+    restart: unless-stopped
+    extra_hosts:
+      # The Peta gateway (peta-core) runs on the host, published on :3002.
+      - "host.docker.internal:host-gateway"
+    command:
+      - run
+      - --config
+      - /config/pipelock.yaml
+      - --listen
+      - 0.0.0.0:8888
+      - --mcp-listen
+      - 0.0.0.0:8889
+      - --mcp-upstream
+      - http://host.docker.internal:3002/mcp
+      - --mcp-auth-token-file
+      - /run/pipelock/mcp-listener.token
+    volumes:
+      - ./pipelock/pipelock.yaml:/config/pipelock.yaml:ro
+      - ./pipelock/mcp-listener.token:/run/pipelock/mcp-listener.token:ro
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:8889:8889"
+    healthcheck:
+      test: ["CMD", "/pipelock", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
