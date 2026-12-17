@@ -46,7 +46,9 @@ listener token is consumed by Pipelock, the Peta token forwarded unchanged.
 The config is generated from the `generic-agent` preset (`mode: balanced`),
 the routing is covered by five tests, and with no listener token present the
 agent falls back to direct gateway access. The agent's secret surface stays
-exactly one token either way.
+exactly one token either way. The same `docker-compose.yml`
+also runs the Peta stack itself — gateway, Console and two Postgres — so the
+whole PoC comes up from one file.
 
 The Peta side of the story, unchanged: an agent with tool access to real
 infrastructure is only as safe as the credentials its execution environment
@@ -77,7 +79,8 @@ integration too.
 | `src/peta_langgraph/config.py` | Bootstrap settings only — no camera fields exist, that's the point |
 | `src/peta_langgraph/agent.py` + `cli.py` | The agent: `propose_change` → `interrupt()` approval → actor write. Only the *read* tool binds to the LLM; the set tool stays private to the executor |
 | `src/peta_langgraph/gateway_write.py` | Approved writes go through the gateway's private set tool over MCP, behind a pre-write field-coverage gate — a write succeeds only when the camera's own `response="200"` body line comes back |
-| `pipelock/` + `docker-compose.yml` | Pipelock sits in front of the gateway: every MCP request from the agent is DLP-scanned and audited before it reaches Peta (`mode: balanced`, credential floor hard-blocks). See [Pipelock security boundary](#pipelock-security-boundary) |
+| `pipelock/` + `docker-compose.yml` | Pipelock sits in front of the gateway: every MCP request from the agent is DLP-scanned and audited before it reaches Peta (`mode: balanced`, credential floor hard-blocks); the same file also runs the Peta stack itself
+(gateway `:3002`, Console `:3100`, two Postgres). See [Pipelock security boundary](#pipelock-security-boundary) |
 | `tests/` | Offline test suite (mock camera), the behavioural spec for the CGI contract |
 
 ## Assessment: what Pipelock buys, and what it costs
@@ -148,22 +151,43 @@ comments — they are parsed as absent.
 
 ## Setup
 
-Prerequisites: Docker (Peta core on `:3002`, Console on `:3100`, two Postgres
-containers), Ollama serving `qwen4:latest` on `:11434`.
+Prerequisites: Docker and Ollama serving `qwen4:latest` on `:11434`. The Peta
+stack itself — gateway on `:3002`, Console on `:3100`, two Postgres — is
+started from this repo's `docker-compose.yml` (step 3 below).
 
 1. **Clone and install**
 
         uv sync
 
-2. **Configure the agent's only secrets**
+2. **Configure `.env`.** `cp .env.example .env`, then fill in the *Peta
+   stack* section — ports, database passwords and JWT secrets for the
+   gateway, Console and Postgres (generate each one with `openssl rand -hex
+   24`). Leave `peta_owner_token`/`peta_api_token` as placeholders for now:
+   they come from the Console you start in step 3.
 
-        cp .env.example .env
+3. **Start the Peta stack**:
 
-   Fill in `peta_owner_token` and `peta_api_token` (Console → Access Tokens).
-   Never put the camera IP or password here — if a device secret ever lands in
-   this file, the integration has failed.
+        docker compose up -d postgres-core peta-core postgres-console peta-console
 
-3. **Register the camera server and seed the vault**
+   The same `docker-compose.yml` also runs the Peta side itself — two
+   Postgres, the Core gateway (`:3002`) and the Console (`:3100`) —
+   mirroring the deploy script in the Peta Core checkout
+   (`SETUP/deploy-peta-local.sh`). Name the services explicitly: a bare
+   `docker compose up -d` also starts `pipelock`, which needs the listener
+   token from step 6. First run: also `mkdir -p skills cloudflared`
+   (bind-mount targets). If another Peta deployment is already running,
+   stop it first — container names and ports `3002`/`3100`/`5434`/`5435`
+   would collide. Wait until `peta-core` reports healthy (`docker ps`).
+
+4. **Create the agent's only secret** — in the Console
+   (`http://localhost:3100` → Access Tokens), fill `peta_owner_token` and
+   `peta_api_token` into `.env`. The agent holds exactly one secret: the
+   Peta access token. It never sees camera credentials — the gateway
+   injects those into the spawned `rest-gateway` container at launch, so
+   they never appear on the agent's command line, in its environment, or in
+   `ps` output.
+
+5. **Register the camera server and seed the vault**
 
         python register_camera_server.py
 
@@ -172,7 +196,7 @@ containers), Ollama serving `qwen4:latest` on `:11434`.
    API, stores the credential in the vault, and grants per-tool permissions for
    both registered users. The password never touches disk.
 
-4. **Start the Pipelock boundary** (recommended — the agent still works without
+6. **Start the Pipelock boundary** (recommended — the agent still works without
    it, but then its MCP traffic reaches Peta unscanned)
 
         openssl rand -hex 32 > pipelock/mcp-listener.token
@@ -182,7 +206,7 @@ containers), Ollama serving `qwen4:latest` on `:11434`.
    The listener token is the only secret here and it is gitignored. Verify with
    `docker compose ps` (expect `healthy`).
 
-5. **Chat with the camera**
+7. **Chat with the camera**
 
         uv run pipelock-peta-langgraph
 
