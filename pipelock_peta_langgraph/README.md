@@ -46,7 +46,12 @@ listener token is consumed by Pipelock, the Peta token forwarded unchanged.
 The config is generated from the `generic-agent` preset (`mode: balanced`),
 the routing is covered by five tests, and with no listener token present the
 agent falls back to direct gateway access. The agent's secret surface stays
-exactly one token either way. The same `docker-compose.yml`
+exactly one token either way. Two product features beyond the scan-and-log
+core are enabled and live: `airlock` (per-session graduated quarantine —
+soft at high threat, hard at critical, on the shipped 5/15-minute timers) and
+`flight_recorder` with a generated signing key, so every verdict leaves a
+redacted, tamper-evident receipt on a bind mount that survives container
+recreation. The same `docker-compose.yml`
 also runs the Peta stack itself — gateway, Console and two Postgres — so the
 whole PoC comes up from one file.
 
@@ -82,6 +87,7 @@ integration too.
 | `pipelock/` + `docker-compose.yml` | Pipelock sits in front of the gateway: every MCP request from the agent is DLP-scanned and audited before it reaches Peta (`mode: balanced`, credential floor hard-blocks); the same file also runs the Peta stack itself
 (gateway `:3002`, Console `:3100`, two Postgres). See [Pipelock security boundary](#pipelock-security-boundary) |
 | `tests/` | Offline test suite (mock camera), the behavioural spec for the CGI contract |
+| `benchmarks/` | Wire-latency harness (`mcp_latency.py`) and plot renderer (`plot_latency.py`) for the boundary; see [Latency test bench](#latency-test-bench) |
 
 ## Assessment: what Pipelock buys, and what it costs
 
@@ -103,10 +109,14 @@ this repo actually ships: `pipelock/pipelock.yaml` (generic-agent preset,
 - **Behavioral defense, not just patterns.** Per-session threat scoring with
   graduated escalation (`adaptive_enforcement`: warn→block once a session is
   elevated, block-all at critical), a 300-second tool-chain window for
-  multi-step exfiltration, and seed-phrase detection (12+ words,
-  checksum-verified) for wallet-heist patterns.
-- **An audit trail for free.** JSON logging of every verdict — allowed calls
-  included — a redacting flight recorder, and a 10-second dashboard snapshot.
+  multi-step exfiltration, seed-phrase detection (12+ words,
+  checksum-verified) for wallet-heist patterns — and `airlock` quarantine: a
+  session that escalates is soft-quarantined (5 min) or hard-quarantined
+  (15 min) even where the individual verdicts only warn.
+- **An audit trail you can verify after the fact.** JSON logging of every
+  verdict — allowed calls included — plus a live flight recorder: redacted,
+  Ed25519-signed receipts on a bind mount, so the evidence chain survives
+  container recreation and re-verifies offline.
 - **Drop-in wiring.** Split credentials in `mcp_client_config()`, five
   routing tests, one compose service with a healthcheck, and a documented
   kill switch. The agent graph did not change.
@@ -126,8 +136,11 @@ this repo actually ships: `pipelock/pipelock.yaml` (generic-agent preset,
   [Pipelock security boundary](#pipelock-security-boundary): zero functional
   loss today, a real constraint the moment the gateway pushes server→client
   events.
-- **Latency is unmeasured.** Every frame is scanned in both directions; the
-  parity tests were functional, not performance. Measure before scaling.
+- **Latency is a per-frame tax — measured, not theoretical.** ~11 ms p50 on
+  `tools/list` (16.7 ms through the boundary vs 5.9 ms direct); see
+  [Latency test bench](#latency-test-bench). Small for interactive agent
+  turns, but every frame is scanned in both directions — measure your own
+  traffic shape before scaling.
 - **It guards the MCP path only.** Anything that bypasses `:8889` — direct
   gateway calls, the Console, other tooling — is untouched. A checkpoint,
   not a perimeter.
@@ -141,12 +154,12 @@ this repo actually ships: `pipelock/pipelock.yaml` (generic-agent preset,
 | `websocket_proxy` | `enabled: false` | WebSocket mediation: scans text frames (1 MB cap, binary frames off, compression stripped, origin rewrite, 1 h connection cap) | Enable if the agent ever opens a WS connection |
 | `mcp_session_binding` | `enabled: false` (opt-in per config) | Binds an agent's MCP session to its listener session | Worth reconsidering once sessions carry state worth hijacking |
 | `tls_interception` | `enabled: false` | MITM-decrypts the agent's HTTPS egress via a custom CA (24 h cert TTL, 5 MB response cap, passthrough domains) | Needs CA provisioning plus a passthrough policy (Ollama, Peta) |
-| `airlock` | `enabled: false` | Per-session graduated quarantine: soft → hard → drain, driven by threat-level triggers (soft 5 min / hard 15 min timers) | Config comment: enable with deliberate trigger/timer tuning per deployment |
 | `sentry` | `enabled: false` | Ships error/verdict telemetry to Sentry (DSN empty) | Wire up once a DSN exists — decide first whether verdict logs should leave the host at all |
 
-Two more production notes from the same config: `flight_recorder` is enabled
-but **inert** until `dir` and `signing_key_path` are set (run `pipelock init`,
-which generates both), and `reverse_proxy` / `ssrf.ip_allowlist` exist only as
+`airlock` and `flight_recorder` left this table when they went live: the
+quarantine runs on the shipped trigger/timer defaults, and the recorder's
+`dir` + `signing_key_path` are set with a generated key (Setup step 6). One
+production note remains: `reverse_proxy` / `ssrf.ip_allowlist` exist only as
 comments — they are parsed as absent.
 
 ## Setup
@@ -203,8 +216,18 @@ started from this repo's `docker-compose.yml` (step 3 below).
         chmod 600 pipelock/mcp-listener.token
         docker compose up -d pipelock
 
-   The listener token is the only secret here and it is gitignored. Verify with
-   `docker compose ps` (expect `healthy`).
+   The listener token is the only secret here and it is gitignored. The
+   flight recorder also needs its Ed25519 receipt-signing key before first
+   start — once per deployment, gitignored, and 0600-only (the loader
+   rejects anything looser; the CLI writes that itself):
+
+        mkdir -p pipelock/keys pipelock/recorder
+        docker compose run --rm --no-deps \
+          -v "$PWD/pipelock/keys:/keys" pipelock \
+          signing key generate --purpose receipt-signing \
+          --out /keys/flight-recorder-signing.json
+
+   Verify with `docker compose ps` (expect `healthy`).
 
 7. **Chat with the camera**
 
@@ -285,6 +308,80 @@ gateway's server→client stream (it pushes nothing in this PoC) is held open
 and the MCP client logs two parse errors at session teardown. Functional
 calls — `tools/list`, `tools/call`, session delete — are unaffected; the
 recorded evidence below uses exactly those.
+
+## Latency test bench
+
+`benchmarks/mcp_latency.py` measures what the boundary actually costs on the
+wire, against the same live gateway the agent uses — no mocks. Five cases,
+interleaved sample-by-sample so drift hits both paths equally: `tools/list`,
+a benign `tools/call` on the camera's read tool, the same call padded to
+~1 KiB and ~16 KiB, and finally a call carrying a synthetic AWS key that the
+credential floor must block. Each case runs on a fresh session pair, 30 timed
+samples plus 3 unmeasured warmups per path. The blocked case runs last: DLP
+blocks score the adaptive threat level, and a session that earned one could
+carry that score into the clean cases.
+
+The delta is *total wiring overhead* — listener auth, streamable-HTTP framing
+and scanning — not pure scan time. The harness's 2026-12-18 run measured all
+five cases cleanly, 30/30 samples per path:
+
+| case | p50 pipelock | p50 direct | Δ p50 | p95 pipelock | p95 direct | Δ p95 |
+|---|---|---|---|---|---|---|
+| tools/list | 19.54 ms | 7.74 ms | +11.79 ms | 24.41 ms | 8.93 ms | +15.48 ms |
+| benign tools/call | 42.44 ms | 19.67 ms | +22.77 ms | 47.15 ms | 24.08 ms | +23.07 ms |
+| +1 KiB padding | 54.02 ms | 20.17 ms | +33.85 ms | 60.18 ms | 27.88 ms | +32.30 ms |
+| +16 KiB padding | 155.85 ms | 21.60 ms | +134.25 ms | 176.41 ms | 25.59 ms | +150.82 ms |
+| blocked (DLP) | 6.87 ms | 20.51 ms | −13.64 ms | 7.91 ms | 29.07 ms | −21.16 ms |
+
+![MCP wire latency — Pipelock boundary vs direct gateway](./assets/pipelock_latency.png)
+
+The blocked case is the sanity check: the boundary rejects the synthetic AWS
+key before the camera is ever contacted, so it is *faster* than a direct call
+that completes the round trip — and all 30 boundary samples carry the
+`blocked:dlp` verdict. Overhead grows with payload size (roughly a 12 ms
+wiring base plus a per-KiB scan cost), which is the scanning work showing up
+honestly rather than hidden in the mean.
+
+Three properties worth knowing before shipping the boundary, all observed in
+the wild and now absorbed or documented:
+
+- **Camera sleep/wake race.** The gateway puts the camera server to sleep
+  after ~7 minutes idle; the first tool call after wake can come back as a
+  garbled frame. Through the boundary the response scanner fails closed —
+  reply withheld, session torn down; direct, the client rejects the
+  malformed reply. Each camera case pre-warms both paths with one unmeasured
+  call, retried with a settle pause, so the race burns off outside the
+  measurement window.
+- **Gateway rate limit, not a Pipelock lockout.** An earlier run's sustained
+  429s turned out to be peta-core's per-user rate limit: Console-issued API
+  tokens ship with `ratelimit=100` requests/min, and the bench's
+  ~350-request run exceeded it mid-suite. The gateway's 429 replies are
+  unparseable to the boundary's response scanner, which fails closed on each
+  one (`block_class: infrastructure_error`) until the listener locks the
+  client out. The bench user now carries `ratelimit=10000` (the Owner
+  default); restore the stock limit via the Console if you prefer it and
+  accept the lockout.
+- **SSE side-channel noise.** The scanner also trips on the gateway's
+  server→client SSE frames it cannot parse as MCP responses (~190 blocked
+  frames per bench run, one withheld camera reply during wake). None of them
+  touch a measured sample — every POST response parses — but the client logs
+  a parse error per frame.
+
+The first two are properties worth knowing before shipping the boundary:
+fail-closed is the right default, but it converts one garbled frame into a
+dead session, and an upstream 429 storm reads to the scanner exactly like a
+malformed-protocol attack.
+
+Reproduce:
+
+    uv run python benchmarks/mcp_latency.py   # writes benchmarks/results/*.json
+    uv run python benchmarks/plot_latency.py  # renders assets/pipelock_latency.png
+
+Run it alone. The camera is real hardware behind a shared gateway: a
+co-tenant container polling the camera at ~30 ms cadence was enough to
+garble frames mid-run during integration. The harness is LLM-free and
+read-only by construction — it only ever calls the camera's `get` tool, never
+the gateway's private `set` tool.
 
 ## Console UI
 

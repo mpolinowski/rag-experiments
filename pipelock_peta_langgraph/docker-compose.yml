@@ -54,6 +54,12 @@ services:
     volumes:
       - ./pipelock/pipelock.yaml:/config/pipelock.yaml:ro
       - ./pipelock/mcp-listener.token:/run/pipelock/mcp-listener.token:ro
+      # Flight recorder: evidence JSONL must survive container recreation, and
+      # the Ed25519 receipt-signing key is read from a read-only mount. The key
+      # file is root:root 0600 on the host — pipelock's strict loader rejects
+      # group/other-readable keys, so don't loosen it. Both paths are gitignored.
+      - ./pipelock/recorder:/var/lib/pipelock/recorder
+      - ./pipelock/keys:/etc/pipelock/keys:ro
     ports:
       - "127.0.0.1:8889:8889"
     healthcheck:

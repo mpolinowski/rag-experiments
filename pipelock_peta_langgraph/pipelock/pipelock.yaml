@@ -687,10 +687,22 @@ seed_phrase_detection:
 #   upstream: "http://localhost:7899"
 
 # ---- airlock (per-session quarantine) ----
-# Per-session graduated containment: soft -> hard -> drain. Disabled in
-# presets — enable with deliberate trigger/timer tuning per deployment.
+# Per-session graduated containment: soft (observe-only) -> hard (reads only,
+# MCP tools/call blocked) -> drain (no new traffic). Enabled for this
+# deployment: adaptive enforcement above is live, so the trigger wiring below
+# is not inert — a session that accumulates enough scored findings (e.g.
+# repeated DLP-blocked tool calls) is quarantined instead of merely logged.
+#
+# Timer tuning note: these are per-tier AUTO-RECOVERY budgets (time spent at a
+# tier before it drops one level), not idle timeouts — a CLI agent sitting
+# between chat turns is not penalised. The shipped defaults fit this PoC:
+# soft self-heals in 5 min, hard drops to soft after 15 min without further
+# escalation, and drain_minutes stays 0 (drain is only reachable via operator
+# action here, since no trigger maps to it; in-flight requests still get the
+# 30 s completion window). Operators can lift a tier early with
+# `pipelock session release <key>`.
 airlock:
-  enabled: false
+  enabled: true
   triggers:
     on_elevated: none
     on_high: soft
@@ -717,8 +729,15 @@ flight_recorder:
     enabled: true
     self_audit_interval: 30s
     max_anchor_lag: 24h
-  # dir: /var/lib/pipelock/recorder
-  # signing_key_path: /etc/pipelock/keys/flight-recorder-signing.key
+  # LIVE: both paths are bind-mounted in docker-compose.yml, so receipts
+  # survive container recreation. The signing key was generated with
+  # `pipelock signing key generate --purpose receipt-signing` (root:root 0600
+  # — the loader rejects group/other-readable keys); the shareable 64-hex
+  # public key sits next to it as *.pub. Verify a run's chain offline:
+  #   pipelock verify-receipt --whole-recorder --chain /var/lib/pipelock/recorder \
+  #     --key /etc/pipelock/keys/flight-recorder-signing.json.pub
+  dir: /var/lib/pipelock/recorder
+  signing_key_path: /etc/pipelock/keys/flight-recorder-signing.json
 
 # ---- dashboard_snapshot (read-only dashboard runtime view) ----
 # Writes counts/limits only to <flight_recorder.dir>/dashboard/runtime-snapshot.json

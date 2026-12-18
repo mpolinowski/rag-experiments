@@ -4,6 +4,17 @@ sales-pitch.md
 # Pipelock MCP listener credential — generated per deployment, never tracked
 pipelock/mcp-listener.token
 
+# Flight recorder: private signing key and the tamper-evident evidence it
+# signs — deployment-local, never tracked
+pipelock/keys/
+pipelock/recorder/
+
+# Benchmark run artifacts: only the canonical 2026-12-18 full-suite run is
+# tracked (it is the source of the README table and plot); partial/failed
+# runs stay local.
+benchmarks/results/*
+!benchmarks/results/mcp-latency-20261218T003926Z.json
+
 # Mirrored from the repo root so this folder stays safe when extracted
 # standalone (a bare `git add -A` must never pick up live credentials):
 .env
