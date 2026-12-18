@@ -136,8 +136,9 @@ this repo actually ships: `pipelock/pipelock.yaml` (generic-agent preset,
   [Pipelock security boundary](#pipelock-security-boundary): zero functional
   loss today, a real constraint the moment the gateway pushes server→client
   events.
-- **Latency is a per-frame tax — measured, not theoretical.** ~11 ms p50 on
-  `tools/list` (16.7 ms through the boundary vs 5.9 ms direct); see
+- **Latency is a per-frame tax — measured, not theoretical.** ~12 ms p50 on
+  `tools/list` (19.5 ms through the boundary vs 7.7 ms direct), growing to
+  ~34 ms on a 1 KiB payload and ~134 ms at 16 KiB; see
   [Latency test bench](#latency-test-bench). Small for interactive agent
   turns, but every frame is scanned in both directions — measure your own
   traffic shape before scaling.
@@ -161,6 +162,11 @@ quarantine runs on the shipped trigger/timer defaults, and the recorder's
 `dir` + `signing_key_path` are set with a generated key (Setup step 6). One
 production note remains: `reverse_proxy` / `ssrf.ip_allowlist` exist only as
 comments — they are parsed as absent.
+
+* __Airlock__ is the enforcement layer. Every message crossing between the LangGraph agent and the camera gateway passes through Pipelock's boundary, which scans both directions: credential detection (AWS keys, private keys, tokens), prompt-injection patterns, and per-session adaptive threat scoring. When a session starts behaving badly, the airlock escalates — warn → soft block → hard isolation. It's fail-closed by design: if it can't safely inspect a response, the response doesn't go out. Think of it as a security screening checkpoint that physically sits between your AI and your infrastructure.
+
+* __Flight Recorder__ is the evidence layer. Every request, every block, every verdict is written into a chain signed with Ed25519. The private key never leaves the deployment, and the chain is verifiable offline — pipelock verify-receipt walks the whole chain and proves it wasn't tampered with, including across container restarts (we tested exactly that). If security asks "prove nothing bad got through and nobody altered the logs after the fact," this answers it without trusting anyone's word.
+Airlock stops things. Flight Recorder proves what happened. You need both for the story to hold.
 
 ## Setup
 
