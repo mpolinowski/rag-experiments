@@ -43,6 +43,7 @@ in `docs/probes/2026-12-19/`). This table is the contract; the parser is built f
 | 13 | Device clock | Camera OSD timestamp was ~7 h off from local time → **stamp events at broker receive time**, never trust device/payload time. | live |
 | 14 | Multimodal path | Strata endpoint serves `qwen4-35b-a3b-balanced` with `input_modalities: ["text","image"]`. Verified end-to-end: a real camera snapshot sent as an image content block returned a correct scene description ("empty indoor stairwell, no people"). | live probe |
 | 15 | Device cooldown | `smarthome/alarmserver/interval` `[0,600]` throttles alarm requests device-side → **silence ≠ resolution**. | registry (not re-probed) |
+| 16 | Shared broker / multi-camera | INSTAR cameras act as broker **or** client. Verified live 2026-12-19 with a second unit: it connects **as a client** to the original camera's broker and publishes under its own `cameras/<id>/…` prefix, authenticating with the **same single MQTT login**. Production = **one broker + cameras as clients** → MQTT auth is global (one `MQTT_USER`/`MQTT_PASSWORD`), never per-camera; per-camera HTTP CGI basic-auth is separate and also lives in `.env`. | live pub/sub + CGI |
 
 ### Reproduction commands (trusted contract — verified on live hardware)
 
@@ -230,14 +231,131 @@ the reason. Rejection is a normal, logged outcome, not an error. Limits live in
 | **P1** | store, rules, incidents, dispatcher | CGI-injected alarm opens exactly one incident; suppression holds; stub-hung agent → requeue → `needs_human` |
 | **P2** | investigator + evidence MCP + multimodal path | live end-to-end: CGI alarm → agent investigates with a real snapshot → bounded conclusion persisted |
 | **P3** | actuation MCP with enforcement | agent requests a burst; second burst rejected + logged; device interval restored; decision recorded |
-| **P4** *(optional)* | multi-camera spike | two cameras in config; camera_id routing; correlation note |
+| **P4** *(optional)* | multi-camera reasoning | `cameras.json` calibration (floor plan → positions/ids/neighbors); vicinity rediscovery; per-camera creds + `camera_id` routing; multi-camera burst | floor plan → annotated PNG + `cameras.json` + `.env` skeleton; agent re-discovers subject on a neighbor; concurrent burst to a distinct camera allowed + logged |
 
-## Future: multi-camera (the exciting part)
+## P4 — multi-camera reasoning & floor-plan calibration *(optional, spec'd not built)*
 
-Schema already carries `camera_id` everywhere; config becomes a list. The payoff is
-**cross-camera follow-up** — "the person flagged by the front door camera is now at
-the garage camera; check both feeds before deciding" — which is exactly what a script
-can't do and an agent can. Documented here, not built (one camera for the PoC).
+A second INSTAR unit was verified live on **2026-12-19**: it connects **as an MQTT
+client** to the original camera's broker and publishes under its own `cameras/<id>/…`
+prefix, authenticating with the **same single broker login**. INSTAR cameras can be
+broker *or* client; the production topology is **one broker + every camera a client**,
+so MQTT auth is global (one `MQTT_USER`/`MQTT_PASSWORD`), never per-camera.
+
+### The idea
+
+Hand the agent a **floor plan** of where the cameras sit; it reasons about their
+relative positions so that after an alarm on one camera it can **re-discover the
+subject on nearby cameras** — the cross-camera follow-up a script can't do.
+
+### Calibration model — `cameras.json` (never raw pixels at runtime)
+
+Distill the plan **once** into `cameras.json` (gitignored; installation-specific):
+
+```jsonc
+{
+  "schema_version": 1,
+  "floorplan": "docs/floorplan/Floor_Plan1.jpg",
+  "calibrated_at": "2026-12-19",
+  "image_px": [1920, 1080],            // normalizes coordinates
+  "cameras": [{
+    "id": "CAM_1",                     // logical id used in events, tools, env
+    "mqtt_id": "224",                  // broker topic id: cameras/<mqtt_id>/…
+    "position_norm": [0.72, 0.38],     // x,y ÷ image_px → resolution-independent
+    "heading_deg": 270,                // lens direction; tiebreaker only, never a gate
+    "fov_deg": 90,                     // assumed unless the camera reports it
+    "neighbors": ["CAM_2"],            // derived below; stored so runtime is a lookup
+    "provenance": "user_confirmed"     // auto_extracted | user_confirmed
+  }]
+}
+```
+
+Inject a **summary** (id, mqtt_id, neighbors, heading) into the agent context; expose
+full geometry (coverage polygons) through a tool, not the prompt.
+
+### Vicinity — nearest neighbors by normalized pixel distance (PoC, no ML)
+
+1. Normalize each camera's `(x, y)` by `image_px` → unit-square coords, so a re-scan at
+   a different resolution doesn't shift distances.
+2. Pairwise Euclidean distance between normalized positions.
+3. **Cutoff:** keep the nearest N neighbors; drop anything farther than
+   `neighbor_cutoff` (e.g. normalized distance > 0.35). Store the result in `neighbors`.
+
+Pure arithmetic — no model, no training. **Production** replaces this with
+**user-defined camera groups** (zones/rooms), which scales past the cutoff heuristic.
+
+### Rediscovery flow (the payoff)
+
+Alarm on `CAM_X` + snapshot →
+
+1. Read `CAM_X`'s `neighbors` from `cameras.json`.
+2. If the snapshot suggests motion, **rank neighbors by heading** (tiebreaker only —
+   heading from one frame is unreliable, never a hard gate). Otherwise treat all equally.
+3. `request_snapshot_burst` to the top neighbor(s) within the cutoff → re-identify the
+   subject → continue the investigation across cameras.
+
+A neighbor that is dark/offline (the `camera_dark` rule already exists) is skipped or
+escalates to `needs_human`; never stall.
+
+### Credentials — agent scaffolds, user fills (agent never touches a password)
+
+1. Agent extracts cameras → writes draft `cameras.json`, an **annotated result PNG**
+   (cones + ids over the plan), and a `.env` skeleton with **empty** per-camera slots.
+2. User reviews the PNG (confirms which physical camera is which `id`), fills in `.env`.
+   The agent **validates** required vars exist and maps `id → var names`; it never types
+   or echoes a secret.
+
+Per-camera, camera-first naming (globs cleanly): `CAM_<n>_IP`, `CAM_<n>_HTTP_USER`,
+`CAM_<n>_HTTP_PASSWORD`, `CAM_<n>_MQTT_ID`. The broker login stays global
+`MQTT_HOST/PORT/USER/PASSWORD`. Legacy single-camera `.env` (`CAMERA_HOST`, `CGI_USER`,
+…) still works as `CAM_1` so the P0–P3 PoC doesn't break.
+
+### camera_id routing + tool surface
+
+- The schema already carries `camera_id` on `events/snapshots/incidents/actuations` —
+  this is wiring, not migration. `capture.py` maps each incoming topic prefix
+  (`cameras/<mqtt_id>/…`) to its `camera_id`; **one** broker connection, N prefixes.
+- Evidence tools return `camera_id`; add **`list_cameras()`** (id, mqtt_id, neighbors).
+- Actuation tools are camera-scoped.
+
+### Enforcement changes required (real code, not config)
+
+`request_snapshot_burst` currently holds **one lease per incident**. Multi-camera
+rediscovery needs **concurrent bursts to several cameras from one incident** → relax the
+lease to per-`(incident, camera)` (or "up to N concurrent to distinct cameras") and
+revisit the 2-bursts/camera/hour ceiling so repeated alarms don't starve. Ceilings stay
+in `config.py`, never in prompt text.
+
+### Calibration review is mandatory
+
+Auto-extraction from a hand-drawn plan is error-prone — this session misread small plan
+symbols, and only a marked-vs-unmarked diff gave a trustworthy answer. Flow: agent draft
+→ **user confirms positions + headings via the PNG** → user fills credentials → agent
+validates. Stamp `provenance` so the agent knows when to distrust geometry.
+
+### Floor-plan input — how to provide it  `→ README seed`
+
+> **TODO(README):** promote this subsection into `README.md` ("Providing a floor plan").
+
+What makes a floor plan the agent can actually reason over (learned calibrating
+`Floor_Plan1.jpg`):
+
+- **Format:** clean raster plan (PNG/JPG), **≥ 1920 px wide**; markers must survive
+  downscaling.
+- **Markers distinct from the plan's own symbols.** The trap: small black triangles in
+  the original artwork were indistinguishable from camera marks. Use a style/colour the
+  base plan never uses.
+- **Label every marker with its id as text** (`CAM_1`, …) — text is the most reliable
+  extraction anchor, far better than glyph orientation.
+- **Body + cone shape** conveys heading (like `Floor_Plan_Cam.jpg`); a labeled dot
+  suffices if only position matters.
+- **Ship an unmarked control copy** (their `Floor_Plan_Template.jpg`). Diffing
+  marked-vs-unmarked cleanly separates added cameras from original artwork — this is
+  what resolved the triangles.
+- **Avoid tiny markers** that merge into linework (≤ ~20 px vanished at scan scale).
+- **Scale bar** (optional): without dimensions you get routing ("CAM_2 is west"), not
+  timing ("~4 s"). Fine for rediscovery.
+- **Keep it current:** recalibrate when a camera moves.
+- **Fallbacks:** unmarked plan + a verbal room list, or a hand-edited `cameras.json`.
 
 ## Out of scope (PoC)
 
