@@ -116,7 +116,7 @@ def test_write_env_skeleton_has_empty_per_camera_slots(floorplan, tmp_path):
     for var in (
         "CAM_1_IP=", "CAM_1_HTTP_USER=", "CAM_1_HTTP_PASSWORD=", "CAM_1_MQTT_ID=",
         "CAM_2_IP=", "CAM_2_MQTT_ID=",
-        "MQTT_HOST=", "MQTT_PORT=1883", "MQTT_USER=", "MQTT_PASSWORD=",
+        "MQTT_BROKER=", "MQTT_PORT=1883", "MQTT_USER=", "MQTT_PASSWORD=",
     ):
         assert var in text
 
@@ -200,7 +200,7 @@ def test_validate_env_passes_when_filled(floorplan, tmp_path):
     env_path.write_text(
         "\n".join(
             [
-                "MQTT_HOST=broker.example",
+                "MQTT_BROKER=broker.example",
                 "MQTT_PORT=1883",
                 "MQTT_USER=test-user",
                 "MQTT_PASSWORD=test-pass",
@@ -219,3 +219,31 @@ def test_validate_env_passes_when_filled(floorplan, tmp_path):
     report = validate_env(fleet, env_path)
     assert report["ok"] is True
     assert report["missing"] == []
+
+
+def test_validate_env_ok_without_mqtt_broker(floorplan, tmp_path):
+    # MQTT_BROKER is optional: empty falls back to the camera's own
+    # Mosquitto, so a fully filled env without it must still pass.
+    fleet = build_fleet(floorplan, (400, 300), CAMS)
+    env_path = tmp_path / "filled.env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "MQTT_PORT=1883",
+                "MQTT_USER=test-user",
+                "MQTT_PASSWORD=test-pass",
+                "CAM_1_IP=192.0.2.10",
+                "CAM_1_HTTP_USER=test-http-user-1",
+                "CAM_1_HTTP_PASSWORD=test-http-pass-1",
+                "CAM_1_MQTT_ID=155",
+                "CAM_2_IP=192.0.2.11",
+                "CAM_2_HTTP_USER=test-http-user-2",
+                "CAM_2_HTTP_PASSWORD=test-http-pass-2",
+                "CAM_2_MQTT_ID=224",
+            ]
+        )
+        + "\n"
+    )
+    report = validate_env(fleet, env_path)
+    assert report["ok"] is True
+    assert report["broker_host"] == "(camera's own Mosquitto)"

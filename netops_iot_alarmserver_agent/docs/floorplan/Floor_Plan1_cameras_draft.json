@@ -5,16 +5,17 @@
     "control-image diff against Floor_Plan_Template.jpg (unmarked control). Exactly two",
     "regions differ from the template; both are solid-black camera glyphs (fill ~0.88,",
     "145x91 px and 91x146 px). Headings from zoomed vision reads: right glyph lens points",
-    "west (270), bottom glyph lens points north (0). Markers carry no text ids on the plan.",
-    "CAM_2 mqtt_id is UNVERIFIED: the second unit's topic prefix was never recorded in the",
-    "repo (MISSION.md fact #16 confirms a second client unit exists, id unknown). Replace",
-    "via CAM_2_MQTT_ID in .env after user review — provenance stays auto_extracted until",
-    "a human confirms positions/headings against the review PNG."
+    "west (270), bottom glyph lens points north (0).",
+    "2026-12-19: user annotated the plan itself with 'Cam 1'/'Cam 2' text labels matching",
+    "these glyphs (right = CAM_1, bottom = CAM_2) — positions/headings/ids user-confirmed.",
+    "mqtt ids per the user's .env: CAM_1 = 155 (192.168.2.155, second unit), CAM_2 = 224",
+    "(192.168.2.224, original camera — also runs the broker; broker host now comes from",
+    "MQTT_BROKER, not from a camera address). Re-stamped --provenance user_confirmed."
   ],
   "cameras": [
     {
       "id": "CAM_1",
-      "mqtt_id": "224",
+      "mqtt_id": "155",
       "x_px": 1792,
       "y_px": 886,
       "heading_deg": 270,
@@ -22,7 +23,7 @@
     },
     {
       "id": "CAM_2",
-      "mqtt_id": "TBD",
+      "mqtt_id": "224",
       "x_px": 813,
       "y_px": 1509,
       "heading_deg": 0,

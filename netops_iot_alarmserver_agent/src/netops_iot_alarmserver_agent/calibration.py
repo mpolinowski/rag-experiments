@@ -209,8 +209,10 @@ def write_env_skeleton(fleet: CameraFleet, path: Path | str) -> Path:
         "# agent only validates that required vars exist; it never types or",
         "# echoes a secret.",
         "",
-        "# --- global MQTT broker (one login shared by every camera) ---",
-        "MQTT_HOST=",
+        "# --- global MQTT broker (one login shared by every camera) ----------",
+        "# MQTT_BROKER: any broker on your network. Empty = the camera's own",
+        "# Mosquitto (PoC default: camera = broker).",
+        "MQTT_BROKER=",
         f"MQTT_PORT={_MQTT_PORT_DEFAULT}",
         "MQTT_USER=",
         _kv("MQTT_PASSWORD"),
@@ -238,7 +240,7 @@ def write_env_skeleton(fleet: CameraFleet, path: Path | str) -> Path:
 
 
 def _parse_env_file(path: Path | str) -> dict[str, str]:
-    """Minimal KEY=*** reader (comments/blank lines skipped, quotes stripped).
+    """Minimal KEY=VALUE reader (comments/blank lines skipped, quotes stripped).
 
     Used only to check *presence* of required vars — values are never logged.
     """
@@ -282,13 +284,16 @@ def validate_env(fleet: CameraFleet, env_path: Path | str | None = None) -> dict
         per_camera[cam.id] = {"missing": cam_missing, "ok": not cam_missing}
         missing += [f"{cam.id}:{var}" for var in cam_missing]
 
+    # MQTT_BROKER is optional: empty falls back to the camera's own
+    # Mosquitto (load_config resolves it the same way). Login stays required.
     broker_missing = [
-        var for var in ("MQTT_HOST", "MQTT_USER", "MQTT_PASSWORD") if not lookup(var)
+        var for var in ("MQTT_USER", "MQTT_PASSWORD") if not lookup(var)
     ]
     return {
         "ok": not missing and not broker_missing,
         "missing": missing,
         "broker_missing": broker_missing,
+        "broker_host": lookup("MQTT_BROKER") or "(camera's own Mosquitto)",
         "per_camera": per_camera,
     }
 

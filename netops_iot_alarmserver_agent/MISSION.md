@@ -28,7 +28,7 @@ in `docs/probes/2026-12-19/`). This table is the contract; the parser is built f
 
 | # | Fact | Detail | Evidence |
 |---|------|--------|----------|
-| 1 | Broker | The camera runs Mosquitto itself: `192.168.2.224:1883`, MQTT credentials in `.env` (`$MQTT_USER`/`$MQTT_PASSWORD`). HTTP CGI uses **separate** basic-auth, also in `.env` (`$CGI_USER`/`$CGI_PASSWORD`). | live pub/sub + CGI |
+| 1 | Broker | The camera runs Mosquitto itself: `192.168.2.224:1883`, MQTT credentials in `.env` (`$MQTT_USER`/`$MQTT_PASSWORD`). HTTP CGI uses **separate** basic-auth, also in `.env` (`$CGI_USER`/`$CGI_PASSWORD`). **P4:** broker host decoupled from the camera — `$MQTT_BROKER` names any broker on the network (empty = the camera's own Mosquitto). | live pub/sub + CGI |
 | 2 | Topic layout | Prefix `cameras/224/`. State under `status/…`, commands at bare paths (`alarm/pushalarm`, `alarm/triggered/objects/manual`, `smarthome/mqtt/snapinterval`). | registry + live |
 | 3 | `status/alarm/triggered/triggers` (APIv2) | **Bitmask**: Area1=1, Area2=2, Area3=4, Area4=8, Area5=256, Area6=512, Area7=1024, Area8=2048, PIR=16, Input=32, Audio=64, Manual=128. Wiki table arithmetically confirmed live for 1, 8, 16, 64, 128. The doc's "Area6 & Audio = 567" row is a **typo** (512+64=576) → decode bitwise, never build a lookup dict from the doc table. | live probes + wiki |
 | 4 | `status/alarm/triggered` (APIv1) | Coarse signal only: `0`=idle, `1`=alarm, `99`=manual push (pushalarm → 99 with triggers=128). During CGI test injection it can echo scenario ids 1–10 — a test artifact, not real operation. Authoritative signal is `triggers`. | live |
@@ -233,7 +233,7 @@ the reason. Rejection is a normal, logged outcome, not an error. Limits live in
 | **P3** | actuation MCP with enforcement | agent requests a burst; second burst rejected + logged; device interval restored; decision recorded |
 | **P4** *(optional)* | multi-camera reasoning | `cameras.json` calibration (floor plan → positions/ids/neighbors); vicinity rediscovery; per-camera creds + `camera_id` routing; multi-camera burst | floor plan → annotated PNG + `cameras.json` + `.env` skeleton; agent re-discovers subject on a neighbor; concurrent burst to a distinct camera allowed + logged |
 
-## P4 — multi-camera reasoning & floor-plan calibration *(optional, spec'd not built)*
+## P4 — multi-camera reasoning & floor-plan calibration *(built 2026-12-19)*
 
 A second INSTAR unit was verified live on **2026-12-19**: it connects **as an MQTT
 client** to the original camera's broker and publishes under its own `cameras/<id>/…`
@@ -345,7 +345,8 @@ What makes a floor plan the agent can actually reason over (learned calibrating
   the original artwork were indistinguishable from camera marks. Use a style/colour the
   base plan never uses.
 - **Label every marker with its id as text** (`CAM_1`, …) — text is the most reliable
-  extraction anchor, far better than glyph orientation.
+  extraction anchor, far better than glyph orientation. Done in `Floor_Plan1.jpg`
+  ("Cam 1"/"Cam 2" labels, 2026-12-19) — future extractions anchor on those.
 - **Body + cone shape** conveys heading (like `Floor_Plan_Cam.jpg`); a labeled dot
   suffices if only position matters.
 - **Ship an unmarked control copy** (their `Floor_Plan_Template.jpg`). Diffing

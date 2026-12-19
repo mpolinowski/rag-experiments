@@ -25,19 +25,22 @@ pytestmark = pytest.mark.live
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_JPEG = PROJECT_ROOT / "tests" / "fixtures" / "snapshot_1.jpeg"
 
-# .env is this PoC's configuration source of truth (the same file the
-# CLIs load). override=False so an explicit shell export still wins; we
-# only need CAMERA_HOST plus the model defaults/overrides to be present.
-load_dotenv(PROJECT_ROOT / ".env", override=False)
+@pytest.fixture
+def live_env():
+    """Load .env for a live test; skip when no camera is configured.
 
-requires_camera = pytest.mark.skipif(
-    not os.environ.get("CAMERA_HOST"),
-    reason="live hardware gate (MISSION.md): CAMERA_HOST not set",
-)
+    The load happens here, never at module level: a module-level
+    load_dotenv() would run at collection time and leak the developer's
+    real .env into os.environ for the whole offline suite — that is how
+    a filled-in .env broke the broker-config tests once already.
+    override=False so an explicit shell export still wins.
+    """
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+    if not os.environ.get("CAMERA_HOST"):
+        pytest.skip("live hardware gate (MISSION.md): CAMERA_HOST not set")
 
 
-@requires_camera
-def test_live_strata_endpoint_responds():
+def test_live_strata_endpoint_responds(live_env):
     """The configured model endpoint answers a trivial text ping."""
     from netops_iot_alarmserver_agent.agent import make_model
     from netops_iot_alarmserver_agent.config import load_config
@@ -49,8 +52,7 @@ def test_live_strata_endpoint_responds():
     assert text, "model endpoint returned an empty response"
 
 
-@requires_camera
-def test_live_multimodal_stored_snapshot_accepted():
+def test_live_multimodal_stored_snapshot_accepted(live_env):
     """The stored snapshot fixture rides the Investigator's exact content
     format (text block + image block) and the endpoint accepts it."""
     from netops_iot_alarmserver_agent.agent import _image_block, make_model

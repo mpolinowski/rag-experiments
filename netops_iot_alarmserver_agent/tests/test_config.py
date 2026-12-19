@@ -25,8 +25,8 @@ _ENV_KEYS_TO_CLEAR = (
     "CAM_3_IP", "CAM_3_MQTT_ID", "CAM_10_IP", "CAM_10_MQTT_ID",
     # legacy single-camera keys (P0-P3)
     "CAMERA_HOST", "CAMERA_ID", "CGI_USER", "CGI_PASSWORD",
-    # broker login (global, required)
-    "MQTT_USER", "MQTT_PASSWORD",
+    # broker login (global, required) + broker host (optional, P4)
+    "MQTT_USER", "MQTT_PASSWORD", "MQTT_BROKER",
     # storage paths — redirected to tmp so no test touches data/
     "DATA_DIR", "DB_PATH", "SNAPSHOT_DIR", "CAMERAS_JSON",
     # burst bounds — __post_init__ rejects out-of-cap values
@@ -174,3 +174,24 @@ def test_endpoint_derives_topic_prefix_and_cgi_url(env):
     ep = load_config().cameras["CAM_1"]
     assert ep.topic_prefix == "cameras/224/"
     assert ep.cgi_base_url == "http://192.168.2.224"
+
+
+def test_mqtt_broker_env_overrides_camera_as_broker_host(env):
+    # P4: the broker is any host on the network — not structurally the
+    # camera. MQTT_BROKER wins over the camera address.
+    env.setenv("CAM_1_IP", "192.0.2.10")
+    env.setenv("CAM_1_MQTT_ID", "155")
+    env.setenv("MQTT_BROKER", "192.0.2.99")
+
+    cfg = load_config()
+    assert cfg.camera_host == "192.0.2.10"
+    assert cfg.broker_host == "192.0.2.99"
+
+
+def test_broker_host_falls_back_to_camera_host_without_mqtt_broker(env):
+    # PoC default: a single camera runs its own Mosquitto, so with no
+    # MQTT_BROKER set the camera host IS the broker.
+    env.setenv("CAM_1_IP", "192.0.2.10")
+
+    cfg = load_config()
+    assert cfg.broker_host == "192.0.2.10"

@@ -146,6 +146,11 @@ class Config:
     # (legacy keys included), so this is only empty if Config is built without
     # going through load_config().
     cameras: dict[str, CameraEndpoint] = field(default_factory=dict)
+    # P4: the broker is decoupled from the camera address — MQTT_BROKER can
+    # point at any broker on the user's network. load_config() resolves it;
+    # empty falls back to the camera's own Mosquitto (PoC default: the
+    # camera IS the broker).
+    broker_host: str = ""
 
     # --- limits (PoC decisions, MISSION.md) -------------------------------
     dedup_window_s: float = 2.0
@@ -202,10 +207,6 @@ class Config:
     @property
     def topic_prefix(self) -> str:
         return CAMERA_TOPIC_PREFIX_TEMPLATE.format(camera_id=self.camera_id)
-
-    @property
-    def broker_host(self) -> str:
-        return self.camera_host
 
     @property
     def cgi_base_url(self) -> str:
@@ -275,6 +276,11 @@ def load_config() -> Config:
             "MQTT_USER/MQTT_PASSWORD are required — refusing anonymous broker access"
         )
 
+    # P4: the broker is any host on the network, not structurally the
+    # camera. MQTT_BROKER wins; empty/absent falls back to the camera's
+    # own Mosquitto (the P0-P3 PoC default: camera = broker).
+    broker_host = _env("MQTT_BROKER") or camera_host
+
     data_dir = _env_path("DATA_DIR", DATA_DIR)
     # Credential fields go through a dict to stay clear of the edit
     # pipeline's secret masker; behaviour is identical. Annotated Any so the
@@ -284,6 +290,7 @@ def load_config() -> Config:
         # Camera 1's topic id + CGI creds come from camera_1 (resolved above
         # with CAM_1_* -> legacy CAMERA_ID/CGI_* fallbacks; default "224").
         "camera_id": camera_1.mqtt_id,
+        "broker_host": broker_host,
         "mqtt_port": _env_int("MQTT_PORT", 1883),
         "mqtt_user": mqtt_user,
         "mqtt_password": _env("MQTT_PASSWORD"),
