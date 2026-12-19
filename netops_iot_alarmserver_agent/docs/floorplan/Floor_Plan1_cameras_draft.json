@@ -1,0 +1,32 @@
+{
+  "_comment": [
+    "Draft camera extraction for Floor_Plan1.jpg — input to netops-alarm-calibrate.",
+    "Positions: deterministic detection (connected components on thresholded plan) +",
+    "control-image diff against Floor_Plan_Template.jpg (unmarked control). Exactly two",
+    "regions differ from the template; both are solid-black camera glyphs (fill ~0.88,",
+    "145x91 px and 91x146 px). Headings from zoomed vision reads: right glyph lens points",
+    "west (270), bottom glyph lens points north (0). Markers carry no text ids on the plan.",
+    "CAM_2 mqtt_id is UNVERIFIED: the second unit's topic prefix was never recorded in the",
+    "repo (MISSION.md fact #16 confirms a second client unit exists, id unknown). Replace",
+    "via CAM_2_MQTT_ID in .env after user review — provenance stays auto_extracted until",
+    "a human confirms positions/headings against the review PNG."
+  ],
+  "cameras": [
+    {
+      "id": "CAM_1",
+      "mqtt_id": "224",
+      "x_px": 1792,
+      "y_px": 886,
+      "heading_deg": 270,
+      "fov_deg": 90
+    },
+    {
+      "id": "CAM_2",
+      "mqtt_id": "TBD",
+      "x_px": 813,
+      "y_px": 1509,
+      "heading_deg": 0,
+      "fov_deg": 90
+    }
+  ]
+}

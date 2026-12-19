@@ -109,6 +109,9 @@ class TestGetDetectionResult:
     def test_returns_parsed_yolo_array(self, server, seeded_store):
         data = call(server, "get_detection_result", {"incident_id": seeded_store["incident_id"]})
         assert data["kind"] == "detection"
+        # P4: every evidence return carries the camera it belongs to, so the
+        # agent can attribute findings in a multi-camera fleet.
+        assert data["camera_id"] == "224"
         assert data["objects"] == [
             {"class": "person", "confidence": 0.81, "x": 100, "y": 50, "w": 80, "h": 200}
         ]
@@ -140,6 +143,7 @@ class TestGetSnapshots:
         server = mcp_evidence.create_server(store)
         data = call(server, "get_snapshots", {"incident_id": seeded_store["incident_id"]})
         assert data["count"] == 1
+        assert data["camera_id"] == "224"
         assert data["snapshots"][0]["path"].endswith("snap_1.jpeg")
 
     def test_caps_at_eight_paths(self, seeded_store, snapshot_file, store):
@@ -152,3 +156,71 @@ class TestGetSnapshots:
         server = mcp_evidence.create_server(store)
         data = call(server, "get_snapshots", {"incident_id": seeded_store["incident_id"]})
         assert data["count"] == 8
+
+
+def _fleet_file(tmp_path, content: str):
+    path = tmp_path / "cameras.json"
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+# Two cameras close enough to be each other's neighbours; geometry is
+# irrelevant to the tool (it only forwards the calibrated summary).
+_TWIN_FLEET = """
+{
+  "schema_version": 1,
+  "image_px": [1920, 1080],
+  "cameras": [
+    {"id": "CAM_1", "mqtt_id": "224", "position_norm": [0.9, 0.5],
+     "heading_deg": 270.0, "neighbors": ["CAM_2"]},
+    {"id": "CAM_2", "mqtt_id": "155", "position_norm": [0.8, 0.4],
+     "heading_deg": 0.0, "neighbors": ["CAM_1"]}
+  ]
+}
+"""
+
+
+class TestListCameras:
+    def test_fleet_returns_id_mqtt_id_neighbors_and_heading(self, seeded_store, tmp_path):
+        server = mcp_evidence.create_server(
+            seeded_store["store"], cameras_json=_fleet_file(tmp_path, _TWIN_FLEET)
+        )
+        data = call(server, "list_cameras", {})
+        assert data["count"] == 2
+        assert [c["id"] for c in data["cameras"]] == ["CAM_1", "CAM_2"]
+        cam1 = data["cameras"][0]
+        assert cam1["mqtt_id"] == "224"
+        assert cam1["neighbors"] == ["CAM_2"]
+        assert cam1["heading_deg"] == 270.0
+        # Summary only — raw geometry (position_norm) must not leak into the prompt path.
+        assert "position_norm" not in cam1
+
+    def test_missing_fleet_file_returns_note_not_error(self, seeded_store, tmp_path):
+        server = mcp_evidence.create_server(
+            seeded_store["store"], cameras_json=tmp_path / "no_such_cameras.json"
+        )
+        data = call(server, "list_cameras", {})
+        assert data["cameras"] == []
+        assert data["count"] == 0
+        assert "netops-alarm-calibrate" in data["note"]
+
+    def test_invalid_fleet_file_returns_error_dict(self, seeded_store, tmp_path):
+        server = mcp_evidence.create_server(
+            seeded_store["store"], cameras_json=_fleet_file(tmp_path, "{ not json")
+        )
+        data = call(server, "list_cameras", {})
+        assert data["cameras"] == []
+        assert "error" in data
+
+    def test_falls_back_to_configured_path_when_not_passed(self, seeded_store, tmp_path, monkeypatch):
+        # Callers that build the server without a fleet path still work:
+        # the tool resolves cameras.json from config on demand.
+        from types import SimpleNamespace
+
+        fleet = _fleet_file(tmp_path, _TWIN_FLEET)
+        monkeypatch.setattr(
+            mcp_evidence, "load_config", lambda: SimpleNamespace(cameras_json=fleet)
+        )
+        server = mcp_evidence.create_server(seeded_store["store"])
+        data = call(server, "list_cameras", {})
+        assert data["count"] == 2
