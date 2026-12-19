@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS actuations (
     id          INTEGER PRIMARY KEY,
     ts          REAL NOT NULL,
     incident_id INTEGER,
+    camera_id   TEXT,
     tool        TEXT NOT NULL,
     arguments   TEXT,
     granted     INTEGER NOT NULL,
@@ -128,6 +129,18 @@ class Store:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Idempotent ALTERs for DBs created before a column existed.
+
+        executescript(SCHEMA) uses CREATE TABLE IF NOT EXISTS, so an
+        existing table never gains new columns on its own — P4 added
+        actuations.camera_id and old evidence DBs need the ALTER.
+        """
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(actuations)")}
+        if "camera_id" not in cols:
+            conn.execute("ALTER TABLE actuations ADD COLUMN camera_id TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -476,18 +489,21 @@ class Store:
             row = conn.execute("SELECT MAX(ts) AS ts FROM snapshots").fetchone()
         return float(row["ts"]) if row and row["ts"] is not None else None
 
-    def latest_state_payload(self, suffix: str) -> dict[str, Any] | None:
+    def latest_state_payload(
+        self, suffix: str, *, camera_id: str | None = None
+    ) -> dict[str, Any] | None:
         """Parsed payload of the newest state event for a topic suffix —
-        e.g. the retained snapinterval the camera republishes."""
+        e.g. the retained snapinterval the camera republishes. With
+        ``camera_id``, only that camera's topics are considered (P4: a
+        neighbour burst must not read another camera's interval)."""
+        sql = "SELECT payload FROM events WHERE kind = 'state' AND suffix = ?"
+        params: list[Any] = [suffix]
+        if camera_id is not None:
+            sql += " AND topic LIKE ?"
+            params.append(f"cameras/{camera_id}/%")
+        sql += " ORDER BY id DESC LIMIT 1"
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT payload FROM events
-                WHERE kind = 'state' AND suffix = ?
-                ORDER BY id DESC LIMIT 1
-                """,
-                (suffix,),
-            ).fetchone()
+            row = conn.execute(sql, params).fetchone()
         if row is None or row["payload"] is None:
             return None
         try:
@@ -513,17 +529,26 @@ class Store:
         ts: float,
         result: dict[str, Any] | None = None,
         limit_name: str | None = None,
+        camera_id: str | None = None,
     ) -> int:
+        """Log one actuation request (granted or rejected).
+
+        ``camera_id`` is the target camera's MQTT id when the request was
+        aimed at a specific device (P4 neighbour bursts); NULL means the
+        incident's own camera — the pre-P4 convention.
+        """
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO actuations
-                    (ts, incident_id, tool, arguments, granted, result, limit_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (ts, incident_id, camera_id, tool, arguments, granted,
+                     result, limit_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
                     incident_id,
+                    camera_id,
                     tool,
                     json.dumps(arguments, sort_keys=True),
                     int(granted),
@@ -559,8 +584,16 @@ class Store:
             clauses.append("incident_id = ?")
             params.append(incident_id)
         if camera_id is not None:
-            clauses.append("incident_id IN (SELECT id FROM incidents WHERE camera_id = ?)")
-            params.append(camera_id)
+            # Prefer the actuation row's own camera_id (targeted bursts,
+            # P4); NULL rows predate that column and fall back to the
+            # incident's own camera — the pre-P4 convention.
+            clauses.append(
+                "(camera_id = ?"
+                " OR (camera_id IS NULL"
+                "     AND incident_id IN (SELECT id FROM incidents"
+                "                        WHERE camera_id = ?)))"
+            )
+            params.extend([camera_id, camera_id])
         with self._connect() as conn:
             row = conn.execute(
                 f"""
@@ -573,18 +606,36 @@ class Store:
         return dict(row) if row is not None else None
 
     def count_granted_actuations(
-        self, tool: str, *, camera_id: str, since_ts: float
+        self,
+        tool: str,
+        *,
+        camera_id: str,
+        since_ts: float,
+        incident_id: int | None = None,
     ) -> int:
-        """Granted actuations of one tool for one camera since a timestamp
-        (rate-limit check; camera scope comes from the incident row)."""
+        """Granted actuations of one tool since a timestamp (rate-limit
+        check). With ``incident_id`` the count is per (incident, camera):
+        a second incident on the same camera gets its own budget. Camera
+        scope prefers the actuation row's own ``camera_id`` (targeted
+        bursts, P4); NULL rows fall back to the incident's camera."""
+        clauses = ["a.tool = ?", "a.granted = 1", "a.ts >= ?"]
+        params: list[Any] = [tool, since_ts]
+        if incident_id is not None:
+            clauses.append("a.incident_id = ?")
+            params.append(incident_id)
+        clauses.append(
+            "(a.camera_id = ?"
+            " OR (a.camera_id IS NULL AND i.camera_id = ?))"
+        )
+        params.extend([camera_id, camera_id])
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) FROM actuations a
                 JOIN incidents i ON i.id = a.incident_id
-                WHERE a.tool = ? AND a.granted = 1 AND i.camera_id = ? AND a.ts >= ?
+                WHERE {' AND '.join(clauses)}
                 """,
-                (tool, camera_id, since_ts),
+                params,
             ).fetchone()
         return int(row[0])
 

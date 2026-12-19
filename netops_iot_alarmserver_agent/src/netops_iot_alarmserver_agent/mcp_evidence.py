@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
 
+from .cameras import load_fleet, summary_for_context
 from .config import load_config
 from .store import Store
 
@@ -63,8 +65,13 @@ def _row_brief(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def create_server(store: Store) -> FastMCP:
-    """Build the evidence server over one explicit Store instance."""
+def create_server(store: Store, cameras_json: Path | None = None) -> FastMCP:
+    """Build the evidence server over one explicit Store instance.
+
+    ``cameras_json`` is the calibrated fleet-model path. When omitted the
+    server resolves it from config at call time, so tests can inject a tmp
+    path explicitly while production keeps the configured default.
+    """
 
     server = FastMCP("netops-alarm-evidence")
 
@@ -180,6 +187,7 @@ def create_server(store: Store) -> FastMCP:
         if not rows:
             return {
                 "incident_id": int(incident["id"]),
+                "camera_id": str(incident["camera_id"]),
                 "objects": [],
                 "note": "no detection array recorded for this camera yet",
             }
@@ -193,6 +201,7 @@ def create_server(store: Store) -> FastMCP:
         objects = (decoded or {}).get("objects", []) if isinstance(decoded, dict) else []
         return {
             "incident_id": int(incident["id"]),
+            "camera_id": str(incident["camera_id"]),
             "ts_recv": newest["ts_recv"],
             "kind": newest["kind"],
             "objects": objects,
@@ -216,16 +225,55 @@ def create_server(store: Store) -> FastMCP:
         snaps = _snapshot_paths(incident)
         return {
             "incident_id": int(incident["id"]),
+            "camera_id": str(incident["camera_id"]),
             "count": len(snaps),
             "snapshots": snaps,
         }
+
+    @server.tool
+    def list_cameras() -> dict[str, Any]:
+        """The calibrated camera fleet: id, mqtt_id, neighbours, heading.
+
+        Use this to find which cameras sit near an alarming one BEFORE
+        bursting them to re-discover the subject. Vicinity is the signal
+        that matters; heading only orders the burst. Geometry lives in the
+        calibrated fleet model (cameras.json), never in prompt text.
+
+        Neighbours are precomputed at calibration time (normalised pixel
+        distance within the cutoff). An empty list means the floor plan has
+        not been calibrated yet; run netops-alarm-calibrate first.
+        """
+        path = cameras_json
+        if path is None:
+            # Fall back to the configured path so callers that did not pass
+            # one still work; a misconfigured env degrades to "not found".
+            try:
+                path = load_config().cameras_json
+            except Exception:
+                path = None
+        if path is None or not Path(path).exists():
+            return {
+                "cameras": [],
+                "count": 0,
+                "note": "cameras.json not found; run netops-alarm-calibrate first",
+            }
+        try:
+            fleet = load_fleet(path)
+        except Exception as exc:
+            return {
+                "cameras": [],
+                "count": 0,
+                "error": f"could not read cameras.json: {exc}",
+            }
+        return {"cameras": summary_for_context(fleet), "count": len(fleet.cameras)}
 
     return server
 
 
 def default_server() -> FastMCP:
     """Server over the configured evidence store (stdio entry point)."""
-    return create_server(Store(load_config().db_path))
+    config = load_config()
+    return create_server(Store(config.db_path), cameras_json=config.cameras_json)
 
 
 def main() -> None:

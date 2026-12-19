@@ -14,6 +14,7 @@ dependencies = [
     "langchain-openai>=1.8.5",
     "langgraph>=1.2.24",
     "paho-mqtt>=2.1,<3",
+    "pillow>=10.1",
     "pydantic>=2.10",
     "python-dotenv>=1.2.4",
 ]
@@ -27,6 +28,7 @@ dev = [
 netops-alarm-watch = "netops_iot_alarmserver_agent.main:watch_main"
 netops-alarm-rules = "netops_iot_alarmserver_agent.main:rules_main"
 netops-alarm-evidence-mcp = "netops_iot_alarmserver_agent.mcp_evidence:main"
+netops-alarm-calibrate = "netops_iot_alarmserver_agent.calibration:main"
 
 [build-system]
 requires = ["uv_build>=0.13.12,<0.14.0"]

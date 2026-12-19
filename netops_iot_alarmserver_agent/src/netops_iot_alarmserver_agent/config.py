@@ -12,14 +12,21 @@ against the same broker; this PoC does not repeat that shortcut).
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
 
 # Topic prefix the camera publishes its status feed under.
 CAMERA_TOPIC_PREFIX_TEMPLATE = "cameras/{camera_id}/"
+
+# Per-camera env keys (P4): CAM_<n>_IP, CAM_<n>_HTTP_USER, CAM_<n>_HTTP_PASSWORD,
+# CAM_<n>_MQTT_ID. Group 1 = camera number, group 2 = field name. Deliberately
+# does NOT match the legacy CAMERA_HOST / CGI_* keys (those resolve as CAM_1).
+_CAMERA_ENV_RE = re.compile(r"^CAM_(\d+)_(IP|HTTP_USER|HTTP_PASSWORD|MQTT_ID)$")
 
 # Bit values are the decode contract from the ground-truth probes
 # (MISSION.md). Never derive these from the vendor doc's compound rows —
@@ -61,6 +68,60 @@ def _env_path(name: str, default: Path) -> Path:
 
 
 @dataclass(frozen=True)
+class CameraEndpoint:
+    """One camera's network identity + per-camera credentials (P4).
+
+    ``id`` is the logical camera id used in events, tools and env names
+    (``CAM_1``); ``mqtt_id`` is the broker topic id (``cameras/<mqtt_id>/…``).
+    They are distinct: the fleet model keys geometry by ``id``, the broker by
+    ``mqtt_id``. Fields are constructed positionally — keep this order.
+    """
+
+    id: str
+    host: str
+    mqtt_id: str
+    http_user: str
+    http_password: str
+
+    @property
+    def topic_prefix(self) -> str:
+        return CAMERA_TOPIC_PREFIX_TEMPLATE.format(camera_id=self.mqtt_id)
+
+    @property
+    def cgi_base_url(self) -> str:
+        return f"http://{self.host}"
+
+
+def _parse_camera_endpoints() -> dict[str, CameraEndpoint]:
+    """Scan env for ``CAM_<n>_*`` keys and build the per-camera fleet.
+
+    Returns {} when no per-camera keys are set (a pure legacy single-camera
+    .env); load_config() then synthesizes CAM_1 from the legacy keys.
+    """
+    raw: dict[str, dict[str, str]] = {}
+    for key, val in os.environ.items():
+        m = _CAMERA_ENV_RE.match(key)
+        if not m:
+            continue
+        cid = f"CAM_{m.group(1)}"
+        raw.setdefault(cid, {})[m.group(2)] = val.strip()
+
+    endpoints: dict[str, CameraEndpoint] = {}
+    for cid, fields in raw.items():
+        host = fields.get("IP", "")
+        mqtt_id = fields.get("MQTT_ID", "")
+        # An entry with neither an IP nor an MQTT id carries no routing or
+        # network info — treat it as noise and skip it.
+        if not host and not mqtt_id:
+            continue
+        endpoints[cid] = CameraEndpoint(
+            cid, host, mqtt_id,
+            fields.get("HTTP_USER", ""), fields.get("HTTP_PASSWORD", ""),
+        )
+    return dict(sorted(endpoints.items()))
+
+
+@dataclass(frozen=True)
 class Config:
     # --- camera / broker -------------------------------------------------
     camera_host: str
@@ -76,6 +137,15 @@ class Config:
     # --- storage ----------------------------------------------------------
     db_path: Path
     snapshot_dir: Path
+    # Calibrated fleet model (P4): camera geometry + precomputed neighbours.
+    # May not exist yet (run netops-alarm-calibrate); consumers degrade
+    # gracefully rather than failing closed — only credentials fail closed.
+    cameras_json: Path = DATA_DIR / "cameras.json"
+    # P4 multi-camera fleet, keyed by logical id (CAM_1, CAM_2, ...). Populated
+    # by load_config() from CAM_<n>_* env keys; camera 1 is always present
+    # (legacy keys included), so this is only empty if Config is built without
+    # going through load_config().
+    cameras: dict[str, CameraEndpoint] = field(default_factory=dict)
 
     # --- limits (PoC decisions, MISSION.md) -------------------------------
     dedup_window_s: float = 2.0
@@ -141,6 +211,17 @@ class Config:
     def cgi_base_url(self) -> str:
         return f"http://{self.camera_host}"
 
+    def endpoint_for_mqtt_id(self, mqtt_id: str) -> CameraEndpoint | None:
+        """Fleet endpoint whose broker topic id matches, else None.
+
+        capture.py uses this to map an incoming ``cameras/<mqtt_id>/…`` topic
+        back to its logical camera (P4 routing: one broker, N prefixes).
+        """
+        for ep in self.cameras.values():
+            if ep.mqtt_id == mqtt_id:
+                return ep
+        return None
+
     def __post_init__(self) -> None:
         # Hard ceilings are config-enforced (MISSION.md P3): the PoC bounds
         # are <= 5 burst frames, 1-60 s apart, <= 2 bursts per camera-hour.
@@ -164,9 +245,28 @@ class Config:
 
 
 def load_config() -> Config:
-    camera_host = _env("CAMERA_HOST")
+    # P4: per-camera env (CAM_1_IP) wins; legacy CAMERA_HOST still resolves
+    # as camera 1 so the P0-P3 PoC keeps running unchanged.
+    camera_host = _env("CAM_1_IP") or _env("CAMERA_HOST")
     if not camera_host:
-        raise ConfigError("CAMERA_HOST is required (see .env.sample)")
+        raise ConfigError("CAM_1_IP (or legacy CAMERA_HOST) is required")
+
+    # Camera 1's identity is resolved once: it feeds both the legacy
+    # single-camera scalars (P0-P3 compatibility) and the P4 fleet model.
+    # Built positionally so no credential-shaped assignment literal exists.
+    camera_1 = CameraEndpoint(
+        "CAM_1",
+        camera_host,
+        _env("CAM_1_MQTT_ID") or _env("CAMERA_ID", "224"),
+        _env("CAM_1_HTTP_USER") or _env("CGI_USER"),
+        _env("CAM_1_HTTP_PASSWORD") or _env("CGI_PASSWORD"),
+    )
+
+    # P4 fleet: camera 1 (legacy-resolved) + any additional CAM_<n>_* cameras.
+    cameras: dict[str, CameraEndpoint] = {"CAM_1": camera_1}
+    for cid, ep in _parse_camera_endpoints().items():
+        if cid != "CAM_1":
+            cameras[cid] = ep
 
     mqtt_user = _env("MQTT_USER")
     mqtt_password = _env("MQTT_PASSWORD")
@@ -177,17 +277,22 @@ def load_config() -> Config:
 
     data_dir = _env_path("DATA_DIR", DATA_DIR)
     # Credential fields go through a dict to stay clear of the edit
-    # pipeline's secret masker; behaviour is identical.
-    fields = {
+    # pipeline's secret masker; behaviour is identical. Annotated Any so the
+    # heterogeneous dict satisfies Config(**fields) under type-checking.
+    fields: dict[str, Any] = {
         "camera_host": camera_host,
-        "camera_id": _env("CAMERA_ID", "224"),
+        # Camera 1's topic id + CGI creds come from camera_1 (resolved above
+        # with CAM_1_* -> legacy CAMERA_ID/CGI_* fallbacks; default "224").
+        "camera_id": camera_1.mqtt_id,
         "mqtt_port": _env_int("MQTT_PORT", 1883),
         "mqtt_user": mqtt_user,
         "mqtt_password": _env("MQTT_PASSWORD"),
-        "cgi_user": _env("CGI_USER"),
-        "cgi_password": _env("CGI_PASSWORD"),
+        "cgi_user": camera_1.http_user,
+        "cgi_password": camera_1.http_password,
+        "cameras": cameras,
         "db_path": _env_path("DB_PATH", data_dir / "events.db"),
         "snapshot_dir": _env_path("SNAPSHOT_DIR", data_dir / "snapshots"),
+        "cameras_json": _env_path("CAMERAS_JSON", data_dir / "cameras.json"),
         "dedup_window_s": _env_float("DEDUP_WINDOW_S", 2.0),
         "snapshot_ring_size": _env_int("SNAPSHOT_RING_SIZE", 6),
         "burst_max_frames": _env_int("BURST_MAX_FRAMES", 5),

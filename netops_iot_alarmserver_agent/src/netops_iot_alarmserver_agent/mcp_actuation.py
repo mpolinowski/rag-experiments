@@ -20,9 +20,13 @@ Fail-closed rules (MISSION.md P3):
   per-camera is deliberately stronger — two incidents on one camera
   could otherwise both drive snapinterval and their restores would
   fight, leaving the device borrowed-never-owned invariant broken.
-  Per-camera subsumes per-incident.) Rate limit:
-  config.burst_max_per_hour granted bursts per camera per rolling
-  hour.
+  Per-camera subsumes per-incident.) A burst may be aimed at another
+  camera (P4 neighbour bursts: the ``camera_id`` argument names the
+  target by logical id like ``CAM_2`` or MQTT id like ``155``; the
+  default is the incident's own camera). Rate limit:
+  config.burst_max_per_hour granted bursts per (incident, camera) per
+  rolling hour — a neighbour burst spends the target camera's budget,
+  and a second incident gets its own budget.
 - Manual detection: publishes ``{"val": "movingobjects"}`` to the
   camera's manual-trigger topic and waits (bounded) for the
   ``detection_manual`` echo. One lease per incident.
@@ -183,10 +187,14 @@ class Actuator:
             "actuation_id": actuation_id,
         }
 
-    def _current_snap_interval(self) -> int:
-        """The device's normal interval: the retained state topic wins,
-        config default is the fallback when no state event exists yet."""
-        payload = self._store.latest_state_payload(SNAPINTERVAL_STATUS_SUFFIX)
+    def _current_snap_interval(self, camera_id: str) -> int:
+        """The target camera's normal interval: the retained state topic
+        wins, config default is the fallback when no state event exists
+        yet. Scoped to the target camera (P4) — a neighbour burst must
+        restore the neighbour's interval, not the alarming camera's."""
+        payload = self._store.latest_state_payload(
+            SNAPINTERVAL_STATUS_SUFFIX, camera_id=camera_id
+        )
         if payload is not None:
             val = payload.get("val")
             if val is not None:
@@ -195,6 +203,29 @@ class Actuator:
                 except (TypeError, ValueError):
                     pass
         return int(self._config.snap_interval_s)
+
+    def _resolve_target_camera(
+        self, requested: str | None, incident_camera: str
+    ) -> str | None:
+        """Resolve a burst's target camera to an MQTT id (P4).
+
+        ``requested`` may be a logical fleet id (``CAM_2``) or an MQTT id
+        (``155``); ``None`` (or empty) means the incident's own camera.
+        Returns None when the configured fleet exists but does not contain
+        the requested camera. With no fleet configured at all, any
+        requested id is taken as an MQTT id — topics are built from the id
+        alone, and the PoC must keep working without cameras.json.
+        """
+        if requested is None or not str(requested).strip():
+            return incident_camera
+        req = str(requested).strip()
+        fleet = getattr(self._config, "cameras", None) or {}
+        for cam_id, endpoint in fleet.items():
+            if cam_id == req or str(getattr(endpoint, "mqtt_id", "")) == req:
+                return str(endpoint.mqtt_id)
+        if not fleet:
+            return req
+        return None
 
     def _poll_frames(self, *, start_ts: float, want: int, deadline: float) -> list[dict[str, Any]]:
         """Default frame source: poll the store's snapshot rows (written by
@@ -210,15 +241,26 @@ class Actuator:
     # -- tool 1: snapshot burst ----------------------------------------------
 
     def request_snapshot_burst(
-        self, incident_id: int, count: int, interval_s: float
+        self,
+        incident_id: int,
+        count: int,
+        interval_s: float,
+        *,
+        camera_id: str | None = None,
     ) -> dict[str, Any]:
         """Burst `count` frames `interval_s` apart, then restore the
-        camera's normal snapinterval. Every rejection path logs a row."""
+        camera's normal snapinterval. Every rejection path logs a row.
+
+        ``camera_id`` optionally aims the burst at another camera (P4
+        neighbour bursts): a logical fleet id like ``CAM_2`` or an MQTT id
+        like ``155``. Defaults to the incident's own camera.
+        """
         cfg = self._config
         arguments = {
             "incident_id": incident_id,
             "count": count,
             "interval_s": interval_s,
+            "camera_id": camera_id,
         }
 
         # 1. Bounds — config ceilings, checked before anything else.
@@ -256,7 +298,20 @@ class Actuator:
                 reason=f"incident {incident_id} not found",
                 limit_name="incident_not_found",
             )
-        camera_id = str(incident["camera_id"])
+        camera_id = self._resolve_target_camera(
+            camera_id, str(incident["camera_id"])
+        )
+        if camera_id is None:
+            return self._reject(
+                incident_id=incident_id,
+                tool=TOOL_SNAPSHOT_BURST,
+                arguments=arguments,
+                reason=(
+                    f"camera {arguments['camera_id']!r} is not in the "
+                    "configured fleet"
+                ),
+                limit_name="unknown_camera",
+            )
 
         # 3. Lease: one burst in flight per camera, bounded by TTL.
         now = self._clock()
@@ -274,11 +329,14 @@ class Actuator:
                 limit_name="burst_lease",
             )
 
-        # 4. Rate limit: granted bursts per camera per rolling hour.
+        # 4. Rate limit: granted bursts per (incident, camera) per rolling
+        # hour — each incident gets its own budget on the same camera, and
+        # a neighbour burst spends the target camera's budget (P4).
         recent = self._store.count_granted_actuations(
             TOOL_SNAPSHOT_BURST,
             camera_id=camera_id,
             since_ts=now - RATE_WINDOW_S,
+            incident_id=incident_id,
         )
         if recent >= cfg.burst_max_per_hour:
             return self._reject(
@@ -296,17 +354,21 @@ class Actuator:
         #    crash mid-burst leaves an in-flight row (and its lease).
         actuation_id = self._store.record_actuation(
             incident_id=incident_id,
+            camera_id=camera_id,
             tool=TOOL_SNAPSHOT_BURST,
             arguments=arguments,
             granted=True,
             ts=now,
         )
 
-        previous_interval = self._current_snap_interval()
+        previous_interval = self._current_snap_interval(camera_id)
         start_ts = now
+        # For the incident's own camera this is byte-identical to
+        # self._topic(...); for a neighbour burst it routes to the target.
+        target_prefix = f"cameras/{camera_id}/"
         try:
             self._publisher.publish(
-                self._topic(SNAPINTERVAL_SET_SUFFIX),
+                f"{target_prefix}{SNAPINTERVAL_SET_SUFFIX}",
                 json.dumps({"val": str(int(interval_s))}),
             )
         except Exception as exc:
@@ -335,7 +397,7 @@ class Actuator:
             restored = True
             try:
                 self._publisher.publish(
-                    self._topic(SNAPINTERVAL_SET_SUFFIX),
+                    f"{target_prefix}{SNAPINTERVAL_SET_SUFFIX}",
                     json.dumps({"val": str(previous_interval)}),
                 )
             except Exception as exc:
@@ -521,13 +583,23 @@ def create_actuation_server(actuator: Actuator) -> FastMCP:
     mcp = FastMCP("netops-alarm-actuation")
 
     @mcp.tool
-    def request_snapshot_burst(incident_id: int, count: int, interval_s: float) -> dict[str, Any]:
+    def request_snapshot_burst(
+        incident_id: int,
+        count: int,
+        interval_s: float,
+        camera_id: str | None = None,
+    ) -> dict[str, Any]:
         """Request a bounded snapshot burst for an incident: 1..burst_max_frames
         frames, interval_s seconds apart (1..60). The camera's normal snap
         interval is restored automatically afterwards. Rejected requests
         (lease held, rate limit, out-of-bounds arguments) return a reason
-        and are logged; nothing here can exceed the configured ceilings."""
-        return actuator.request_snapshot_burst(incident_id, count, interval_s)
+        and are logged; nothing here can exceed the configured ceilings.
+        camera_id optionally aims the burst at another camera of the same
+        floor plan — a logical id like CAM_2 or an MQTT id like 155; omit
+        it to burst the incident's own camera."""
+        return actuator.request_snapshot_burst(
+            incident_id, count, interval_s, camera_id=camera_id
+        )
 
     @mcp.tool
     def run_manual_detection(incident_id: int) -> dict[str, Any]:

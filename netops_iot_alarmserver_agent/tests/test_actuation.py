@@ -21,7 +21,7 @@ from fastmcp import FastMCP
 from fastmcp.client import Client, FastMCPTransport
 
 from netops_iot_alarmserver_agent import mcp_actuation
-from netops_iot_alarmserver_agent.config import Config, ConfigError
+from netops_iot_alarmserver_agent.config import CameraEndpoint, Config, ConfigError
 from netops_iot_alarmserver_agent.parser import AlarmEvent
 from netops_iot_alarmserver_agent.store import (
     STATUS_NEEDS_HUMAN,
@@ -790,3 +790,251 @@ class TestMissionGate:
         resolve_rows = actuation_rows(store, mcp_actuation.TOOL_RESOLVE_INCIDENT)
         assert len(resolve_rows) == 1
         assert resolve_rows[0]["granted"] == 1
+
+
+# ---------------------------------------------------------------------------
+# P4 — camera-targeted bursts. The burst tool may aim at another camera of
+# the fleet (logical id like CAM_2 or MQTT id like 155); the lease follows
+# the target device, the rate ceiling is per (incident, camera), and the
+# snapinterval read/restore is scoped to the target camera.
+# ---------------------------------------------------------------------------
+
+
+FLEET = {
+    "CAM_1": CameraEndpoint("CAM_1", "192.0.2.10", "224", "cu", "pw"),
+    "CAM_2": CameraEndpoint("CAM_2", "192.0.2.11", "155", "cu", "pw"),
+}
+
+
+def seed_state_event(
+    store: Store, camera_id: str, suffix: str, val: str, ts: float
+) -> None:
+    """State event on a specific camera's topic (make_event is own-camera)."""
+    store.insert_event(
+        AlarmEvent(
+            kind="state",
+            camera_id=camera_id,
+            topic=f"cameras/{camera_id}/{suffix}",
+            suffix=suffix,
+            ts_recv=ts,
+            payload={"val": val},
+            decoded=None,
+            content_hash=f"h-state-{camera_id}-{ts}",
+        )
+    )
+
+
+def make_incident(store: Store, camera_id: str, ts: float, detail: str = "d") -> int:
+    return store.create_incident(
+        rule="person_flag",
+        camera_id=camera_id,
+        severity="warning",
+        detail=detail,
+        ts=ts,
+    )
+
+
+class TestCameraTargetedBursts:
+    def test_default_burst_targets_incident_camera_without_fleet(self, tmp_path):
+        # GIVEN a single-camera store with no fleet configured — P4 must
+        # degrade gracefully:
+        store = Store(tmp_path / "evidence.db")
+        incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
+        clock = FakeClock()
+        seed_snapinterval_state(store, val="10")
+        seed_frames(store, count=2, start_ts=clock())
+        actuator, publisher = make_actuator(store, make_config(tmp_path), clock)
+
+        # WHEN a burst runs without a camera argument:
+        result = actuator.request_snapshot_burst(incident_id, count=2, interval_s=2)
+
+        # THEN everything stays on the incident's own camera, and the audit
+        # row records the resolved target:
+        assert result["status"] == "completed"
+        assert result["interval_before"] == 10
+        assert publisher.published == [
+            (f"{PREFIX}{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "2"}'),
+            (f"{PREFIX}{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "10"}'),
+        ]
+        rows = actuation_rows(store, mcp_actuation.TOOL_SNAPSHOT_BURST)
+        granted = [r for r in rows if r["granted"] == 1]
+        assert len(granted) == 1
+        assert granted[0]["camera_id"] == CAMERA_ID
+
+    def test_neighbour_burst_publishes_to_target_camera(self, tmp_path):
+        # GIVEN a two-camera fleet, an incident on CAM_1 (224), CAM_2 (155)
+        # reporting interval 7 and CAM_1 reporting 10 — seeded neighbour
+        # FIRST so an unscoped read would pick CAM_1's value instead:
+        store = Store(tmp_path / "evidence.db")
+        incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
+        clock = FakeClock()
+        seed_state_event(
+            store, "155", mcp_actuation.SNAPINTERVAL_STATUS_SUFFIX, "7", TS0 - 50
+        )
+        seed_snapinterval_state(store, val="10")
+        seed_frames(store, count=2, start_ts=clock())
+        actuator, publisher = make_actuator(
+            store, make_config(tmp_path, cameras=FLEET), clock
+        )
+
+        # WHEN the burst is aimed at CAM_2 by logical id:
+        result = actuator.request_snapshot_burst(
+            incident_id, count=2, interval_s=2, camera_id="CAM_2"
+        )
+
+        # THEN both snapinterval writes go to CAM_2's topics, the burst
+        # read CAM_2's own interval (7, not CAM_1's 10), and the audit row
+        # records the target camera:
+        assert result["status"] == "completed"
+        assert result["interval_before"] == 7
+        assert publisher.published == [
+            (f"cameras/155/{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "2"}'),
+            (f"cameras/155/{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "7"}'),
+        ]
+        rows = actuation_rows(store, mcp_actuation.TOOL_SNAPSHOT_BURST)
+        granted = [r for r in rows if r["granted"] == 1]
+        assert len(granted) == 1
+        assert granted[0]["camera_id"] == "155"
+
+    def test_neighbour_burst_accepts_mqtt_id(self, tmp_path):
+        # GIVEN the same fleet:
+        store = Store(tmp_path / "evidence.db")
+        incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
+        clock = FakeClock()
+        seed_frames(store, count=2, start_ts=clock())
+        actuator, publisher = make_actuator(
+            store, make_config(tmp_path, cameras=FLEET), clock
+        )
+
+        # WHEN the burst names the target by MQTT id instead:
+        result = actuator.request_snapshot_burst(
+            incident_id, count=2, interval_s=2, camera_id="155"
+        )
+
+        # THEN it routes identically:
+        assert result["status"] == "completed"
+        assert publisher.published[0][0] == (
+            f"cameras/155/{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}"
+        )
+
+    def test_unknown_camera_is_rejected(self, tmp_path):
+        # GIVEN a fleet that does not contain CAM_9:
+        store = Store(tmp_path / "evidence.db")
+        incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
+        clock = FakeClock()
+        actuator, publisher = make_actuator(
+            store, make_config(tmp_path, cameras=FLEET), clock
+        )
+
+        # WHEN the burst aims at an unknown camera:
+        result = actuator.request_snapshot_burst(
+            incident_id, count=2, interval_s=2, camera_id="CAM_9"
+        )
+
+        # THEN it is rejected before anything is published, and the
+        # rejection lands in the audit trail:
+        assert result["status"] == "rejected"
+        assert result["limit"] == "unknown_camera"
+        assert publisher.published == []
+        rows = actuation_rows(store, mcp_actuation.TOOL_SNAPSHOT_BURST)
+        assert len(rows) == 1
+        assert rows[0]["granted"] == 0
+        assert rows[0]["limit_name"] == "unknown_camera"
+
+    def test_no_fleet_falls_back_to_mqtt_id(self, tmp_path):
+        # GIVEN no fleet configured and CAM_1's state saying 10 while the
+        # config default is 5 — a scoped read for 155 must find nothing:
+        store = Store(tmp_path / "evidence.db")
+        incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
+        clock = FakeClock()
+        seed_snapinterval_state(store, val="10")
+        seed_frames(store, count=2, start_ts=clock())
+        actuator, publisher = make_actuator(
+            store, make_config(tmp_path, snap_interval_s=5), clock
+        )
+
+        # WHEN the burst names an MQTT id with no fleet to resolve it:
+        result = actuator.request_snapshot_burst(
+            incident_id, count=2, interval_s=2, camera_id="155"
+        )
+
+        # THEN the id is taken as-is for routing, and the interval falls
+        # back to the config default (not CAM_1's retained 10):
+        assert result["status"] == "completed"
+        assert result["interval_before"] == 5
+        assert publisher.published == [
+            (f"cameras/155/{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "2"}'),
+            (f"cameras/155/{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "5"}'),
+        ]
+
+    def test_rate_ceiling_is_per_incident_camera(self, tmp_path):
+        # GIVEN the default budget (2/hour) already spent on incident A —
+        # completed rows, so no lease is held:
+        store = Store(tmp_path / "evidence.db")
+        ia = make_incident(store, CAMERA_ID, TS0 - 3, detail="a")
+        ib = make_incident(store, CAMERA_ID, TS0 - 2, detail="b")
+        clock = FakeClock()
+        for _ in range(2):
+            store.record_actuation(
+                incident_id=ia,
+                tool=mcp_actuation.TOOL_SNAPSHOT_BURST,
+                arguments={},
+                granted=True,
+                camera_id=CAMERA_ID,
+                ts=clock() - 60,
+                result={"status": "completed"},
+            )
+        seed_frames(store, count=2, start_ts=clock())
+        actuator, publisher = make_actuator(store, make_config(tmp_path), clock)
+
+        # WHEN incident A bursts again:
+        first = actuator.request_snapshot_burst(ia, count=2, interval_s=2)
+
+        # THEN it is rate-limited ...
+        assert first["status"] == "rejected"
+        assert first["limit"] == "burst_rate_limit"
+        assert publisher.published == []
+
+        # ... but incident B on the same camera still has its own budget:
+        second = actuator.request_snapshot_burst(ib, count=2, interval_s=2)
+        assert second["status"] == "completed"
+        rows = actuation_rows(store, mcp_actuation.TOOL_SNAPSHOT_BURST)
+        granted = [r for r in rows if r["granted"] == 1]
+        assert len(granted) == 3  # 2 seeded + incident B's burst
+        assert all(r["camera_id"] == CAMERA_ID for r in granted)
+
+    def test_lease_follows_the_target_camera(self, tmp_path):
+        # GIVEN an in-flight burst already holding the neighbour CAM_2:
+        store = Store(tmp_path / "evidence.db")
+        incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
+        clock = FakeClock()
+        store.record_actuation(
+            incident_id=incident_id,
+            tool=mcp_actuation.TOOL_SNAPSHOT_BURST,
+            arguments={},
+            granted=True,
+            ts=clock() - 10,
+            camera_id="155",
+        )
+        seed_frames(store, count=2, start_ts=clock())
+        actuator, publisher = make_actuator(
+            store, make_config(tmp_path, cameras=FLEET), clock
+        )
+
+        # WHEN another burst aims at CAM_2:
+        held = actuator.request_snapshot_burst(
+            incident_id, count=2, interval_s=2, camera_id="CAM_2"
+        )
+
+        # THEN it is lease-rejected — the lease follows the device ...
+        assert held["status"] == "rejected"
+        assert held["limit"] == "burst_lease"
+
+        # ... while the incident's own camera is still free:
+        own = actuator.request_snapshot_burst(incident_id, count=2, interval_s=2)
+        assert own["status"] == "completed"
+        assert publisher.published == [
+            (f"{PREFIX}{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "2"}'),
+        ] + [
+            (f"{PREFIX}{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}", '{"val": "10"}'),
+        ]

@@ -141,6 +141,7 @@ def make_config(tmp_path: Path, **overrides) -> Config:
         cgi_password="***",
         db_path=tmp_path / "evidence.db",
         snapshot_dir=tmp_path / "snapshots",
+        cameras_json=tmp_path / "cameras.json",
     )
     defaults.update(overrides)
     return Config(**defaults)
