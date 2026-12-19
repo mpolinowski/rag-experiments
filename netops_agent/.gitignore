@@ -1,0 +1,12 @@
+# evidence + runtime state — never commit
+data/
+*.db
+*.db-wal
+*.db-shm
+*.offset
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

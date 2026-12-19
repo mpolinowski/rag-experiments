@@ -1,0 +1,40 @@
+[project]
+name = "netops-agent"
+version = "0.1.0"
+description = "Netops PoC: nginx traffic capture -> SQLite evidence store -> deterministic rule engine -> LangGraph agent escalation over two MCP servers"
+readme = "README.md"
+authors = [
+    { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastmcp>=4.2.3",
+    "langchain>=1.5.2",
+    "langchain-core>=1.8.4",
+    "langchain-openai>=1.8.5",
+    "langgraph>=1.2.24",
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.2.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+netops-watch = "netops_agent.main:watch_main"
+netops-evidence-mcp = "netops_agent.mcp_evidence:main"
+netops-actions-mcp = "netops_agent.mcp_actions:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = [
+    "live: tests that need Docker or an LLM endpoint (deselected by default)",
+]
