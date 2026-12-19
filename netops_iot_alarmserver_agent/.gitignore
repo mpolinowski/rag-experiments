@@ -1,0 +1,17 @@
+# secrets + local briefs — never commit
+.env
+TASK.md
+
+# evidence + runtime state — never commit
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+*.egg-info/

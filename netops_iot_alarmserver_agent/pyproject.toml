@@ -1,0 +1,40 @@
+[project]
+name = "netops-iot-alarmserver-agent"
+version = "0.1.0"
+description = "NetOps PoC #2: INSTAR camera MQTT alarm feed -> SQLite evidence store -> deterministic rules -> bounded multimodal LangGraph investigator, with enforced actuation"
+readme = "README.md"
+authors = [
+    { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastmcp>=4.2.3",
+    "langchain>=1.5.2",
+    "langchain-core>=1.8.4",
+    "langchain-openai>=1.8.5",
+    "langgraph>=1.2.24",
+    "paho-mqtt>=2.1,<3",
+    "pydantic>=2.10",
+    "python-dotenv>=1.2.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+netops-alarm-watch = "netops_iot_alarmserver_agent.main:watch_main"
+netops-alarm-rules = "netops_iot_alarmserver_agent.main:rules_main"
+netops-alarm-evidence-mcp = "netops_iot_alarmserver_agent.mcp_evidence:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = [
+    "live: tests that need the camera, broker or LLM endpoint (deselected by default)",
+]

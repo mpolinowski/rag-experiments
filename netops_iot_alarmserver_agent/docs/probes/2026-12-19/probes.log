@@ -1,0 +1,18 @@
+[1] pushalarm 12:54:50
+[2] CGI active=1 object=1 (Area1 + Person) 12:54:55
+cmd="testmqtt";
+response="200";
+[3] CGI active=7 object=7 (Area1+PIR + Person+Animal+Vehicle) 12:55:00
+cmd="testmqtt";
+response="200";
+[4] CGI active=10 object=2 (Area4+PIR + Vehicle) 12:55:05
+cmd="testmqtt";
+response="200";
+[5] CGI active=6 object=0 (Audio, no object) 12:55:10
+cmd="testmqtt";
+response="200";
+[6] manual object detection 12:55:15
+[7] retained-check: fresh subscriber, 3s window 12:55:21
+cameras/224/status/alarm/triggered {"val":"0"}
+cameras/224/status/alarm/triggered/triggers {"val":"0"}
+cameras/224/status/alarm/triggered/object {"val":"0"}

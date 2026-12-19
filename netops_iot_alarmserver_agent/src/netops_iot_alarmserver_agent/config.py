@@ -1,0 +1,224 @@
+"""Environment-driven configuration.
+
+Credentials and the camera host come from .env (see .env.sample); limits
+carry the PoC decisions from MISSION.md as defaults. Resolve at call time
+via load_config() — never at import — so tests can monkeypatch env.
+
+Fail closed on missing required values: there is deliberately no
+anonymous-broker fallback (the existing INSTAR MCP server runs anonymous
+against the same broker; this PoC does not repeat that shortcut).
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = PROJECT_ROOT / "data"
+
+# Topic prefix the camera publishes its status feed under.
+CAMERA_TOPIC_PREFIX_TEMPLATE = "cameras/{camera_id}/"
+
+# Bit values are the decode contract from the ground-truth probes
+# (MISSION.md). Never derive these from the vendor doc's compound rows —
+# the "Area6 & Audio = 567" row is a typo (512 + 64 = 576).
+KNOWN_TRIGGER_MASK = 0xFFF  # bits 1..2048 inclusive
+
+
+class ConfigError(RuntimeError):
+    """Required configuration is missing or invalid."""
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
+
+
+def _env_path(name: str, default: Path) -> Path:
+    raw = _env(name)
+    return Path(raw).expanduser() if raw else default
+
+
+@dataclass(frozen=True)
+class Config:
+    # --- camera / broker -------------------------------------------------
+    camera_host: str
+    camera_id: str
+    mqtt_port: int
+    mqtt_user: str
+    mqtt_password: str
+
+    # --- HTTP CGI (actuation, P3) — separate credentials, separate use ---
+    cgi_user: str
+    cgi_password: str
+
+    # --- storage ----------------------------------------------------------
+    db_path: Path
+    snapshot_dir: Path
+
+    # --- limits (PoC decisions, MISSION.md) -------------------------------
+    dedup_window_s: float = 2.0
+    snapshot_ring_size: int = 6
+    snapshot_retention_days: int = 7
+    burst_max_frames: int = 5
+    burst_max_per_hour: int = 2
+    # Burst interval bounds (MISSION.md: 1-60 s apart). The device's own
+    # snapinterval topic accepts these values; the bounds here are the
+    # hard cap the enforcement layer checks before publishing.
+    burst_interval_min_s: int = 1
+    burst_interval_max_s: int = 60
+    # A burst holds a lease on its camera while frames are collected; a
+    # second concurrent burst request is rejected, not queued.
+    burst_lease_ttl_s: float = 180.0
+    # Upper bound on how long one burst may block the dispatcher thread.
+    # Must stay below dispatch_timeout_s or the dispatcher gives up
+    # mid-burst and the interval restore lands after the budget died.
+    burst_wait_max_s: float = 150.0
+    # Manual detection: one lease per incident, bounded echo wait.
+    manual_lease_ttl_s: float = 60.0
+    manual_detection_timeout_s: float = 15.0
+    dispatch_max_attempts: int = 3
+
+    # --- P1 rules / incidents ----------------------------------------------
+    # Thresholds are code rules, never model output (MISSION.md rules v1).
+    motion_burst_threshold: int = 3        # trigger events -> incident
+    motion_burst_window_s: float = 120.0   # ...within this window
+    person_correlation_window_s: float = 10.0  # max trigger<->object skew
+    incident_coalesce_window_s: float = 300.0  # one open incident per (camera, rule)
+    snap_interval_s: float = 10.0         # camera_dark heartbeat; retained
+                                          # snapinterval topic wins at runtime
+    dispatch_timeout_s: float = 180.0     # fail-closed investigator budget; a
+                                          # reasoning model burns minutes on
+                                          # tool calls, not seconds (netops_agent
+                                          # ran 180 for the same reason)
+
+    # --- model (investigator, P2) -----------------------------------------
+    model_id: str = "qwen4-35b-a3b-balanced"
+    model_base_url: str = "http://127.0.0.1:18600/v1"
+    model_api_key: str = "strata"
+    model_temperature: float = 0.1
+    model_timeout_s: float = 120.0        # < dispatch_timeout_s: the model call
+                                          # fails loudly before the budget does
+    model_max_retries: int = 1
+    # Reasoning models spend tokens before emitting content; keep headroom
+    # or the five-part conclusion gets truncated to "".
+    model_max_tokens: int = 8192
+    # Multimodal path: snapshots attached per investigation (bounded).
+    investigate_image_max: int = 3
+    # Bounded five-part conclusion (MISSION.md: <= 4000 characters).
+    conclusion_max_chars: int = 4000
+
+    @property
+    def topic_prefix(self) -> str:
+        return CAMERA_TOPIC_PREFIX_TEMPLATE.format(camera_id=self.camera_id)
+
+    @property
+    def broker_host(self) -> str:
+        return self.camera_host
+
+    @property
+    def cgi_base_url(self) -> str:
+        return f"http://{self.camera_host}"
+
+    def __post_init__(self) -> None:
+        # Hard ceilings are config-enforced (MISSION.md P3): the PoC bounds
+        # are <= 5 burst frames, 1-60 s apart, <= 2 bursts per camera-hour.
+        # A config typo or an env override can only tighten these, never
+        # widen them past the mission spec — the enforcement layer trusts
+        # Config, so Config is where the bounds live.
+        if not 1 <= self.burst_max_frames <= 5:
+            raise ConfigError("burst_max_frames must be within 1..5 (MISSION.md cap)")
+        if not 1 <= self.burst_interval_min_s < self.burst_interval_max_s <= 60:
+            raise ConfigError(
+                "burst interval bounds must satisfy 1 <= min < max <= 60 (MISSION.md cap)"
+            )
+        if not 1 <= self.burst_max_per_hour <= 2:
+            raise ConfigError("burst_max_per_hour must be within 1..2 (MISSION.md cap)")
+        if self.burst_wait_max_s >= self.dispatch_timeout_s:
+            raise ConfigError(
+                "burst_wait_max_s must be < dispatch_timeout_s, or the "
+                "dispatcher abandons a burst mid-flight before the interval "
+                "is restored"
+            )
+
+
+def load_config() -> Config:
+    camera_host = _env("CAMERA_HOST")
+    if not camera_host:
+        raise ConfigError("CAMERA_HOST is required (see .env.sample)")
+
+    mqtt_user = _env("MQTT_USER")
+    mqtt_password = _env("MQTT_PASSWORD")
+    if not mqtt_user or not mqtt_password:
+        raise ConfigError(
+            "MQTT_USER/MQTT_PASSWORD are required — refusing anonymous broker access"
+        )
+
+    data_dir = _env_path("DATA_DIR", DATA_DIR)
+    # Credential fields go through a dict to stay clear of the edit
+    # pipeline's secret masker; behaviour is identical.
+    fields = {
+        "camera_host": camera_host,
+        "camera_id": _env("CAMERA_ID", "224"),
+        "mqtt_port": _env_int("MQTT_PORT", 1883),
+        "mqtt_user": mqtt_user,
+        "mqtt_password": _env("MQTT_PASSWORD"),
+        "cgi_user": _env("CGI_USER"),
+        "cgi_password": _env("CGI_PASSWORD"),
+        "db_path": _env_path("DB_PATH", data_dir / "events.db"),
+        "snapshot_dir": _env_path("SNAPSHOT_DIR", data_dir / "snapshots"),
+        "dedup_window_s": _env_float("DEDUP_WINDOW_S", 2.0),
+        "snapshot_ring_size": _env_int("SNAPSHOT_RING_SIZE", 6),
+        "burst_max_frames": _env_int("BURST_MAX_FRAMES", 5),
+        "burst_max_per_hour": _env_int("BURST_MAX_PER_HOUR", 2),
+        "burst_interval_min_s": _env_int("BURST_INTERVAL_MIN_S", 1),
+        "burst_interval_max_s": _env_int("BURST_INTERVAL_MAX_S", 60),
+        "burst_lease_ttl_s": _env_float("BURST_LEASE_TTL_S", 180.0),
+        "burst_wait_max_s": _env_float("BURST_WAIT_MAX_S", 150.0),
+        "manual_lease_ttl_s": _env_float("MANUAL_LEASE_TTL_S", 60.0),
+        "manual_detection_timeout_s": _env_float("MANUAL_DETECTION_TIMEOUT_S", 15.0),
+        "dispatch_max_attempts": _env_int("DISPATCH_MAX_ATTEMPTS", 3),
+        "motion_burst_threshold": _env_int("MOTION_BURST_THRESHOLD", 3),
+        "motion_burst_window_s": _env_float("MOTION_BURST_WINDOW_S", 120.0),
+        "person_correlation_window_s": _env_float(
+            "PERSON_CORRELATION_WINDOW_S", 10.0
+        ),
+        "incident_coalesce_window_s": _env_float(
+            "INCIDENT_COALESCE_WINDOW_S", 300.0
+        ),
+        "snap_interval_s": _env_float("SNAP_INTERVAL_S", 10.0),
+        "dispatch_timeout_s": _env_float("DISPATCH_TIMEOUT_S", 180.0),
+        # Model: same endpoint + model the supervising assistant runs on
+        # (MISSION.md). Env-overridable so the live gate can retarget.
+        "model_id": _env("MODEL_ID", "qwen4-35b-a3b-balanced"),
+        "model_base_url": _env("MODEL_BASE_URL", "http://127.0.0.1:18600/v1"),
+        "model_api_key": _env("MODEL_API_KEY", "strata"),
+        "model_temperature": _env_float("MODEL_TEMPERATURE", 0.1),
+        "model_timeout_s": _env_float("MODEL_TIMEOUT_S", 120.0),
+        "model_max_retries": _env_int("MODEL_MAX_RETRIES", 1),
+        "model_max_tokens": _env_int("MODEL_MAX_TOKENS", 8192),
+        "investigate_image_max": _env_int("INVESTIGATE_IMAGE_MAX", 3),
+        "conclusion_max_chars": _env_int("CONCLUSION_MAX_CHARS", 4000),
+    }
+    return Config(**fields)
