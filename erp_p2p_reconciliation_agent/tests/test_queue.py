@@ -2,8 +2,8 @@
 
 Held lines and orphan goods receipts land here; pass and open lines never do.
 Every line hold carries the three-way evidence. Decisions are recorded by a
-named owner, persisted, and queryable. The sign-off *stub* is P4 — this is the
-data layer it will call.
+named owner, persisted, and queryable. The sign-off stub (P4) drives
+``apply_decisions`` on top of this data layer.
 """
 
 import json
@@ -203,6 +203,57 @@ def test_load_rejects_garbage(tmp_path):
     path.write_text('{"not": "a queue"}')
     with pytest.raises(ValueError):
         ExceptionQueue.load(path)
+
+
+def test_signoff_sheet_survives_a_save_load_round_trip(tmp_path):
+    # The audit trail is the whole point: a sign-off sheet applied to the queue
+    # must come back from disk intact — actions, owners, notes, timestamps,
+    # and decision order.
+    queue = _queue()
+    applied = queue.apply_decisions([
+        {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+         "decided_by": "Ken", "note": "supplier confirmed 0.16",
+         "decided_at": FIXED_AT},
+        {"entry_id": "GR-2026-0003", "action": "reject", "decided_by": "Mike"},
+        # A second decision supersedes the first: order matters in the trail.
+        {"entry_id": "PO-2026-0001/BOLT-M8", "action": "reject",
+         "decided_by": "Ken", "note": "actually, chase the supplier first",
+         "decided_at": "2026-12-21T09:30:00+00:00"},
+    ])
+    assert len(applied) == 3
+
+    path = tmp_path / "queue.json"
+    queue.save(path)
+    reloaded = ExceptionQueue.load(path)
+
+    assert len(reloaded) == len(queue)
+    bolt = reloaded.find("PO-2026-0001/BOLT-M8")
+    assert [d.action for d in bolt.decisions] == ["approve", "reject"]
+    assert bolt.decisions[0].decided_at == FIXED_AT   # pass-through, intact
+    assert bolt.decisions[0].note == "supplier confirmed 0.16"
+    assert bolt.decisions[0].decided_by == "Ken"
+    assert bolt.decisions[1].decided_at == "2026-12-21T09:30:00+00:00"
+    assert bolt.decisions[1].note == "actually, chase the supplier first"
+
+    orphan = reloaded.find("GR-2026-0003")
+    assert orphan.decisions[0].action == "reject"
+    assert orphan.decisions[0].decided_by == "Mike"
+    # No decided_at in the sheet: record_decision stamped one, and the stamp
+    # must survive the round-trip too.
+    assert orphan.decisions[0].decided_at
+
+    assert len(reloaded.decided()) == 2
+    assert len(reloaded.undecided()) == 3
+
+    # The reloaded queue is still functional: the audit trail keeps accepting
+    # decisions, and they persist again.
+    target = reloaded.undecided()[0].entry_id
+    reloaded.record_decision(target, "approve", "Priya")
+    path2 = tmp_path / "queue2.json"
+    reloaded.save(path2)
+    again = ExceptionQueue.load(path2)
+    assert len(again.find(target).decisions) == 1
+    assert again.find(target).decisions[0].decided_by == "Priya"
 
 
 # --- review view ------------------------------------------------------------
