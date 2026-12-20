@@ -25,6 +25,12 @@ from .models import LineVerdict, OrphanFinding, ReconcileResult
 # "reject" clears it. Nothing here posts to an ERP — that is the whole point.
 VALID_ACTIONS: tuple[str, ...] = ("approve", "reject")
 
+# The sign-off record schema. Unknown fields are violations, not noise: a
+# typo'd key on a sheet ("decided_at2") would otherwise vanish silently while
+# the operator believes the field landed.
+_SIGNOFF_FIELDS: tuple[str, ...] = ("entry_id", "action", "decided_by",
+                                    "decided_at", "note")
+
 _QUEUE_VERSION = "0.1.0"
 
 
@@ -178,8 +184,11 @@ class ExceptionQueue:
 
         Every record is validated BEFORE any is applied, so a malformed file
         cannot leave a half-signed queue — fail closed, same rule as the
-        loader. ``decided_at`` is passed through when present (tests and
-        signed-off sheets stay deterministic); otherwise it is stamped now.
+        loader. The audit trail is the product, so every field is checked:
+        ``decided_at`` must be a valid ISO-8601 string when present (it is
+        passed through untouched — tests and signed-off sheets stay
+        deterministic — but never written into the trail as a raw object);
+        unknown fields are rejected. A missing ``decided_at`` is stamped now.
         """
         problems: list[str] = []
         for index, record in enumerate(decisions):
@@ -189,6 +198,12 @@ class ExceptionQueue:
                     f"got {type(record).__name__}"
                 )
                 continue
+            unknown = sorted(set(record) - set(_SIGNOFF_FIELDS))
+            if unknown:
+                problems.append(
+                    f"decision {index}: unknown field(s) {unknown}; "
+                    f"expected any of {list(_SIGNOFF_FIELDS)}"
+                )
             entry_id = record.get("entry_id")
             if entry_id is None or self.find(entry_id) is None:
                 problems.append(f"decision {index}: unknown entry_id {entry_id!r}")
@@ -203,6 +218,21 @@ class ExceptionQueue:
                 )
             if "note" in record and not isinstance(record["note"], str):
                 problems.append(f"decision {index}: note must be a string")
+            if "decided_at" in record:
+                decided_at = record["decided_at"]
+                if not isinstance(decided_at, str):
+                    problems.append(
+                        f"decision {index}: decided_at must be an ISO-8601 "
+                        f"string, got {type(decided_at).__name__}"
+                    )
+                else:
+                    try:
+                        datetime.fromisoformat(decided_at)
+                    except ValueError:
+                        problems.append(
+                            f"decision {index}: decided_at {decided_at!r} is not "
+                            f"a valid ISO-8601 timestamp"
+                        )
         if problems:
             raise SignoffError(
                 "sign-off rejected, nothing recorded:\n  - " + "\n  - ".join(problems)
@@ -233,11 +263,30 @@ class ExceptionQueue:
 
     @classmethod
     def load(cls, path: str | Path) -> "ExceptionQueue":
-        """Load a persisted queue. Fail-closed on anything malformed."""
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        """Load a persisted queue. Fail-closed on anything malformed.
+
+        Malformed files raise ``ValueError`` with an actionable message —
+        never a raw ``JSONDecodeError``/``KeyError`` traceback.
+        """
+        path = Path(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"{path}: queue file not readable: {exc}") from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}: queue file is not valid JSON: {exc}") \
+                from exc
         if not isinstance(data, dict) or "entries" not in data:
             raise ValueError(f"{path}: not a queue file (missing 'entries')")
-        entries = [_entry_from_dict(record) for record in data["entries"]]
+        entries_raw = data["entries"]
+        if not isinstance(entries_raw, list):
+            raise ValueError(f"{path}: 'entries' must be a list")
+        try:
+            entries = [_entry_from_dict(record) for record in entries_raw]
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError(f"{path}: malformed queue entry: {exc}") from exc
         return cls(entries)
 
 

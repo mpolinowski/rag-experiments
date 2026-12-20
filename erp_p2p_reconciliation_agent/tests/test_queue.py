@@ -166,6 +166,41 @@ def test_apply_decisions_reports_every_problem_at_once():
     assert all(entry.decisions == [] for entry in queue.entries)
 
 
+def test_apply_decisions_rejects_non_iso_decided_at():
+    # decided_at is an audit field: a JSON object, a number, or a garbage
+    # string in the sheet is rejected all-or-nothing — never written into the
+    # trail as a raw object. A missing decided_at still stamps now.
+    queue = _queue()
+    with pytest.raises(SignoffError) as excinfo:
+        queue.apply_decisions([
+            {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+             "decided_by": "Ken", "decided_at": {"totally": "not a timestamp"}},
+        ])
+    assert "decided_at" in str(excinfo.value)
+    assert queue.find("PO-2026-0001/BOLT-M8").decisions == []
+
+    with pytest.raises(SignoffError):
+        queue.apply_decisions([
+            {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+             "decided_by": "Ken", "decided_at": "last tuesday-ish"},
+        ])
+    assert queue.find("PO-2026-0001/BOLT-M8").decisions == []
+
+
+def test_apply_decisions_rejects_unknown_fields():
+    # A typo'd field ("decided_at2") is a schema violation, same rule as the
+    # draft schema: loud rejection, not silent ignoring — the operator must
+    # hear that the field never landed.
+    queue = _queue()
+    with pytest.raises(SignoffError) as excinfo:
+        queue.apply_decisions([
+            {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+             "decided_by": "Ken", "decided_at2": FIXED_AT},
+        ])
+    assert "unknown field" in str(excinfo.value)
+    assert queue.find("PO-2026-0001/BOLT-M8").decisions == []
+
+
 # --- persistence ------------------------------------------------------------
 
 def test_queue_persists_and_reloads_with_decisions(tmp_path):
@@ -203,6 +238,21 @@ def test_load_rejects_garbage(tmp_path):
     path.write_text('{"not": "a queue"}')
     with pytest.raises(ValueError):
         ExceptionQueue.load(path)
+
+
+def test_load_reports_malformed_entries_actionably(tmp_path):
+    # Fail-closed means a message a human can act on — not a KeyError or
+    # JSONDecodeError traceback. Valid JSON, wrong shape: still a ValueError.
+    path = tmp_path / "queue.json"
+    path.write_text('{"entries": [{"nope": 1}]}')
+    with pytest.raises(ValueError) as excinfo:
+        ExceptionQueue.load(path)
+    assert "malformed" in str(excinfo.value)
+
+    path.write_text("not json at all")
+    with pytest.raises(ValueError) as excinfo:
+        ExceptionQueue.load(path)
+    assert "not valid JSON" in str(excinfo.value)
 
 
 def test_signoff_sheet_survives_a_save_load_round_trip(tmp_path):

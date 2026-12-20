@@ -15,6 +15,12 @@ never has to guess:
   a load-time rejection rather than a silent drop).
 * a GR line must be ``uom == "unit"``; a case-denominated invoice line must carry
   ``units_per_case``; a unit line must NOT carry one.
+* a PO must not repeat a ``sku`` across its lines (v1 matches per
+  ``(po_id, sku)`` — duplicate lines would be matched against the full
+  received/billed sums and their queue ids would collide).
+* prices must be finite numbers: ``json`` accepts ``NaN``/``Infinity`` literals
+  and ``1e999`` overflows to infinity — none of them is a price, and none of
+  them is allowed near the Decimal pipeline.
 """
 
 from __future__ import annotations
@@ -124,6 +130,13 @@ def _parse_price(value, filename: str, label: str, errors: list[ParseError]) -> 
     except InvalidOperation:
         errors.append(ParseError(filename, label, "unit_price is not a valid decimal"))
         return None
+    if not price.is_finite():
+        # NaN comparisons raise InvalidOperation downstream, and an infinite
+        # price would sail through every check here. Fail it loudly, at the gate.
+        errors.append(ParseError(filename, label,
+                                 "unit_price must be a finite number "
+                                 "(NaN/Infinity rejected)"))
+        return None
     if price < 0:
         errors.append(ParseError(filename, label, "unit_price must be >= 0"))
         return None
@@ -168,7 +181,7 @@ def _validate_item(rec, filename: str, label: str, errors: list[ParseError]) -> 
         errors.append(ParseError(filename, sku, f"base_uom must be 'unit' (v1), got {base_uom!r}"))
         return None
     pack_size = rec.get("pack_size")
-    if not _positive_int(pack_size) or pack_size < 1:
+    if not _positive_int(pack_size):
         errors.append(ParseError(filename, sku, "pack_size must be an integer >= 1"))
         return None
     unit_price = _parse_price(rec.get("unit_price"), filename, sku, errors)
@@ -214,10 +227,22 @@ def _validate_po(rec, items: dict[str, Item], seen: set[str],
         errors.append(ParseError(PO_FILE, po_id, "lines must be a non-empty list"))
         return None
     lines: list[POLine] = []
+    seen_skus: set[str] = set()
     for index, lrec in enumerate(lines_raw):
         line = _validate_po_line(lrec, po_id, index, items, errors)
         if line is None:
             return None  # reject the whole PO — one untrusted line dooms the document
+        if line.sku in seen_skus:
+            # v1 matches per (po_id, sku): duplicate lines would both be matched
+            # against the full received/billed sums, and the queue entry ids
+            # (PO/SKU) would collide — the second entry could never be signed off.
+            # Reject the document instead of mis-verdicting it silently.
+            errors.append(ParseError(
+                PO_FILE, po_id,
+                f"duplicate sku {line.sku!r} on PO — v1 matches per (po_id, sku); "
+                f"merge the lines or split the PO"))
+            return None
+        seen_skus.add(line.sku)
         lines.append(line)
     seen.add(po_id)
     return PurchaseOrder(po_id=po_id, supplier=supplier, lines=tuple(lines))

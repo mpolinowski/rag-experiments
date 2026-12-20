@@ -72,6 +72,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
+    # Tolerances are declared business rules (config.py's own standard: fail
+    # loudly, not silently drift). A negative tolerance holds every line —
+    # including perfect matches — and a NaN/Infinity price tolerance crashes
+    # the matcher's comparisons or silently disables them. Usage error,
+    # exit 2, before anything runs. (qty_tolerance is type=int, so argparse
+    # already rejects NaN/Infinity/fractions there.)
+    if args.qty_tolerance < 0:
+        print(f"error: --qty-tolerance must be >= 0, got {args.qty_tolerance}",
+              file=sys.stderr)
+        return 2
+    if not _tolerance_ok(args.price_tolerance):
+        print(f"error: --price-tolerance must be a finite number >= 0, "
+              f"got {args.price_tolerance}", file=sys.stderr)
+        return 2
+
     # MISSION.md's success command uses --fixtures; the positional form stays
     # supported for the tests and for old habits.
     fixtures_dir = args.fixtures or args.fixtures_pos or "fixtures/demo"
@@ -144,7 +159,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _print_report(result, dataset, report=report, review=args.review,
                       queue=queue, queue_file=args.queue_file)
-    return 0
+    # The report always prints, but a dataset that failed to load is not a
+    # clean run: exit non-zero so automation notices. An all-zero report must
+    # never masquerade as success.
+    return 1 if dataset.parse_errors else 0
 
 
 def _load_decision_sheet(path: Path) -> list[dict]:
@@ -173,6 +191,21 @@ def _decimal(value: str) -> Decimal:
         return Decimal(value)
     except InvalidOperation:
         raise argparse.ArgumentTypeError(f"invalid decimal: {value!r}")
+
+
+def _tolerance_ok(value: Decimal) -> bool:
+    """True when a tolerance is a usable business rule: finite and >= 0.
+
+    Non-finite tolerances are unusable: comparisons with NaN raise
+    ``InvalidOperation`` (both NaN kinds), and an infinite tolerance silently
+    disables the check. ``is_finite()`` returns False for every non-finite
+    value without raising, so the short-circuit screens them before any
+    comparison; the ``except`` backstops Decimal edge semantics.
+    """
+    try:
+        return value.is_finite() and value >= 0
+    except InvalidOperation:
+        return False
 
 
 def _print_report(result, dataset, report=None, review=False, queue=None,

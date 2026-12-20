@@ -1,6 +1,7 @@
 """P0 gate: the CLI runs end-to-end offline and reports without writing anything."""
 
 import json
+import shutil
 from pathlib import Path
 
 from erp_p2p_reconciliation_agent.cli import main
@@ -41,6 +42,37 @@ def test_cli_tolerances_are_configurable(capsys):
     bolt = next(v for v in report["verdicts"]
                 if v["po_id"] == "PO-2026-0001" and v["sku"] == "BOLT-M8")
     assert bolt["status"] == "pass"
+
+
+def test_cli_invalid_tolerances_exit_2(capsys):
+    # Tolerances are declared business rules: a negative tolerance would hold
+    # every line (including perfect matches), and NaN/sNaN/Infinity would
+    # crash the matcher's Decimal comparisons or silently disable them.
+    # Usage error, exit 2, before anything runs.
+    for flag, value in [("--qty-tolerance", "-1"),
+                        ("--price-tolerance", "NaN"),
+                        ("--price-tolerance", "sNaN"),
+                        ("--price-tolerance", "Infinity"),
+                        ("--price-tolerance", "-0.01")]:
+        rc = main([FIXTURES, flag, value])
+        assert rc == 2, f"{flag} {value} should be a usage error"
+    assert "error:" in capsys.readouterr().err
+
+
+def test_cli_parse_errors_exit_nonzero(tmp_path, capsys):
+    # The report still prints in full, but a dataset that failed to load is
+    # not a clean run: exit non-zero so automation notices. An all-zero report
+    # must never masquerade as success.
+    dest = tmp_path / "fixtures"
+    shutil.copytree(FIXTURES_DIR, dest)
+    items = json.loads((dest / "items.json").read_text())
+    items.append({"sku": "BAD", "description": "x", "base_uom": "box",
+                  "pack_size": 5, "unit_price": 1.0})
+    (dest / "items.json").write_text(json.dumps(items))
+    rc = main([str(dest), "--json"])
+    assert rc == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["dataset"]["parse_errors"] != []  # the report still prints
 
 
 def test_cli_review_renders_the_exception_queue(capsys):

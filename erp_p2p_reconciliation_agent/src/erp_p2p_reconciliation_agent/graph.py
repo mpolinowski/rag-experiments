@@ -6,10 +6,12 @@ deterministic pieces from P0-P3 wired into an explicit state machine —
 
     intake -> match -> queue -> [draft] -> [signoff] -> report
 
-— with fail-closed exits: a bad dataset or a rejected sign-off file ends the
-run with an error state, never a partial report. Drafting and sign-off are
-conditional nodes: no draft client means no drafting, no decisions means no
-sign-off, and the report still gets built from what ran.
+— with fail-closed exits: a bad dataset, a rejected sign-off file, or ANY
+unexpected node failure ends the run with an error state, never a partial
+report and never a raw traceback (every node runs behind ``_fail_closed``).
+Drafting and sign-off are conditional nodes: no draft client means no
+drafting, no decisions means no sign-off, and the report still gets built
+from what ran.
 
 LangFuse tracing follows the family pattern (rag_for_invoices
 langfuse_integration): opt-in via env keys, fail-soft everywhere, one trace
@@ -21,6 +23,7 @@ silent — not in stderr, not on the draft, not in the trace.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import sys
 import uuid
@@ -137,38 +140,61 @@ def _report(state: PipelineState) -> dict:
                                    state["queue"])}
 
 
+# --- the fail-closed guard ----------------------------------------------------
+
+def _fail_closed(node):
+    """Wrap a node so ANY unexpected failure becomes an error state.
+
+    The graph's contract is fail-closed end to end: intake and sign-off check
+    for bad inputs explicitly, but this guard covers every node — a NaN
+    tolerance, a poisoned fixture, or a bug in a pure-computation node becomes
+    ``{"error": ...}`` and the run stops, never a traceback and never a partial
+    report. Deliberately broad: this IS the firewall.
+    """
+    @functools.wraps(node)
+    def guarded(state: PipelineState) -> dict:
+        try:
+            return node(state)
+        except Exception as exc:
+            return {"error": f"{node.__name__} failed: "
+                             f"{type(exc).__name__}: {exc}"}
+    return guarded
+
+
 # --- routing ----------------------------------------------------------------
 
-def _after_intake(state: PipelineState) -> str:
+def _after_node(state: PipelineState) -> str:
+    """One router for every conditional edge: an error state stops the run."""
     return "stop" if state.get("error") else "ok"
 
 
 def _after_queue(state: PipelineState) -> str:
+    if state.get("error"):
+        return "stop"
     return "draft" if state.get("draft_client") is not None else "signoff"
-
-
-def _after_signoff(state: PipelineState) -> str:
-    return "stop" if state.get("error") else "ok"
 
 
 def build_pipeline() -> Any:
     """Compile the state machine. Same graph for offline and live runs."""
     graph = StateGraph(PipelineState)
-    graph.add_node("intake", _intake)
-    graph.add_node("match", _match)
-    graph.add_node("queue", _build_queue)
-    graph.add_node("draft", _draft)
-    graph.add_node("signoff", _signoff)
-    graph.add_node("report", _report)
+    graph.add_node("intake", _fail_closed(_intake))
+    graph.add_node("match", _fail_closed(_match))
+    graph.add_node("queue", _fail_closed(_build_queue))
+    graph.add_node("draft", _fail_closed(_draft))
+    graph.add_node("signoff", _fail_closed(_signoff))
+    graph.add_node("report", _fail_closed(_report))
 
     graph.set_entry_point("intake")
-    graph.add_conditional_edges("intake", _after_intake,
+    graph.add_conditional_edges("intake", _after_node,
                                 {"ok": "match", "stop": END})
-    graph.add_edge("match", "queue")
+    graph.add_conditional_edges("match", _after_node,
+                                {"ok": "queue", "stop": END})
     graph.add_conditional_edges("queue", _after_queue,
-                                {"draft": "draft", "signoff": "signoff"})
-    graph.add_edge("draft", "signoff")
-    graph.add_conditional_edges("signoff", _after_signoff,
+                                {"draft": "draft", "signoff": "signoff",
+                                 "stop": END})
+    graph.add_conditional_edges("draft", _after_node,
+                                {"ok": "signoff", "stop": END})
+    graph.add_conditional_edges("signoff", _after_node,
                                 {"ok": "report", "stop": END})
     graph.add_edge("report", END)
     return graph.compile()
@@ -212,12 +238,17 @@ def _tracing_scope(run_id: str, fixtures: str, lane_b: str | None = None) -> Any
     try:
         from langfuse import propagate_attributes
 
+        metadata: dict[str, Any] = {"version": __version__,
+                                    "fixtures": fixtures}
+        if lane_b is not None:
+            # Omitted when absent: the SDK drops None attributes noisily on
+            # every run, and noise on the success path is noise.
+            metadata["lane_b"] = lane_b
         return propagate_attributes(
             session_id=run_id,
             trace_name=TRACE_NAME,
             tags=list(TRACE_TAGS),
-            metadata={"version": __version__, "fixtures": fixtures,
-                      "lane_b": lane_b},
+            metadata=metadata,
         )
     except ImportError:
         return contextlib.nullcontext()

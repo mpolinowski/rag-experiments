@@ -6,8 +6,10 @@ no LangFuse. Fail-closed exits are part of the contract: a bad dataset or a
 rejected sign-off sheet ends the run with an error state and no partial report.
 """
 
+from decimal import Decimal
 from pathlib import Path
 
+from erp_p2p_reconciliation_agent.config import ReconcileConfig
 from erp_p2p_reconciliation_agent.graph import langfuse_client, run_pipeline
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "demo"
@@ -88,6 +90,18 @@ def test_rejected_signoff_sheet_records_nothing_and_emits_no_report():
     assert state.get("error") is not None
     assert "sign-off rejected" in state["error"]
     assert all(entry.decisions == [] for entry in state["queue"].entries)
+    assert "report" not in state
+
+
+def test_match_failure_ends_the_run_with_an_error_and_no_report():
+    # The guard covers every node, not just intake and sign-off: a NaN price
+    # tolerance (bypassing the CLI's validation, programmatic use) crashes the
+    # matcher's Decimal comparisons. The run must end in an error state — never
+    # a traceback, never a partial report.
+    state = run_pipeline(FIXTURES,
+                         config=ReconcileConfig(price_tolerance=Decimal("NaN")))
+    assert state.get("error") is not None
+    assert state["error"].startswith("_match failed")
     assert "report" not in state
 
 

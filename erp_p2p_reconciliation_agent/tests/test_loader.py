@@ -99,3 +99,54 @@ def test_duplicate_ids_rejected(tmp_path):
     (dest / "items.json").write_text(json.dumps(items))
     ds = load_dataset(dest)
     assert any("duplicate sku" in e.reason for e in ds.parse_errors)
+
+
+def test_non_finite_price_rejected(tmp_path):
+    # json.loads accepts NaN/Infinity literals, and 1e999 overflows to inf.
+    # None of them is a price: the loader fails them into parse_errors — it
+    # must never crash (NaN comparisons raise InvalidOperation downstream) and
+    # never pass an infinite price through the fail-closed gate.
+    dest = _copy_demo(tmp_path)
+    items = json.loads((dest / "items.json").read_text())
+    items.append({"sku": "NAN-PRICE", "description": "x", "base_uom": "unit",
+                  "pack_size": 1, "unit_price": float("nan")})
+    items.append({"sku": "INF-PRICE", "description": "x", "base_uom": "unit",
+                  "pack_size": 1, "unit_price": 1e999})
+    (dest / "items.json").write_text(json.dumps(items))
+    ds = load_dataset(dest)
+    assert any("finite" in e.reason for e in ds.parse_errors)
+    assert "NAN-PRICE" not in ds.items and "INF-PRICE" not in ds.items
+    assert "WIDGET-12" in ds.items  # good records survive; no crash
+
+
+def test_non_finite_price_on_po_line_rejects_whole_po(tmp_path):
+    # A NaN price on a PO line dooms the document (one untrusted line, one
+    # rejection) — and referential integrity does the rest: the invoice that
+    # referenced the rejected PO is rejected with it.
+    dest = _copy_demo(tmp_path)
+    pos = json.loads((dest / "purchase_orders.json").read_text())
+    pos[1]["lines"].append({"sku": "WIDGET-12", "qty": 5, "uom": "unit",
+                            "unit_price": float("nan")})
+    (dest / "purchase_orders.json").write_text(json.dumps(pos))
+    ds = load_dataset(dest)
+    assert any("finite" in e.reason for e in ds.parse_errors)
+    assert len(ds.purchase_orders) == 3          # PO-2026-0002 is gone
+    assert len(ds.invoices) == 2                 # INV-2026-0003 cascades
+
+
+def test_duplicate_sku_on_po_rejects_whole_document(tmp_path):
+    # v1 matches per (po_id, sku): two lines of the same SKU on one PO would
+    # both be matched against the full received/billed sums, and the queue
+    # entry ids (PO/SKU) would collide — the second entry could never be signed
+    # off. The document is rejected instead of mis-verdicted silently.
+    dest = _copy_demo(tmp_path)
+    pos = json.loads((dest / "purchase_orders.json").read_text())
+    # PO-2026-0004 (unreferenced by any invoice): duplicate WIDGET-12.
+    pos[3]["lines"].append({"sku": pos[3]["lines"][0]["sku"], "qty": 1,
+                            "uom": "unit",
+                            "unit_price": pos[3]["lines"][0]["unit_price"]})
+    (dest / "purchase_orders.json").write_text(json.dumps(pos))
+    ds = load_dataset(dest)
+    assert any("duplicate sku" in e.reason for e in ds.parse_errors)
+    assert len(ds.purchase_orders) == 3          # the duplicated PO is gone
+    assert len(ds.invoices) == 3                 # nothing cascades: unreferenced
