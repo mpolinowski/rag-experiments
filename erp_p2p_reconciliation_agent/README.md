@@ -23,6 +23,8 @@ uv sync
 uv run erp-p2p-reconcile            # text report over fixtures/demo
 uv run erp-p2p-reconcile --fixtures fixtures/demo/ --review --draft \
     --signoff fixtures/demo/signoff.json   # the full success demo
+uv run erp-p2p-reconcile fixtures/demo --lane-b fixtures/lane_b_demo  # two-lane demo:
+                                     # Lane B extraction records replace the fixture invoices
 uv run erp-p2p-reconcile --json     # machine-readable report (incl. batch metrics)
 uv run erp-p2p-reconcile --review   # exception queue: three records side by side per hold
 uv run erp-p2p-reconcile --draft --review   # + grounded reviewer notes from the local model
@@ -144,6 +146,53 @@ Endpoint config resolves at call time from the environment (netops pattern):
 Defaults target the local Strata endpoint; with no endpoint up, every note falls
 back to its template and the run completes anyway.
 
+## Lane B feeder (two-lane demo)
+
+Extension #1 (see MISSION.md): extracted invoice records from the sibling
+`rag_for_invoices_pg` lane can replace the fixture invoice source, closing the
+loop **document → record → reconciliation**. The fixture dataset still supplies
+items, POs, and goods receipts; `--lane-b DIR` swaps in the invoice source:
+
+```bash
+uv run erp-p2p-reconcile fixtures/demo --lane-b fixtures/lane_b_demo
+```
+
+The verdicts must be identical to the fixture run — the feeder changes the
+invoice *source*, not the matching. A test enforces that equivalence, so any
+drift in either lane fails the suite.
+
+**What it reads.** A directory of `*.json` files in Lane B's extraction shape:
+the `Invoice.model_dump()` payload the extraction tool writes next to the source
+image (the same records live in Lane B's SQLite `invoices` store). Note: Lane
+B's `outbox/` day dirs hold Markdown transcriptions plus processed images —
+the structured payload is the JSON, not the Markdown.
+
+**The honest gap — ERP linkage.** Lane B extracts what the document *says*: no
+PO reference, no SKU, no UoM contract (its `unit` field is OCR prose like
+"pcs"). Reconciliation needs linkage to the ERP. The feeder will not invent it
+— guessing linkage is how bad postings happen — so it requires declared
+extension fields, supplied upstream by a PO-aware extraction step or an ERP
+join:
+
+| Field | Where | Required |
+|---|---|---|
+| `po_id` | top level | yes — the PO this invoice bills against |
+| `sku` | per line item | yes — the item-master identity |
+| `uom` | per line item | yes — `unit` or `case` |
+| `units_per_case` | per line item | loader enforces: required on case lines, absent on unit lines |
+
+A record missing any of them is rejected with a ParseError that names the gap —
+fail closed, same discipline as the fixture loader. Lenient-gate failures
+(Lane B's `"ERROR"` marker values) are rejected too: a failed extraction is not
+a document to reconcile. Everything else — unknown PO, SKU not on the PO,
+fractional quantities, duplicate invoice ids — rides the loader's existing
+validation, and the ParseError `file` column says `lane-b/...` so the receipt
+names its lane.
+
+Coupling is one-way and file-based: this repo never imports
+`rag_for_invoices_pg`. If Lane B's schema drifts, the mapped record fails
+loudly through validation — never silently.
+
 ## Layout
 
 ```
@@ -155,10 +204,12 @@ src/erp_p2p_reconciliation_agent/
   evidence.py   source-record attachment for every verdict
   queue.py      exception queue + persisted decisions + sign-off + review view
   draft.py      LLM drafting layer: schema check, grounding verifier, fallback
+  feeder.py     Lane B input adapter: extraction payloads -> validated records
   graph.py      LangGraph state machine + opt-in LangFuse tracing (the one code path)
   report.py     batch metrics: rates, codes, drafts, sign-off, effort
   config.py     tolerances + model endpoint settings (declared business rules)
   cli.py        erp-p2p-reconcile entry point
 fixtures/demo/  synthetic dataset — every taxonomy path fires (+ signoff.json)
+fixtures/lane_b_demo/  Lane B extraction payloads mirroring the demo invoices
 tests/          offline suite incl. an independent arithmetic re-check
 ```

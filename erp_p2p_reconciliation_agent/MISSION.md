@@ -192,8 +192,36 @@ gate passes, measured, not felt.
 
 ## Extensions (roadmap, not committed)
 
-1. **Lane B feeder:** consume `rag_for_invoices_pg` extraction output as a real invoice
-   source — the two-lane demo (document → record → reconciliation).
+1. **Lane B feeder — BUILT 2026-12-20** (see README "Lane B feeder"): consume
+   `rag_for_invoices_pg` extraction output as a real invoice source — the two-lane demo
+   (document → record → reconciliation). Run it with `--lane-b DIR`.
+   - **Lives in this repo as an optional input adapter, not a separate repo.** The feeder
+     has no trigger, loop, or verifier of its own — it is a format converter from Lane B's
+     extraction payloads into this repo's invoice-record shape, handed to the existing
+     fail-closed loader. One idea per package: the idea is reconciliation; consuming Lane B's
+     output is one input path to that idea.
+   - **What Lane B actually emits (verified against the source, 2026-12-20):** the `outbox/`
+     day dirs hold Markdown transcriptions plus processed images; the structured payload is
+     the extraction tool's JSON (`Invoice.model_dump()` shape, written next to the source
+     image, same records in the SQLite `invoices` store). The feeder reads that JSON shape
+     from a directory of `*.json` files.
+   - **Coupling stays one-way and file-based.** This repo never imports `rag_for_invoices_pg`;
+     the adapter reads its output format only. If Lane B's schema drifts, the adapter fails
+     loudly through the same validation the fixture loader already does — fail-closed, same
+     discipline.
+   - **The honest gap — ERP linkage.** Lane B extracts what the document *says*: no PO
+     reference, no SKU, no UoM contract (its `unit` field is OCR prose). Reconciliation needs
+     ERP linkage. The feeder therefore requires declared extension fields — `po_id` (top
+     level), `sku` and `uom` per line — supplied upstream by a PO-aware extraction step or an
+     ERP join, never invented by the adapter. A record missing them is rejected with a
+     ParseError that names the gap. Field presence ≠ correctness (Lane B finding F2) applies
+     doubly here: a document without linkage cannot reconcile, and guessing linkage is how
+     bad postings happen.
+   - **The test for a separate repo:** if the feeder grows into its own watcher — monitoring
+     the invoice inbox, reconciling extracted fields against POs continuously, escalating
+     low-confidence documents — with its own capture seam, store, and rules, it becomes a
+     sibling of `netops_iot_alarmserver_agent`. That is the endgame of the two-lane demo,
+     not the first extension.
 2. **Postgres variant:** the `rag_multisearch` single-DB pattern (relational + BM25 +
    pgvector in one database) for the record store.
 3. **Recommendation mode:** drafted corrections (GR adjustment, PO amendment) presented

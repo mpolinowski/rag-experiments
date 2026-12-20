@@ -11,11 +11,18 @@ from pathlib import Path
 from erp_p2p_reconciliation_agent.graph import langfuse_client, run_pipeline
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "demo"
+LANE_B = Path(__file__).resolve().parents[1] / "fixtures" / "lane_b_demo"
 
 
 def _broken_client(messages):
     """The injectable seam fails: every note falls back to its template."""
     raise RuntimeError("endpoint down")
+
+
+def _verdict_map(state) -> dict:
+    """(PO, SKU) -> verdict identity: the equivalence key between runs."""
+    return {(v.po_id, v.sku): (v.status, v.primary_code, v.subtype)
+            for v in state["result"].verdicts}
 
 
 # --- the happy path ---------------------------------------------------------
@@ -82,6 +89,29 @@ def test_rejected_signoff_sheet_records_nothing_and_emits_no_report():
     assert "sign-off rejected" in state["error"]
     assert all(entry.decisions == [] for entry in state["queue"].entries)
     assert "report" not in state
+
+
+# --- Lane B feeder: the two-lane run (MISSION.md extension #1) -----------------
+
+def test_two_lane_run_reproduces_the_fixture_verdicts():
+    # Same fixtures, same POs/GRs, extracted invoices instead of fixture ones:
+    # the verdicts must be identical — the feeder changes the invoice SOURCE,
+    # not the matching. Every number stays hand-reconcilable.
+    plain = run_pipeline(FIXTURES)
+    two_lane = run_pipeline(FIXTURES, lane_b=LANE_B)
+    assert two_lane.get("error") is None
+    assert two_lane["dataset"].parse_errors == plain["dataset"].parse_errors
+    assert [inv.invoice_id for inv in two_lane["dataset"].invoices] == [
+        "INV-2026-0001", "INV-2026-0002", "INV-2026-0003"]
+    assert _verdict_map(two_lane) == _verdict_map(plain)
+    assert two_lane["report"]["lines"] == plain["report"]["lines"]
+
+
+def test_missing_lane_b_directory_ends_the_run_with_no_report():
+    state = run_pipeline(FIXTURES, lane_b="/no/such/lane_b")
+    assert state.get("error") is not None
+    assert "Lane B directory not found" in state["error"]
+    assert "report" not in state              # never a partial report
 
 
 # --- LangFuse: opt-in, fail-soft ---------------------------------------------

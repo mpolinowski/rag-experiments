@@ -1,0 +1,32 @@
+{
+  "invoice_number": "INV-2026-0003",
+  "invoice_date": "2026-09-10",
+  "currency": "USD",
+  "bill_from": {
+    "name": "Acme Components",
+    "address": "123 Supplier Way, Pittsburgh PA",
+    "email": "billing@acme-components.example"
+  },
+  "bill_to": {
+    "name": "FitFarms Manufacturing",
+    "address": "456 Farm Road, Columbus OH"
+  },
+  "line_items": [
+    {
+      "description": "WIDGET-12 Widget, packed 12 per case",
+      "quantity": 1.0,
+      "unit": "case",
+      "unit_price": 2.5,
+      "amount": 30.0,
+      "sku": "WIDGET-12",
+      "uom": "case",
+      "units_per_case": 12
+    }
+  ],
+  "subtotal": 30.0,
+  "tax_rate": 0.0,
+  "tax_amount": 0.0,
+  "total": 30.0,
+  "payment_terms": "Net 30",
+  "po_id": "PO-2026-0002"
+}

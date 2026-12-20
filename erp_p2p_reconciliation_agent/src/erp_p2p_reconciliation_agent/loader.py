@@ -43,12 +43,16 @@ INVOICE_FILE = "invoices.json"
 VALID_UOM = {"unit", "case"}
 
 
-def load_dataset(fixtures_dir: str | Path) -> Dataset:
+def load_dataset(fixtures_dir: str | Path, *, skip_invoices: bool = False) -> Dataset:
     """Load the four fixture files into a validated :class:`Dataset`.
 
     Raises :class:`FileNotFoundError` only if the fixtures directory itself is
     missing (operator error). A missing or malformed individual file becomes a
     file-level :class:`ParseError` and the run continues with what loaded.
+
+    ``skip_invoices`` is for the Lane B feeder (feeder.py, MISSION.md extension
+    #1): extracted records replace the fixture invoice source, so
+    ``invoices.json`` is not read and its absence is not an error.
     """
     path = Path(fixtures_dir)
     if not path.is_dir():
@@ -65,9 +69,14 @@ def load_dataset(fixtures_dir: str | Path) -> Dataset:
     grs_raw = _load_list(path, GR_FILE, errors)
     receipts = _build_grs(grs_raw, items, errors)
 
-    invs_raw = _load_list(path, INVOICE_FILE, errors)
     po_skus = {po.po_id: {line.sku for line in po.lines} for po in purchases}
-    invoices = _build_invoices(invs_raw, items, po_skus, errors)
+    if skip_invoices:
+        # The Lane B feeder owns the invoice source for this run; the fixture
+        # file is not read and its absence is not an error.
+        invoices: list[Invoice] = []
+    else:
+        invs_raw = _load_list(path, INVOICE_FILE, errors)
+        invoices = build_invoices(invs_raw, items, po_skus, errors, INVOICE_FILE)
 
     return Dataset(
         items=items,
@@ -315,13 +324,21 @@ def _validate_gr_line(lrec, gr_id: str, index: int, items: dict[str, Item],
 # --- invoices --------------------------------------------------------------
 
 
-def _build_invoices(raw: list, items: dict[str, Item], po_skus: dict[str, set[str]],
-                    errors: list[ParseError]) -> list[Invoice]:
+def build_invoices(raw: list, items: dict[str, Item], po_skus: dict[str, set[str]],
+                   errors: list[ParseError], source_name: str) -> list[Invoice]:
+    """Validate invoice records against the item master AND the referenced PO.
+
+    Public because the Lane B feeder (feeder.py) feeds extracted records through
+    the SAME fail-closed validation as fixture invoices — one rule, one receipt
+    format. ``source_name`` labels the ParseError file column, so records that
+    arrive via the feeder name their lane instead of ``invoices.json``.
+    """
     invoices: list[Invoice] = []
     seen: set[str] = set()
     for index, rec in enumerate(raw):
         label = _record_label(rec, ("invoice_id",), index)
-        inv = _validate_invoice(rec, items, po_skus, seen, errors, label)
+        inv = _validate_invoice(rec, items, po_skus, seen, errors, label,
+                                source_name)
         if inv is None:
             continue
         invoices.append(inv)
@@ -329,36 +346,38 @@ def _build_invoices(raw: list, items: dict[str, Item], po_skus: dict[str, set[st
 
 
 def _validate_invoice(rec, items: dict[str, Item], po_skus: dict[str, set[str]],
-                      seen: set[str], errors: list[ParseError], label: str) -> Invoice | None:
+                      seen: set[str], errors: list[ParseError], label: str,
+                      source_name: str) -> Invoice | None:
     if not isinstance(rec, dict):
-        errors.append(ParseError(INVOICE_FILE, label, "record must be an object"))
+        errors.append(ParseError(source_name, label, "record must be an object"))
         return None
     invoice_id = rec.get("invoice_id")
     if not isinstance(invoice_id, str) or not invoice_id.strip():
-        errors.append(ParseError(INVOICE_FILE, label, "invoice_id must be a non-empty string"))
+        errors.append(ParseError(source_name, label, "invoice_id must be a non-empty string"))
         return None
     if invoice_id in seen:
-        errors.append(ParseError(INVOICE_FILE, invoice_id, "duplicate invoice_id"))
+        errors.append(ParseError(source_name, invoice_id, "duplicate invoice_id"))
         return None
     po_id = rec.get("po_id")
     if not isinstance(po_id, str) or not po_id.strip():
-        errors.append(ParseError(INVOICE_FILE, invoice_id, "po_id must be a non-empty string"))
+        errors.append(ParseError(source_name, invoice_id, "po_id must be a non-empty string"))
         return None
     if po_id not in po_skus:
-        errors.append(ParseError(INVOICE_FILE, invoice_id,
+        errors.append(ParseError(source_name, invoice_id,
                                  f"po_id {po_id!r} does not reference a known PO"))
         return None
     supplier = rec.get("supplier")
     if not isinstance(supplier, str) or not supplier.strip():
-        errors.append(ParseError(INVOICE_FILE, invoice_id, "supplier must be a non-empty string"))
+        errors.append(ParseError(source_name, invoice_id, "supplier must be a non-empty string"))
         return None
     lines_raw = rec.get("lines")
     if not isinstance(lines_raw, list) or not lines_raw:
-        errors.append(ParseError(INVOICE_FILE, invoice_id, "lines must be a non-empty list"))
+        errors.append(ParseError(source_name, invoice_id, "lines must be a non-empty list"))
         return None
     lines: list[InvoiceLine] = []
     for index, lrec in enumerate(lines_raw):
-        line = _validate_invoice_line(lrec, invoice_id, index, items, po_skus[po_id], errors)
+        line = _validate_invoice_line(lrec, invoice_id, index, items, po_skus[po_id],
+                                      errors, source_name)
         if line is None:
             return None
         lines.append(line)
@@ -367,40 +386,41 @@ def _validate_invoice(rec, items: dict[str, Item], po_skus: dict[str, set[str]],
 
 
 def _validate_invoice_line(lrec, invoice_id: str, index: int, items: dict[str, Item],
-                           po_skus_on_po: set[str], errors: list[ParseError]) -> InvoiceLine | None:
+                           po_skus_on_po: set[str], errors: list[ParseError],
+                           source_name: str) -> InvoiceLine | None:
     label = f"{invoice_id} line {index + 1}"
     if not isinstance(lrec, dict):
-        errors.append(ParseError(INVOICE_FILE, label, "line must be an object"))
+        errors.append(ParseError(source_name, label, "line must be an object"))
         return None
     sku = lrec.get("sku")
     if not isinstance(sku, str) or not sku.strip():
-        errors.append(ParseError(INVOICE_FILE, label, "sku must be a non-empty string"))
+        errors.append(ParseError(source_name, label, "sku must be a non-empty string"))
         return None
     if sku not in items:
-        errors.append(ParseError(INVOICE_FILE, label, f"sku {sku!r} not in item master"))
+        errors.append(ParseError(source_name, label, f"sku {sku!r} not in item master"))
         return None
     if sku not in po_skus_on_po:
-        errors.append(ParseError(INVOICE_FILE, label, f"sku {sku!r} not on referenced PO"))
+        errors.append(ParseError(source_name, label, f"sku {sku!r} not on referenced PO"))
         return None
     qty = lrec.get("qty")
     if not _positive_int(qty):
-        errors.append(ParseError(INVOICE_FILE, label, "qty must be a positive integer"))
+        errors.append(ParseError(source_name, label, "qty must be a positive integer"))
         return None
     uom = lrec.get("uom")
     if uom not in VALID_UOM:
-        errors.append(ParseError(INVOICE_FILE, label, f"uom must be 'unit' or 'case', got {uom!r}"))
+        errors.append(ParseError(source_name, label, f"uom must be 'unit' or 'case', got {uom!r}"))
         return None
     units_per_case = lrec.get("units_per_case")
     if uom == "case":
         if not _positive_int(units_per_case):
-            errors.append(ParseError(INVOICE_FILE, label,
+            errors.append(ParseError(source_name, label,
                                      "case line requires units_per_case integer >= 1"))
             return None
     elif units_per_case is not None:
-        errors.append(ParseError(INVOICE_FILE, label,
+        errors.append(ParseError(source_name, label,
                                  "unit line must not carry units_per_case"))
         return None
-    price = _parse_price(lrec.get("unit_price"), INVOICE_FILE, label, errors)
+    price = _parse_price(lrec.get("unit_price"), source_name, label, errors)
     if price is None:
         return None
     return InvoiceLine(sku=sku, qty=qty, uom=uom, units_per_case=units_per_case, unit_price=price)

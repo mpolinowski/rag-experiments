@@ -1,0 +1,61 @@
+{
+  "invoice_number": "INV-2026-0001",
+  "invoice_date": "2026-07-15",
+  "currency": "USD",
+  "bill_from": {
+    "name": "Acme Components",
+    "address": "123 Supplier Way, Pittsburgh PA",
+    "email": "billing@acme-components.example"
+  },
+  "bill_to": {
+    "name": "FitFarms Manufacturing",
+    "address": "456 Farm Road, Columbus OH"
+  },
+  "line_items": [
+    {
+      "description": "WIDGET-12 Widget, packed 12 per case",
+      "quantity": 2.0,
+      "unit": "case",
+      "unit_price": 2.5,
+      "amount": 60.0,
+      "sku": "WIDGET-12",
+      "uom": "case",
+      "units_per_case": 12
+    },
+    {
+      "description": "BOLT-M8 Hex bolt M8, packed 100 per case",
+      "quantity": 5.0,
+      "unit": "case",
+      "unit_price": 0.16,
+      "amount": 80.0,
+      "sku": "BOLT-M8",
+      "uom": "case",
+      "units_per_case": 100
+    },
+    {
+      "description": "GASKET-BAG Gasket, packed 50 per case",
+      "quantity": 180.0,
+      "unit": "unit",
+      "unit_price": 1.2,
+      "amount": 216.0,
+      "sku": "GASKET-BAG",
+      "uom": "unit"
+    },
+    {
+      "description": "CABLE-3M Cable, 3 m",
+      "quantity": 5.0,
+      "unit": "case",
+      "unit_price": 8.75,
+      "amount": 87.5,
+      "sku": "CABLE-3M",
+      "uom": "case",
+      "units_per_case": 2
+    }
+  ],
+  "subtotal": 443.5,
+  "tax_rate": 0.0,
+  "tax_amount": 0.0,
+  "total": 443.5,
+  "payment_terms": "Net 30",
+  "po_id": "PO-2026-0001"
+}

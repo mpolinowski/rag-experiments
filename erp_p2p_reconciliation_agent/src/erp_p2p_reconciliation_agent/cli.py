@@ -43,6 +43,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", dest="fixtures", default=None,
                         metavar="DIR",
                         help="fixtures directory (same as the positional form)")
+    parser.add_argument("--lane-b", metavar="DIR", default=None,
+                        help="Lane B export directory (rag_for_invoices_pg "
+                             "extraction JSON): replaces the fixture invoice "
+                             "source — the two-lane demo (document -> record "
+                             "-> reconciliation)")
     parser.add_argument("--json", action="store_true",
                         help="emit a JSON report to stdout instead of text")
     parser.add_argument("--qty-tolerance", type=int, default=0, metavar="N",
@@ -80,6 +85,23 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
+    lane_b_dir: Path | None = None
+    if args.lane_b is not None:
+        lane_b_dir = Path(args.lane_b)
+        if not lane_b_dir.is_dir():
+            print(f"error: Lane B directory not found: {lane_b_dir}",
+                  file=sys.stderr)
+            return 2
+        if not any(lane_b_dir.glob("*.json")):
+            # Not fatal — an empty export day is legitimate — but an operator
+            # who typo'd the path should hear about it: every PO line goes open.
+            print(f"warning: no Lane B records (*.json) in {lane_b_dir} — "
+                  "every PO line will be open", file=sys.stderr)
+        if (Path(fixtures_dir) / "invoices.json").is_file():
+            print(f"note: {Path(fixtures_dir) / 'invoices.json'} ignored — "
+                  "--lane-b replaces the fixture invoice source",
+                  file=sys.stderr)
+
     decisions: list[dict] | None = None
     if args.signoff is not None:
         try:
@@ -95,7 +117,8 @@ def main(argv: list[str] | None = None) -> int:
                     if args.draft else None)
 
     state = run_pipeline(fixtures_dir, config=config,
-                         draft_client=draft_client, decisions=decisions)
+                         draft_client=draft_client, decisions=decisions,
+                         lane_b=lane_b_dir)
     if state.get("error"):
         # Fail closed: a bad dataset or a rejected sign-off sheet ends the run
         # here — no partial report, nothing persisted.

@@ -1,0 +1,32 @@
+{
+  "invoice_number": "INV-2026-0002",
+  "invoice_date": "2026-08-02",
+  "currency": "USD",
+  "bill_from": {
+    "name": "Beta Industrial",
+    "address": "789 Foundry Lane, Cleveland OH",
+    "email": "ap@beta-industrial.example"
+  },
+  "bill_to": {
+    "name": "FitFarms Manufacturing",
+    "address": "456 Farm Road, Columbus OH"
+  },
+  "line_items": [
+    {
+      "description": "BOLT-M8 Hex bolt M8, packed 100 per case",
+      "quantity": 1.0,
+      "unit": "case",
+      "unit_price": 0.15,
+      "amount": 15.0,
+      "sku": "BOLT-M8",
+      "uom": "case",
+      "units_per_case": 100
+    }
+  ],
+  "subtotal": 15.0,
+  "tax_rate": 0.0,
+  "tax_amount": 0.0,
+  "total": 15.0,
+  "payment_terms": "Net 30",
+  "po_id": "PO-2026-0003"
+}

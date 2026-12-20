@@ -138,3 +138,38 @@ def test_cli_missing_signoff_sheet_exits_2(tmp_path, capsys):
     rc = main([FIXTURES, "--signoff", str(tmp_path / "nope.json")])
     assert rc == 2
     assert "not found" in capsys.readouterr().err
+
+
+# --- Lane B feeder: --lane-b (MISSION.md extension #1) -------------------------
+
+LANE_B_DEMO = str(Path(__file__).resolve().parents[1] / "fixtures" / "lane_b_demo")
+
+
+def test_cli_lane_b_run_replaces_the_invoice_source(capsys):
+    rc = main([FIXTURES, "--lane-b", LANE_B_DEMO, "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["dataset"]["parse_errors"] == []
+    # Same verdicts as the fixture run: the feeder swaps the SOURCE, not the rules.
+    assert report["summary"] == {"passed": 2, "held": 4, "open": 1, "orphans": 1}
+    assert report["metrics"]["lines"]["fully_matched"] == 6
+    # The fixture invoice source was replaced — say so out loud.
+    assert "ignored" in captured.err
+
+
+def test_cli_lane_b_missing_dir_exits_2(capsys):
+    rc = main([FIXTURES, "--lane-b", "/no/such/lane_b"])
+    assert rc == 2
+    assert "Lane B directory not found" in capsys.readouterr().err
+
+
+def test_cli_lane_b_empty_dir_warns_and_opens_every_line(tmp_path, capsys):
+    rc = main([FIXTURES, "--lane-b", str(tmp_path), "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "no Lane B records" in captured.err
+    report = json.loads(captured.out)
+    assert report["dataset"]["invoices"] == 0
+    # No invoice to match: every PO line is open, nothing passes or holds.
+    assert report["summary"] == {"passed": 0, "held": 0, "open": 7, "orphans": 1}

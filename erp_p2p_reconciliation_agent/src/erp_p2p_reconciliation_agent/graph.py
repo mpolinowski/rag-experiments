@@ -32,6 +32,7 @@ from langgraph.graph import END, StateGraph
 from . import __version__
 from .config import ReconcileConfig
 from .draft import annotate_queue
+from .feeder import load_lane_b_records
 from .loader import load_dataset
 from .queue import SignoffError, build_queue
 from .reconcile import reconcile
@@ -51,6 +52,7 @@ class PipelineState(TypedDict, total=False):
 
     # inputs
     fixtures: Path
+    lane_b: Path | None         # Lane B export dir; None = fixture invoices
     config: ReconcileConfig
     draft_client: Any | None      # injected seam; None = skip drafting
     decisions: list[dict] | None  # parsed sign-off records; [] = skip sign-off
@@ -69,9 +71,20 @@ class PipelineState(TypedDict, total=False):
 # --- nodes ------------------------------------------------------------------
 
 def _intake(state: PipelineState) -> dict:
-    """Load the fixture dataset. Fail-closed: a bad dataset ends the run."""
+    """Load the dataset. Fail-closed: a bad dataset ends the run.
+
+    With a Lane B directory, extracted records replace the fixture invoice
+    source (MISSION.md extension #1): invoices.json is skipped and the
+    feeder's mapped records go through the same fail-closed validation.
+    """
+    lane_b = state.get("lane_b")
     try:
-        dataset = load_dataset(state["fixtures"])
+        dataset = load_dataset(state["fixtures"], skip_invoices=lane_b is not None)
+        if lane_b is not None:
+            po_skus = {po.po_id: {line.sku for line in po.lines}
+                       for po in dataset.purchase_orders}
+            dataset.invoices = load_lane_b_records(
+                lane_b, dataset.items, po_skus, dataset.parse_errors)
     except FileNotFoundError as exc:
         return {"error": f"intake failed: {exc}"}
     return {"dataset": dataset}
@@ -194,7 +207,7 @@ def _callback_handler(client: Any) -> Any:
     return CallbackHandler()
 
 
-def _tracing_scope(run_id: str, fixtures: str) -> Any:
+def _tracing_scope(run_id: str, fixtures: str, lane_b: str | None = None) -> Any:
     """Name the trace and tag it with the run id. No-op without the SDK."""
     try:
         from langfuse import propagate_attributes
@@ -203,7 +216,8 @@ def _tracing_scope(run_id: str, fixtures: str) -> Any:
             session_id=run_id,
             trace_name=TRACE_NAME,
             tags=list(TRACE_TAGS),
-            metadata={"version": __version__, "fixtures": fixtures},
+            metadata={"version": __version__, "fixtures": fixtures,
+                      "lane_b": lane_b},
         )
     except ImportError:
         return contextlib.nullcontext()
@@ -227,16 +241,22 @@ def run_pipeline(
     config: ReconcileConfig | None = None,
     draft_client: Any | None = None,
     decisions: list[dict] | None = None,
+    lane_b: str | Path | None = None,
 ) -> PipelineState:
     """Run the whole machine. Returns the final state — check ``error`` first.
 
     On success the state carries ``dataset``, ``result``, ``queue``, ``notes``
     (when drafted), ``applied`` (when sign-off ran) and ``report``.
+
+    With ``lane_b`` (a Lane B export directory), extracted records replace the
+    fixture invoice source — the two-lane demo (document → record →
+    reconciliation). The fixture dataset still supplies items, POs and GRs.
     """
     run_id = uuid.uuid4().hex
     client = langfuse_client()
     initial: PipelineState = {
         "fixtures": Path(fixtures),
+        "lane_b": Path(lane_b) if lane_b is not None else None,
         "config": config or ReconcileConfig(),
         "draft_client": draft_client,
         "decisions": decisions or [],
@@ -249,7 +269,8 @@ def run_pipeline(
         invoke_config = {"callbacks": [_callback_handler(client)]}
 
     graph = build_pipeline()
-    with _tracing_scope(run_id, str(initial["fixtures"])):
+    with _tracing_scope(run_id, str(initial["fixtures"]),
+                        str(lane_b) if lane_b is not None else None):
         final: PipelineState = graph.invoke(initial, config=invoke_config)
 
     if client is not None:
