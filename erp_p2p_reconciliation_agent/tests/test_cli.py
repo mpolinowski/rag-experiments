@@ -39,3 +39,32 @@ def test_cli_tolerances_are_configurable(capsys):
     bolt = next(v for v in report["verdicts"]
                 if v["po_id"] == "PO-2026-0001" and v["sku"] == "BOLT-M8")
     assert bolt["status"] == "pass"
+
+
+def test_cli_review_renders_the_exception_queue(capsys):
+    rc = main([FIXTURES, "--review"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "EXCEPTION QUEUE" in out
+    assert "item master" in out and "purchase order" in out
+    assert "goods receipt" in out and "invoice" in out
+    assert "read-only" in out
+
+
+def test_cli_queue_file_persists_the_queue(tmp_path, capsys):
+    queue_file = tmp_path / "queue.json"
+    rc = main([FIXTURES, "--queue-file", str(queue_file)])
+    assert rc == 0
+    assert "queue persisted" in capsys.readouterr().out
+    data = json.loads(queue_file.read_text())
+    assert len(data["entries"]) == 5  # 4 held lines + 1 orphan GR
+
+
+def test_cli_queue_file_works_with_json_report(tmp_path, capsys):
+    # JSON goes to stdout untouched; the queue file is the side artifact.
+    queue_file = tmp_path / "queue.json"
+    rc = main([FIXTURES, "--json", "--queue-file", str(queue_file)])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"]["held"] == 4
+    assert queue_file.exists()

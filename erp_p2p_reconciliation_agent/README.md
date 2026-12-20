@@ -22,6 +22,8 @@ each document to base units against the item master before comparing anything.
 uv sync
 uv run erp-p2p-reconcile            # text report over fixtures/demo
 uv run erp-p2p-reconcile --json     # machine-readable report
+uv run erp-p2p-reconcile --review   # exception queue: three records side by side per hold
+uv run erp-p2p-reconcile --queue-file queue.json   # persist the queue for review
 uv run pytest                       # offline suite (no network, no credentials)
 ```
 
@@ -42,6 +44,25 @@ LangGraph wiring arrive in later phases without changing these data shapes.
 Rules are code, not prompts. The model never decides whether a line matches; it only
 drafts notes about mismatches the code has already classified.
 
+## Exception queue & review
+
+Held lines and orphan receipts land in an **exception queue**. Pass and open lines
+never enter it. Every queued line carries the source records behind it — the item
+master, the PO line, the goods receipt, and the invoice — side by side, so a reviewer
+sees the mismatch without recomputing anything.
+
+Decisions are recorded, not executed: a named owner approves or rejects a hold, and
+the queue persists to JSON so the audit trail survives the run and stays queryable.
+Nothing posts — sign-off is a recorded decision, not a write-back.
+
+```bash
+uv run erp-p2p-reconcile --review                 # the reviewer's screen
+uv run erp-p2p-reconcile --queue-file queue.json  # persist the queue
+```
+
+The LLM drafting layer (P3) and the human sign-off stub (P4) plug into this queue; it
+already records the decisions they will trigger.
+
 ## Layout
 
 ```
@@ -50,6 +71,8 @@ src/erp_p2p_reconciliation_agent/
   normalise.py  unit normalisation against the item master
   loader.py     fixture loading + schema validation (fail closed)
   reconcile.py  the deterministic three-way match
+  evidence.py   source-record attachment for every verdict
+  queue.py      exception queue + persisted decisions + review view
   config.py     tolerances (declared business rules)
   cli.py        erp-p2p-reconcile entry point
 fixtures/demo/  synthetic dataset — every taxonomy path fires

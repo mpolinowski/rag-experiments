@@ -15,6 +15,7 @@ from pathlib import Path
 from . import __version__
 from .config import ReconcileConfig
 from .loader import load_dataset
+from .queue import build_queue, render_review
 from .reconcile import reconcile
 
 
@@ -33,6 +34,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--price-tolerance", type=_decimal, default=Decimal("0.005"),
                         metavar="R", help="allowed relative price deviation, e.g. 0.005 = 0.5%% "
                                           "(default: 0.005)")
+    parser.add_argument("--review", action="store_true",
+                        help="render the exception queue: three source records "
+                             "side by side per hold")
+    parser.add_argument("--queue-file", metavar="PATH", default=None,
+                        help="persist the exception queue (entries + decisions) "
+                             "to a JSON file")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
@@ -45,11 +52,16 @@ def main(argv: list[str] | None = None) -> int:
     config = ReconcileConfig(qty_tolerance=args.qty_tolerance,
                              price_tolerance=args.price_tolerance)
     result = reconcile(dataset, config)
+    queue = build_queue(result)
+
+    if args.queue_file:
+        queue.save(args.queue_file)
 
     if args.json:
         print(json.dumps(_report_dict(result, dataset), indent=2))
     else:
-        _print_report(result, dataset)
+        _print_report(result, dataset, review=args.review, queue=queue,
+                      queue_file=args.queue_file)
     return 0
 
 
@@ -60,7 +72,7 @@ def _decimal(value: str) -> Decimal:
         raise argparse.ArgumentTypeError(f"invalid decimal: {value!r}")
 
 
-def _print_report(result, dataset) -> None:
+def _print_report(result, dataset, review=False, queue=None, queue_file=None) -> None:
     print(f"erp-p2p-reconcile v{__version__}")
     print(f"dataset: {len(dataset.items)} items, {len(dataset.purchase_orders)} POs, "
           f"{len(dataset.goods_receipts)} GRs, {len(dataset.invoices)} invoices")
@@ -71,18 +83,24 @@ def _print_report(result, dataset) -> None:
     print()
     print(f"verdicts: {len(result.passed)} passed, {len(result.held)} held, "
           f"{len(result.open_lines)} open")
-    for verdict in result.held:
-        suffix = f"/{verdict.subtype}" if verdict.subtype else ""
-        print(f"  HELD  {verdict.po_id} {verdict.sku}: {verdict.primary_code}{suffix}")
-        print(f"        {verdict.detail}")
-    for verdict in result.passed:
-        print(f"  PASS  {verdict.po_id} {verdict.sku}: {verdict.detail}")
-    for verdict in result.open_lines:
-        print(f"  OPEN  {verdict.po_id} {verdict.sku}: {verdict.detail}")
-    if result.orphans:
-        print(f"orphan goods receipts: {len(result.orphans)}")
-        for orphan in result.orphans:
-            print(f"  ORPHAN {orphan.gr_id} -> {orphan.po_id} ({orphan.sku}): {orphan.reason}")
+    if review and queue is not None:
+        print()
+        print(render_review(queue))
+    else:
+        for verdict in result.held:
+            suffix = f"/{verdict.subtype}" if verdict.subtype else ""
+            print(f"  HELD  {verdict.po_id} {verdict.sku}: {verdict.primary_code}{suffix}")
+            print(f"        {verdict.detail}")
+        for verdict in result.passed:
+            print(f"  PASS  {verdict.po_id} {verdict.sku}: {verdict.detail}")
+        for verdict in result.open_lines:
+            print(f"  OPEN  {verdict.po_id} {verdict.sku}: {verdict.detail}")
+        if result.orphans:
+            print(f"orphan goods receipts: {len(result.orphans)}")
+            for orphan in result.orphans:
+                print(f"  ORPHAN {orphan.gr_id} -> {orphan.po_id} ({orphan.sku}): {orphan.reason}")
+    if queue_file is not None and queue is not None:
+        print(f"queue persisted to {queue_file} ({len(queue)} entries)")
     print()
     print("read-only: nothing was posted, written back, or adjusted.")
 

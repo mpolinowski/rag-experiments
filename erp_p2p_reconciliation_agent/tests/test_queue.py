@@ -1,0 +1,174 @@
+"""P2 gate: the exception queue.
+
+Held lines and orphan goods receipts land here; pass and open lines never do.
+Every line hold carries the three-way evidence. Decisions are recorded by a
+named owner, persisted, and queryable. The sign-off *stub* is P4 — this is the
+data layer it will call.
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from erp_p2p_reconciliation_agent.config import ReconcileConfig
+from erp_p2p_reconciliation_agent.loader import load_dataset
+from erp_p2p_reconciliation_agent.queue import (
+    VALID_ACTIONS,
+    ExceptionQueue,
+    build_queue,
+    render_review,
+)
+from erp_p2p_reconciliation_agent.reconcile import reconcile
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "demo"
+
+FIXED_AT = "2026-12-20T12:00:00+00:00"
+
+
+def _queue() -> ExceptionQueue:
+    dataset = load_dataset(FIXTURES)
+    return build_queue(reconcile(dataset, ReconcileConfig()))
+
+
+# --- what enters the queue --------------------------------------------------
+
+def test_queue_holds_every_exception_and_nothing_else():
+    # Demo set: 4 held lines + 1 orphan GR = 5 entries.
+    assert len(_queue()) == 5
+
+
+def test_pass_lines_never_enter_the_queue():
+    entry_ids = {entry.entry_id for entry in _queue().entries}
+    # Clean three-way matches stay out ...
+    assert "PO-2026-0001/WIDGET-12" not in entry_ids
+    assert "PO-2026-0003/BOLT-M8" not in entry_ids
+    # ... and so does the unbilled (open) line — nothing to review yet.
+    assert "PO-2026-0004/WIDGET-12" not in entry_ids
+    # But held lines do.
+    assert "PO-2026-0001/BOLT-M8" in entry_ids
+
+
+def test_orphan_gr_is_queued_with_its_reason():
+    orphans = _queue().by_code("orphan_gr")
+    assert len(orphans) == 1
+    assert orphans[0].entry_id == "GR-2026-0003"
+    assert orphans[0].evidence["reason"] == "PO not found"
+
+
+# --- evidence on the queue --------------------------------------------------
+
+def test_every_line_hold_carries_the_source_records():
+    line_holds = [e for e in _queue().entries if e.kind == "line_hold"]
+    assert len(line_holds) == 4
+    for entry in line_holds:
+        evidence = entry.evidence
+        assert "item" in evidence, entry.entry_id
+        assert "po_line" in evidence, entry.entry_id
+        assert evidence["invoice_lines"], entry.entry_id  # a held line was invoiced
+        # Only the missing_gr finding legitimately has no goods receipt.
+        if entry.primary_code != "missing_gr":
+            assert evidence["gr_lines"], entry.entry_id
+
+
+# --- decisions --------------------------------------------------------------
+
+def test_record_decision_and_query_it_back():
+    queue = _queue()
+    decision = queue.record_decision(
+        "PO-2026-0001/BOLT-M8", "approve", "Ken",
+        note="supplier confirmed 0.16", decided_at=FIXED_AT,
+    )
+    assert decision.action == "approve"
+    assert decision.decided_by == "Ken"
+    assert decision.decided_at == FIXED_AT
+
+    entry = queue.find("PO-2026-0001/BOLT-M8")
+    assert entry.decisions == [decision]
+    assert len(queue.decided()) == 1
+    assert len(queue.undecided()) == 4
+
+
+def test_decision_on_unknown_entry_fails_loud():
+    with pytest.raises(KeyError):
+        _queue().record_decision("PO-9999/NOPE", "approve", "Ken", decided_at=FIXED_AT)
+
+
+def test_invalid_action_is_rejected_and_nothing_is_recorded():
+    queue = _queue()
+    with pytest.raises(ValueError):
+        queue.record_decision("PO-2026-0001/BOLT-M8", "post_it", "Ken",
+                              decided_at=FIXED_AT)
+    assert queue.find("PO-2026-0001/BOLT-M8").decisions == []
+
+
+def test_decision_requires_a_named_owner():
+    # A named person owns judgment steps (sdlc/03) — no anonymous sign-off.
+    with pytest.raises(ValueError):
+        _queue().record_decision("PO-2026-0001/BOLT-M8", "approve", "   ",
+                                 decided_at=FIXED_AT)
+
+
+def test_valid_actions_are_the_small_sign_off_vocabulary():
+    assert VALID_ACTIONS == ("approve", "reject")
+
+
+# --- persistence ------------------------------------------------------------
+
+def test_queue_persists_and_reloads_with_decisions(tmp_path):
+    queue = _queue()
+    queue.record_decision("PO-2026-0001/BOLT-M8", "reject", "Ken",
+                          decided_at=FIXED_AT, note="price re-check pending")
+    path = tmp_path / "queue.json"
+    queue.save(path)
+
+    reloaded = ExceptionQueue.load(path)
+    assert len(reloaded) == len(queue)
+
+    entry = reloaded.find("PO-2026-0001/BOLT-M8")
+    assert len(entry.decisions) == 1
+    assert entry.decisions[0].action == "reject"
+    assert entry.decisions[0].decided_by == "Ken"
+    assert entry.decisions[0].note == "price re-check pending"
+    # Evidence survives the round-trip intact.
+    assert entry.evidence["item"]["sku"] == "BOLT-M8"
+    assert entry.evidence["po_line"]["po_id"] == "PO-2026-0001"
+
+
+def test_queue_file_is_human_readable_json(tmp_path):
+    # The audit trail is the demo — it should be a file a person can open.
+    path = tmp_path / "queue.json"
+    _queue().save(path)
+    data = json.loads(path.read_text())
+    assert data["version"] == "0.1.0"
+    assert len(data["entries"]) == 5
+    assert all("evidence" in entry for entry in data["entries"])
+
+
+def test_load_rejects_garbage(tmp_path):
+    path = tmp_path / "queue.json"
+    path.write_text('{"not": "a queue"}')
+    with pytest.raises(ValueError):
+        ExceptionQueue.load(path)
+
+
+# --- review view ------------------------------------------------------------
+
+def test_render_review_shows_three_records_side_by_side():
+    text = render_review(_queue())
+    assert "EXCEPTION QUEUE" in text
+    assert "PO-2026-0001/BOLT-M8" in text
+    assert "item master" in text
+    assert "purchase order" in text
+    assert "goods receipt" in text
+    assert "invoice" in text
+    assert "price_drift" in text
+    assert "(none)" in text  # no decisions recorded yet
+
+
+def test_render_review_reflects_a_recorded_decision():
+    queue = _queue()
+    queue.record_decision("PO-2026-0001/BOLT-M8", "approve", "Ken",
+                          decided_at=FIXED_AT)
+    text = render_review(queue)
+    assert "approve by Ken" in text

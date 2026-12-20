@@ -1,0 +1,274 @@
+"""Exception queue + persisted decisions (MISSION.md P2).
+
+Held lines and orphan goods receipts land here, each carrying the source records
+behind it — three-way evidence for line holds. Pass lines never enter the queue
+(their evidence is attached on the verdict, but they are not exceptions).
+
+The queue persists to a JSON file so decisions survive a run and stay queryable
+— the audit trail *is* the demo. A human sign-off decision (approve / reject, by
+a NAMED owner) is recorded here; the human-facing sign-off stub that triggers it
+is P4, and the drafting layer that suggests a fix is P3.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .models import LineVerdict, OrphanFinding, ReconcileResult
+
+# The sign-off vocabulary. Deliberately small: approve the hold, or reject it.
+# "Approve" confirms the exception stands for follow-up OUTSIDE this system;
+# "reject" clears it. Nothing here posts to an ERP — that is the whole point.
+VALID_ACTIONS: tuple[str, ...] = ("approve", "reject")
+
+_QUEUE_VERSION = "0.1.0"
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One human sign-off decision on an exception entry.
+
+    ``decided_by`` is required and non-empty: a named person owns judgment
+    steps (sdlc/03). ``decided_at`` is an ISO-8601 timestamp, injected so tests
+    stay deterministic.
+    """
+
+    action: str
+    decided_by: str
+    decided_at: str
+    note: str = ""
+
+
+@dataclass
+class ExceptionEntry:
+    """One exception in the queue: a held line, or an orphan goods receipt."""
+
+    entry_id: str
+    kind: str               # "line_hold" | "orphan_gr"
+    supplier: str | None
+    sku: str
+    primary_code: str
+    subtype: str | None
+    detail: str
+    evidence: dict          # source records side by side (JSON-safe)
+    decisions: list[Decision] = field(default_factory=list)
+
+
+def build_queue(result: ReconcileResult) -> "ExceptionQueue":
+    """Collect every exception from a reconcile result.
+
+    Pass lines are excluded by construction: only ``held`` verdicts and orphan
+    findings become entries. Open lines (no invoice yet) are not exceptions —
+    there is nothing to review until an invoice arrives — so they stay out too.
+    """
+    entries: list[ExceptionEntry] = []
+    for verdict in result.held:
+        entries.append(_entry_from_verdict(verdict))
+    for orphan in result.orphans:
+        entries.append(_entry_from_orphan(orphan))
+    return ExceptionQueue(entries)
+
+
+def _entry_from_verdict(verdict: LineVerdict) -> ExceptionEntry:
+    return ExceptionEntry(
+        entry_id=f"{verdict.po_id}/{verdict.sku}",
+        kind="line_hold",
+        supplier=verdict.supplier,
+        sku=verdict.sku,
+        primary_code=verdict.primary_code,
+        subtype=verdict.subtype,
+        detail=verdict.detail,
+        evidence=verdict.evidence,
+    )
+
+
+def _entry_from_orphan(orphan: OrphanFinding) -> ExceptionEntry:
+    return ExceptionEntry(
+        entry_id=orphan.gr_id,
+        kind="orphan_gr",
+        supplier=None,
+        sku=orphan.sku,
+        primary_code="orphan_gr",
+        subtype=None,
+        detail=f"{orphan.gr_id} -> {orphan.po_id}: {orphan.reason}",
+        evidence={
+            "gr_id": orphan.gr_id,
+            "po_id": orphan.po_id,
+            "sku": orphan.sku,
+            "reason": orphan.reason,
+        },
+    )
+
+
+class ExceptionQueue:
+    """The exception queue: queryable, persistable, decision-recording."""
+
+    def __init__(self, entries: list[ExceptionEntry] | None = None):
+        self.entries: list[ExceptionEntry] = entries if entries is not None else []
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    # --- querying -----------------------------------------------------------
+
+    def find(self, entry_id: str) -> ExceptionEntry | None:
+        for entry in self.entries:
+            if entry.entry_id == entry_id:
+                return entry
+        return None
+
+    def by_code(self, code: str) -> list[ExceptionEntry]:
+        return [e for e in self.entries if e.primary_code == code]
+
+    def undecided(self) -> list[ExceptionEntry]:
+        return [e for e in self.entries if not e.decisions]
+
+    def decided(self) -> list[ExceptionEntry]:
+        return [e for e in self.entries if e.decisions]
+
+    # --- decisions ----------------------------------------------------------
+
+    def record_decision(
+        self,
+        entry_id: str,
+        action: str,
+        decided_by: str,
+        note: str = "",
+        decided_at: str | None = None,
+    ) -> Decision:
+        """Record a human sign-off decision on an entry. Fail-closed.
+
+        Raises ``KeyError`` for an unknown entry, ``ValueError`` for an unknown
+        action or a missing owner. Multiple decisions per entry are allowed —
+        the queue is an audit trail, not a one-shot latch.
+        """
+        entry = self.find(entry_id)
+        if entry is None:
+            raise KeyError(f"no exception entry {entry_id!r}")
+        if action not in VALID_ACTIONS:
+            raise ValueError(
+                f"invalid action {action!r}; expected one of {list(VALID_ACTIONS)}"
+            )
+        if not decided_by or not decided_by.strip():
+            raise ValueError("decided_by must be a named owner")
+
+        decision = Decision(
+            action=action,
+            decided_by=decided_by.strip(),
+            decided_at=decided_at
+            or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            note=note,
+        )
+        entry.decisions.append(decision)
+        return decision
+
+    # --- persistence --------------------------------------------------------
+
+    def save(self, path: str | Path) -> None:
+        """Persist the queue (entries + decisions) as a JSON file."""
+        payload = {
+            "version": _QUEUE_VERSION,
+            "entries": [asdict(entry) for entry in self.entries],
+        }
+        Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ExceptionQueue":
+        """Load a persisted queue. Fail-closed on anything malformed."""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "entries" not in data:
+            raise ValueError(f"{path}: not a queue file (missing 'entries')")
+        entries = [_entry_from_dict(record) for record in data["entries"]]
+        return cls(entries)
+
+
+def _entry_from_dict(record: dict) -> ExceptionEntry:
+    decisions = [Decision(**dec) for dec in record.get("decisions", [])]
+    return ExceptionEntry(
+        entry_id=record["entry_id"],
+        kind=record["kind"],
+        supplier=record.get("supplier"),
+        sku=record["sku"],
+        primary_code=record["primary_code"],
+        subtype=record.get("subtype"),
+        detail=record["detail"],
+        evidence=record["evidence"],
+        decisions=decisions,
+    )
+
+
+# --- review view ------------------------------------------------------------
+
+
+def render_review(queue: ExceptionQueue) -> str:
+    """Human-readable review: the source records side by side per hold.
+
+    This is the reviewer's screen — no web UI, just text (out-of-scope: a web UI
+    is explicitly not in v1). Pass lines are absent; only exceptions show up.
+    """
+    line_holds = [e for e in queue.entries if e.kind == "line_hold"]
+    orphans = [e for e in queue.entries if e.kind == "orphan_gr"]
+    lines = [
+        f"EXCEPTION QUEUE — {len(queue.entries)} entries "
+        f"({len(line_holds)} line holds, {len(orphans)} orphan goods receipts)",
+        "",
+    ]
+    for index, entry in enumerate(queue.entries, start=1):
+        lines.extend(_render_entry(index, entry))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _render_entry(index: int, entry: ExceptionEntry) -> list[str]:
+    header = f"[{index}] {entry.entry_id} — {entry.primary_code}"
+    if entry.subtype:
+        header += f"/{entry.subtype}"
+    out = [header]
+    if entry.supplier:
+        out.append(f"    supplier   : {entry.supplier}")
+    out.append(f"    detail     : {entry.detail}")
+    if entry.kind == "line_hold":
+        out.extend(_render_line_evidence(entry.evidence))
+    out.append(f"    decisions  : {_render_decisions(entry)}")
+    return out
+
+
+def _render_line_evidence(evidence: dict) -> list[str]:
+    item = evidence["item"]
+    po = evidence["po_line"]
+    out = [
+        f"    item master  : {item['sku']} — pack {item['pack_size']} "
+        f"{item['base_uom']}/case, master price {item['unit_price']}",
+        f"    purchase order: {po['po_id']} — {po['qty']} {po['uom']} "
+        f"@ {po['unit_price']}",
+    ]
+    gr_lines = evidence["gr_lines"]
+    if gr_lines:
+        for gr in gr_lines:
+            out.append(f"    goods receipt : {gr['gr_id']} — {gr['qty']} {gr['uom']}")
+    else:
+        out.append("    goods receipt : (none — this is the finding)")
+    for inv in evidence["invoice_lines"]:
+        pack = (
+            f" x {inv['units_per_case']}/case" if inv["uom"] == "case" else ""
+        )
+        out.append(
+            f"    invoice      : {inv['invoice_id']} — {inv['qty']} {inv['uom']}"
+            f"{pack} @ {inv['unit_price']}"
+        )
+    return out
+
+
+def _render_decisions(entry: ExceptionEntry) -> str:
+    if not entry.decisions:
+        return "(none)"
+    parts = []
+    for d in entry.decisions:
+        part = f"{d.action} by {d.decided_by} at {d.decided_at}"
+        if d.note:
+            part += f" — {d.note}"
+        parts.append(part)
+    return "; ".join(parts)
