@@ -54,6 +54,9 @@ class ExceptionEntry:
     subtype: str | None
     detail: str
     evidence: dict          # source records side by side (JSON-safe)
+    # P3 drafting layer output (JSON-safe DraftNote fields), if drafted.
+    # A plain dict on purpose: the queue store must not import the model layer.
+    draft: dict | None = None
     decisions: list[Decision] = field(default_factory=list)
 
 
@@ -196,6 +199,7 @@ def _entry_from_dict(record: dict) -> ExceptionEntry:
         subtype=record.get("subtype"),
         detail=record["detail"],
         evidence=record["evidence"],
+        draft=record.get("draft"),
         decisions=decisions,
     )
 
@@ -232,8 +236,25 @@ def _render_entry(index: int, entry: ExceptionEntry) -> list[str]:
     out.append(f"    detail     : {entry.detail}")
     if entry.kind == "line_hold":
         out.extend(_render_line_evidence(entry.evidence))
+    out.extend(_render_draft(entry))
     out.append(f"    decisions  : {_render_decisions(entry)}")
     return out
+
+
+def _render_draft(entry: ExceptionEntry) -> list[str]:
+    """The P3 drafted note, if one exists. Drafts are opt-in (--draft), so an
+    undrafted run renders exactly as it did before the drafting layer existed."""
+    draft = entry.draft
+    if not draft:
+        return []
+    lines = [
+        f"    draft       : [{draft['source']}] {draft['note']}",
+        f"                   suggested: {draft['suggested_action']}",
+    ]
+    if draft.get("verifier"):
+        # The fallback receipt: why the model's output was rejected.
+        lines.append(f"                   verifier : {draft['verifier']}")
+    return lines
 
 
 def _render_line_evidence(evidence: dict) -> list[str]:

@@ -13,7 +13,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import __version__
-from .config import ReconcileConfig
+from .config import ReconcileConfig, load_model_config
+from .draft import annotate_queue, openai_compatible_client
 from .loader import load_dataset
 from .queue import build_queue, render_review
 from .reconcile import reconcile
@@ -40,6 +41,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--queue-file", metavar="PATH", default=None,
                         help="persist the exception queue (entries + decisions) "
                              "to a JSON file")
+    parser.add_argument("--draft", action="store_true",
+                        help="draft grounded reviewer notes for the queue with "
+                             "the local model endpoint (schema-checked, grounded; "
+                             "falls back to deterministic templates, logged)")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
@@ -53,6 +58,20 @@ def main(argv: list[str] | None = None) -> int:
                              price_tolerance=args.price_tolerance)
     result = reconcile(dataset, config)
     queue = build_queue(result)
+
+    if args.draft:
+        # Draft BEFORE persisting, so the queue file carries the notes too.
+        notes = annotate_queue(
+            queue,
+            openai_compatible_client(load_model_config()),
+            on_fallback=lambda entry_id, reason: print(
+                f"warning: draft for {entry_id} fell back to template ({reason})",
+                file=sys.stderr,
+            ),
+        )
+        model_count = sum(1 for note in notes if note.source == "model")
+        print(f"drafted {len(notes)} notes: {model_count} model, "
+              f"{len(notes) - model_count} fallback", file=sys.stderr)
 
     if args.queue_file:
         queue.save(args.queue_file)
