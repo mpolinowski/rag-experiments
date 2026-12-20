@@ -16,6 +16,7 @@ from erp_p2p_reconciliation_agent.loader import load_dataset
 from erp_p2p_reconciliation_agent.queue import (
     VALID_ACTIONS,
     ExceptionQueue,
+    SignoffError,
     build_queue,
     render_review,
 )
@@ -111,6 +112,58 @@ def test_decision_requires_a_named_owner():
 
 def test_valid_actions_are_the_small_sign_off_vocabulary():
     assert VALID_ACTIONS == ("approve", "reject")
+
+
+# --- the sign-off stub (P4): apply_decisions --------------------------------
+
+def test_apply_decisions_records_a_valid_sheet():
+    queue = _queue()
+    applied = queue.apply_decisions([
+        {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+         "decided_by": "Ken", "note": "supplier confirmed 0.16",
+         "decided_at": FIXED_AT},
+        {"entry_id": "GR-2026-0003", "action": "reject", "decided_by": "Mike"},
+    ])
+    assert len(applied) == 2
+    bolt = queue.find("PO-2026-0001/BOLT-M8").decisions[0]
+    assert bolt.action == "approve"
+    assert bolt.decided_at == FIXED_AT          # passed through, not restamped
+    assert bolt.note == "supplier confirmed 0.16"
+    orphan = queue.find("GR-2026-0003").decisions[0]
+    assert orphan.action == "reject"
+    assert orphan.decided_by == "Mike"
+    assert len(queue.decided()) == 2
+
+
+def test_apply_decisions_is_all_or_nothing():
+    # A rejected sheet cannot leave a half-signed queue behind.
+    queue = _queue()
+    with pytest.raises(SignoffError):
+        queue.apply_decisions([
+            {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+             "decided_by": "Ken"},
+            {"entry_id": "PO-9999/NOPE", "action": "approve",
+             "decided_by": "Ken"},
+        ])
+    assert all(entry.decisions == [] for entry in queue.entries)
+
+
+def test_apply_decisions_reports_every_problem_at_once():
+    queue = _queue()
+    with pytest.raises(SignoffError) as excinfo:
+        queue.apply_decisions([
+            "not-a-decision-object",
+            {"entry_id": "PO-9999/NOPE", "action": "approve",
+             "decided_by": "   "},
+            {"entry_id": "PO-2026-0001/BOLT-M8", "action": "post_it",
+             "decided_by": "Ken", "note": 42},
+        ])
+    message = str(excinfo.value)
+    # All three records fail; every problem is listed, none applied.
+    assert "decision 0" in message
+    assert "decision 1" in message
+    assert "decision 2" in message
+    assert all(entry.decisions == [] for entry in queue.entries)
 
 
 # --- persistence ------------------------------------------------------------

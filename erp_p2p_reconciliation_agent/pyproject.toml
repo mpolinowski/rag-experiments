@@ -7,7 +7,11 @@ authors = [
     { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "langfuse>=5.2.0",
+    "langgraph>=1.2.24",
+    "python-dotenv>=1.2.4",
+]
 
 [project.scripts]
 erp-p2p-reconcile = "erp_p2p_reconciliation_agent.cli:main"

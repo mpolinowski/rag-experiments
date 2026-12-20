@@ -1,7 +1,13 @@
 """Command-line entry point: ``erp-p2p-reconcile``.
 
-Read-only by construction — this process loads fixtures, reconciles, and prints
-a report. It never writes back to any system; the final line says so out loud.
+Read-only by construction — this process loads fixtures, reconciles through the
+LangGraph state machine, and prints a report. It never writes back to any
+system; the final line says so out loud.
+
+The CLI is a thin shell over ``graph.run_pipeline``: the same state machine the
+offline suite exercises, with the draft client injected at the seam. Sign-off
+decisions arrive as a JSON sheet (``--signoff``) and are validated all-or-nothing
+before a single one is recorded.
 """
 
 from __future__ import annotations
@@ -12,12 +18,17 @@ import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from . import __version__
 from .config import ReconcileConfig, load_model_config
-from .draft import annotate_queue, openai_compatible_client
-from .loader import load_dataset
-from .queue import build_queue, render_review
-from .reconcile import reconcile
+from .draft import openai_compatible_client
+from .graph import run_pipeline
+from .queue import render_review
+from .report import render_report
+
+# Repo root: src/erp_p2p_reconciliation_agent/cli.py -> two levels up.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,8 +37,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Read-only three-way match (PO x goods receipt x invoice) "
                     "over a fixture dataset.",
     )
-    parser.add_argument("fixtures", nargs="?", default="fixtures/demo",
+    parser.add_argument("fixtures_pos", nargs="?", default=None,
+                        metavar="FIXTURES",
                         help="fixtures directory (default: fixtures/demo)")
+    parser.add_argument("--fixtures", dest="fixtures", default=None,
+                        metavar="DIR",
+                        help="fixtures directory (same as the positional form)")
     parser.add_argument("--json", action="store_true",
                         help="emit a JSON report to stdout instead of text")
     parser.add_argument("--qty-tolerance", type=int, default=0, metavar="N",
@@ -45,30 +60,55 @@ def main(argv: list[str] | None = None) -> int:
                         help="draft grounded reviewer notes for the queue with "
                              "the local model endpoint (schema-checked, grounded; "
                              "falls back to deterministic templates, logged)")
+    parser.add_argument("--signoff", metavar="PATH", default=None,
+                        help="JSON sheet of sign-off decisions to record: a list "
+                             "of {entry_id, action, decided_by, note?}. Validated "
+                             "all-or-nothing — a rejected sheet records nothing")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
-    try:
-        dataset = load_dataset(Path(args.fixtures))
-    except FileNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    # MISSION.md's success command uses --fixtures; the positional form stays
+    # supported for the tests and for old habits.
+    fixtures_dir = args.fixtures or args.fixtures_pos or "fixtures/demo"
+
+    # Family pattern: the repo .env (gitignored) may carry the LangFuse keys
+    # and endpoint settings. override=False — an exported variable always wins.
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+    if not Path(fixtures_dir).is_dir():
+        print(f"error: fixtures directory not found: {fixtures_dir}",
+              file=sys.stderr)
         return 2
+
+    decisions: list[dict] | None = None
+    if args.signoff is not None:
+        try:
+            decisions = _load_decision_sheet(Path(args.signoff))
+        except (OSError, ValueError) as exc:
+            # File-level problems are usage errors: fix the sheet, rerun.
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     config = ReconcileConfig(qty_tolerance=args.qty_tolerance,
                              price_tolerance=args.price_tolerance)
-    result = reconcile(dataset, config)
-    queue = build_queue(result)
+    draft_client = (openai_compatible_client(load_model_config())
+                    if args.draft else None)
+
+    state = run_pipeline(fixtures_dir, config=config,
+                         draft_client=draft_client, decisions=decisions)
+    if state.get("error"):
+        # Fail closed: a bad dataset or a rejected sign-off sheet ends the run
+        # here — no partial report, nothing persisted.
+        print(f"error: {state['error']}", file=sys.stderr)
+        return 1
+
+    result = state["result"]
+    dataset = state["dataset"]
+    queue = state["queue"]
+    report = state["report"]
 
     if args.draft:
-        # Draft BEFORE persisting, so the queue file carries the notes too.
-        notes = annotate_queue(
-            queue,
-            openai_compatible_client(load_model_config()),
-            on_fallback=lambda entry_id, reason: print(
-                f"warning: draft for {entry_id} fell back to template ({reason})",
-                file=sys.stderr,
-            ),
-        )
+        notes = state.get("notes") or []
         model_count = sum(1 for note in notes if note.source == "model")
         print(f"drafted {len(notes)} notes: {model_count} model, "
               f"{len(notes) - model_count} fallback", file=sys.stderr)
@@ -77,11 +117,32 @@ def main(argv: list[str] | None = None) -> int:
         queue.save(args.queue_file)
 
     if args.json:
-        print(json.dumps(_report_dict(result, dataset), indent=2))
+        print(json.dumps(_report_dict(result, dataset, report), indent=2))
     else:
-        _print_report(result, dataset, review=args.review, queue=queue,
-                      queue_file=args.queue_file)
+        _print_report(result, dataset, report=report, review=args.review,
+                      queue=queue, queue_file=args.queue_file)
     return 0
+
+
+def _load_decision_sheet(path: Path) -> list[dict]:
+    """Parse the sign-off sheet.
+
+    File-level problems (missing file, malformed JSON, wrong shape) are raised
+    here — usage errors. Record-level validation (known entry, valid action,
+    named owner) happens in the queue, fail closed.
+    """
+    try:
+        sheet = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise FileNotFoundError(f"sign-off file not found: {path}") from None
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"sign-off file is not valid JSON: {exc}") from None
+    if not isinstance(sheet, list):
+        raise ValueError(
+            f"sign-off file must contain a JSON list of decisions, "
+            f"got {type(sheet).__name__}"
+        )
+    return sheet
 
 
 def _decimal(value: str) -> Decimal:
@@ -91,7 +152,8 @@ def _decimal(value: str) -> Decimal:
         raise argparse.ArgumentTypeError(f"invalid decimal: {value!r}")
 
 
-def _print_report(result, dataset, review=False, queue=None, queue_file=None) -> None:
+def _print_report(result, dataset, report=None, review=False, queue=None,
+                  queue_file=None) -> None:
     print(f"erp-p2p-reconcile v{__version__}")
     print(f"dataset: {len(dataset.items)} items, {len(dataset.purchase_orders)} POs, "
           f"{len(dataset.goods_receipts)} GRs, {len(dataset.invoices)} invoices")
@@ -118,14 +180,17 @@ def _print_report(result, dataset, review=False, queue=None, queue_file=None) ->
             print(f"orphan goods receipts: {len(result.orphans)}")
             for orphan in result.orphans:
                 print(f"  ORPHAN {orphan.gr_id} -> {orphan.po_id} ({orphan.sku}): {orphan.reason}")
+    if report is not None:
+        print()
+        print(render_report(report))
     if queue_file is not None and queue is not None:
         print(f"queue persisted to {queue_file} ({len(queue)} entries)")
     print()
     print("read-only: nothing was posted, written back, or adjusted.")
 
 
-def _report_dict(result, dataset) -> dict:
-    return {
+def _report_dict(result, dataset, report=None) -> dict:
+    payload = {
         "version": __version__,
         "dataset": {
             "items": len(dataset.items),
@@ -150,6 +215,10 @@ def _report_dict(result, dataset) -> dict:
             for orphan in result.orphans
         ],
     }
+    if report is not None:
+        # P4 batch metrics: the hand-reconcilable numbers, JSON-safe.
+        payload["metrics"] = report
+    return payload
 
 
 def _verdict_dict(verdict) -> dict:

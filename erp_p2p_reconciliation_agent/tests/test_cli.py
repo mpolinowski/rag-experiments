@@ -5,7 +5,9 @@ from pathlib import Path
 
 from erp_p2p_reconciliation_agent.cli import main
 
-FIXTURES = str(Path(__file__).resolve().parents[1] / "fixtures" / "demo")
+FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "demo"
+FIXTURES = str(FIXTURES_DIR)
+SIGNOFF_SHEET = str(FIXTURES_DIR / "signoff.json")
 
 
 def test_cli_json_report(capsys):
@@ -68,3 +70,71 @@ def test_cli_queue_file_works_with_json_report(tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["summary"]["held"] == 4
     assert queue_file.exists()
+
+
+# --- P4: batch metrics --------------------------------------------------------
+
+def test_cli_text_report_includes_batch_metrics(capsys):
+    rc = main([FIXTURES])
+    out = capsys.readouterr().out
+    assert "batch metrics" in out
+    assert "exception rate" in out
+    assert "(assumed)" in out  # the effort figure is labeled, not smuggled in
+
+
+def test_cli_json_report_carries_the_metrics_block(capsys):
+    rc = main([FIXTURES, "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["metrics"]["lines"] == {
+        "total": 7, "passed": 2, "held": 4, "open": 1, "orphans": 1,
+        "fully_matched": 6,
+    }
+    assert report["metrics"]["signoff"]["decided"] == 0
+
+
+# --- P4: the sign-off stub ----------------------------------------------------
+
+def test_cli_signoff_sheet_records_a_decision(tmp_path, capsys):
+    sheet = tmp_path / "signoff.json"
+    sheet.write_text(json.dumps([
+        {"entry_id": "PO-2026-0001/BOLT-M8", "action": "approve",
+         "decided_by": "Ken", "note": "supplier confirmed"},
+    ]))
+    rc = main([FIXTURES, "--review", "--signoff", str(sheet)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "approve by Ken" in out
+    assert "sign-off: 1 recorded (1 approve, 0 reject), 4 awaiting review" in out
+
+
+def test_cli_demo_signoff_sheet_approves_one_hold(capsys):
+    # The success demo ships with its sign-off sheet (MISSION.md).
+    rc = main([FIXTURES, "--review", "--signoff", SIGNOFF_SHEET])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "approve by" in out
+    assert "sign-off: 1 recorded" in out
+
+
+def test_cli_rejected_signoff_sheet_fails_closed(tmp_path, capsys):
+    sheet = tmp_path / "signoff.json"
+    sheet.write_text(json.dumps([
+        {"entry_id": "PO-9999/NOPE", "action": "approve", "decided_by": "Ken"},
+    ]))
+    rc = main([FIXTURES, "--signoff", str(sheet)])
+    assert rc == 1
+    assert "sign-off rejected" in capsys.readouterr().err
+
+
+def test_cli_malformed_signoff_sheet_exits_2(tmp_path, capsys):
+    sheet = tmp_path / "signoff.json"
+    sheet.write_text("{ this is not json")
+    rc = main([FIXTURES, "--signoff", str(sheet)])
+    assert rc == 2
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+def test_cli_missing_signoff_sheet_exits_2(tmp_path, capsys):
+    rc = main([FIXTURES, "--signoff", str(tmp_path / "nope.json")])
+    assert rc == 2
+    assert "not found" in capsys.readouterr().err

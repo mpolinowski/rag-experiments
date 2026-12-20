@@ -5,9 +5,10 @@ behind it — three-way evidence for line holds. Pass lines never enter the queu
 (their evidence is attached on the verdict, but they are not exceptions).
 
 The queue persists to a JSON file so decisions survive a run and stay queryable
-— the audit trail *is* the demo. A human sign-off decision (approve / reject, by
-a NAMED owner) is recorded here; the human-facing sign-off stub that triggers it
-is P4, and the drafting layer that suggests a fix is P3.
+— the audit trail *is* the demo. Human sign-off (approve / reject, by a NAMED
+owner) is recorded through ``apply_decisions`` — the sign-off stub (P4): the
+file of decisions is validated all-or-nothing before a single one is recorded.
+The drafting layer that suggests a fix for each entry is P3.
 """
 
 from __future__ import annotations
@@ -25,6 +26,10 @@ from .models import LineVerdict, OrphanFinding, ReconcileResult
 VALID_ACTIONS: tuple[str, ...] = ("approve", "reject")
 
 _QUEUE_VERSION = "0.1.0"
+
+
+class SignoffError(Exception):
+    """A sign-off decision file was rejected. Nothing was recorded."""
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,54 @@ class ExceptionQueue:
         )
         entry.decisions.append(decision)
         return decision
+
+    def apply_decisions(self, decisions: list[dict]) -> list[Decision]:
+        """The sign-off stub (P4): record human decisions, all-or-nothing.
+
+        Every record is validated BEFORE any is applied, so a malformed file
+        cannot leave a half-signed queue — fail closed, same rule as the
+        loader. ``decided_at`` is passed through when present (tests and
+        signed-off sheets stay deterministic); otherwise it is stamped now.
+        """
+        problems: list[str] = []
+        for index, record in enumerate(decisions):
+            if not isinstance(record, dict):
+                problems.append(
+                    f"decision {index}: expected an object, "
+                    f"got {type(record).__name__}"
+                )
+                continue
+            entry_id = record.get("entry_id")
+            if entry_id is None or self.find(entry_id) is None:
+                problems.append(f"decision {index}: unknown entry_id {entry_id!r}")
+            if record.get("action") not in VALID_ACTIONS:
+                problems.append(
+                    f"decision {index}: action {record.get('action')!r} must be "
+                    f"one of {list(VALID_ACTIONS)}"
+                )
+            if not str(record.get("decided_by") or "").strip():
+                problems.append(
+                    f"decision {index}: decided_by is required (a named owner)"
+                )
+            if "note" in record and not isinstance(record["note"], str):
+                problems.append(f"decision {index}: note must be a string")
+        if problems:
+            raise SignoffError(
+                "sign-off rejected, nothing recorded:\n  - " + "\n  - ".join(problems)
+            )
+
+        applied: list[Decision] = []
+        for record in decisions:
+            applied.append(
+                self.record_decision(
+                    record["entry_id"],
+                    record["action"],
+                    record["decided_by"],
+                    note=record.get("note", ""),
+                    decided_at=record.get("decided_at"),
+                )
+            )
+        return applied
 
     # --- persistence --------------------------------------------------------
 

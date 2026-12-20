@@ -21,17 +21,19 @@ each document to base units against the item master before comparing anything.
 ```bash
 uv sync
 uv run erp-p2p-reconcile            # text report over fixtures/demo
-uv run erp-p2p-reconcile --json     # machine-readable report
+uv run erp-p2p-reconcile --fixtures fixtures/demo/ --review --draft \
+    --signoff fixtures/demo/signoff.json   # the full success demo
+uv run erp-p2p-reconcile --json     # machine-readable report (incl. batch metrics)
 uv run erp-p2p-reconcile --review   # exception queue: three records side by side per hold
 uv run erp-p2p-reconcile --draft --review   # + grounded reviewer notes from the local model
 uv run erp-p2p-reconcile --queue-file queue.json   # persist the queue for review
 uv run pytest                       # offline suite (no network, no credentials)
 ```
 
-The core is **stdlib-only** (dataclasses + `Decimal` + pure functions), so the whole
-reconciliation runs offline with zero runtime dependencies — including the P3 drafting
-layer, which talks to a local OpenAI-compatible endpoint over stdlib `urllib`. LangGraph
-wiring arrives in P4 without changing these data shapes.
+The deterministic core stays **stdlib-only** (dataclasses + `Decimal` + pure
+functions). P4 layers its dependencies on top without changing the data shapes:
+LangGraph orchestrates the pipeline, and LangFuse tracing is opt-in via env. The
+drafting layer talks to a local OpenAI-compatible endpoint over stdlib `urllib`.
 
 ## What it reconciles
 
@@ -62,8 +64,59 @@ uv run erp-p2p-reconcile --review                 # the reviewer's screen
 uv run erp-p2p-reconcile --queue-file queue.json  # persist the queue
 ```
 
-The drafting layer (P3) plugs into this queue; the human sign-off stub (P4) will
-trigger the decisions it already records.
+The drafting layer (P3) plugs into this queue, and the sign-off stub (P4)
+records the decisions it already stores — see below.
+
+## State machine, sign-off & batch metrics (P4)
+
+One LangGraph state machine is the single code path: the CLI runs it, and the
+offline suite runs the **same** graph with an injected fake draft client — so
+demo and tests exercise identical code.
+
+```
+intake -> match -> queue -> [draft] -> [signoff] -> report
+```
+
+Drafting and sign-off are conditional nodes: no draft client, no drafting; no
+decision sheet, no sign-off. The report is built from whatever ran. Fail-closed
+exits are part of the contract — a bad dataset or a rejected decision sheet ends
+the run with an error state, never a partial report.
+
+**Sign-off stub.** `--signoff PATH` takes a JSON sheet of decisions:
+
+```json
+[
+  {
+    "entry_id": "PO-2026-0001/BOLT-M8",
+    "action": "approve",
+    "decided_by": "Ken",
+    "note": "supplier confirmed the 0.16 price",
+    "decided_at": "2026-12-20T12:00:00+00:00"
+  }
+]
+```
+
+The sheet is validated **all-or-nothing**: every record is checked (known entry,
+`approve`/`reject` only, named owner, string note) before a single one is
+recorded, so a malformed sheet cannot leave a half-signed queue. `decided_at`
+passes through when present (deterministic demos) and is stamped otherwise.
+`fixtures/demo/signoff.json` ships with the demo: one hold approved.
+
+**Batch metrics.** Every run ends with the numbers a buyer's office would track:
+auto-match vs exception rate over fully-matched lines (open lines are
+incomplete, not exceptions — they never get an invoice to match against),
+findings by code, draft source split, sign-off progress, and effort avoided.
+The only estimate — `MANUAL_MATCH_MINUTES_PER_LINE = 5` in `report.py` — is
+declared in code, labelled "(assumed)" in the output, and never used to decide
+anything. Every figure is hand-reconcilable against the fixtures.
+
+**LangFuse tracing (opt-in, fail-soft).** Set `LANGFUSE_PUBLIC_KEY` and
+`LANGFUSE_SECRET_KEY` (plus `LANGFUSE_BASE_URL` if not the default) and each run
+produces one trace named `ERP P2P Reconciliation` with a span per graph node;
+template fallbacks also emit `draft_fallback` events. Telemetry never breaks the
+pipeline: an unreachable server warns once and the run proceeds untraced. A
+gitignored `.env` in the repo root is loaded at CLI start (family pattern,
+`override=False` — exported variables win).
 
 ## Drafting layer (P3)
 
@@ -100,10 +153,12 @@ src/erp_p2p_reconciliation_agent/
   loader.py     fixture loading + schema validation (fail closed)
   reconcile.py  the deterministic three-way match
   evidence.py   source-record attachment for every verdict
-  queue.py      exception queue + persisted decisions + review view
+  queue.py      exception queue + persisted decisions + sign-off + review view
   draft.py      LLM drafting layer: schema check, grounding verifier, fallback
+  graph.py      LangGraph state machine + opt-in LangFuse tracing (the one code path)
+  report.py     batch metrics: rates, codes, drafts, sign-off, effort
   config.py     tolerances + model endpoint settings (declared business rules)
   cli.py        erp-p2p-reconcile entry point
-fixtures/demo/  synthetic dataset — every taxonomy path fires
+fixtures/demo/  synthetic dataset — every taxonomy path fires (+ signoff.json)
 tests/          offline suite incl. an independent arithmetic re-check
 ```
