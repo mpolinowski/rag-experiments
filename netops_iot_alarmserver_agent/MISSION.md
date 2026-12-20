@@ -313,7 +313,8 @@ escalates to `needs_human`; never stall.
 
 Per-camera, camera-first naming (globs cleanly): `CAM_<n>_IP`, `CAM_<n>_HTTP_USER`,
 `CAM_<n>_HTTP_PASSWORD`, `CAM_<n>_MQTT_ID`. The broker login stays global
-`MQTT_HOST/PORT/USER/PASSWORD`. Legacy single-camera `.env` (`CAMERA_HOST`, `CGI_USER`,
+`MQTT_BROKER/PORT/USER/PASSWORD` (empty `MQTT_BROKER` → the camera's own host).
+Legacy single-camera `.env` (`CAMERA_HOST`, `CGI_USER`,
 …) still works as `CAM_1` so the P0–P3 PoC doesn't break.
 
 ### camera_id routing — as built (capture-side N-prefix routing deferred)
@@ -348,9 +349,10 @@ symbols, and only a marked-vs-unmarked diff gave a trustworthy answer. Flow: age
 → **user confirms positions + headings via the PNG** → user fills credentials → agent
 validates. Stamp `provenance` so the agent knows when to distrust geometry.
 
-### Floor-plan input — how to provide it  `→ README seed`
+### Floor-plan input — how to provide it
 
-> **TODO(README):** promote this subsection into `README.md` ("Providing a floor plan").
+> Promoted into `README.md` §2a ("Create a floor plan") — keep both in sync when
+> calibration lessons change.
 
 What makes a floor plan the agent can actually reason over (learned calibrating
 `Floor_Plan1.jpg`):

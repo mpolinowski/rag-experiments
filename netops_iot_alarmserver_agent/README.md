@@ -69,6 +69,8 @@ uv sync            # creates .venv, installs all deps
 - **Label every marker with its id as text** (`CAM_1`, …) — text labels are the most reliable extraction anchor
 - Use a body + cone shape to convey heading (a labeled dot is fine if only position matters); avoid markers ≤20 px that merge into linework
 - Ship an **unmarked control copy** of the plan — diffing marked-vs-unmarked cleanly separates added cameras from original artwork
+- Include a **scale bar** if you want distance reasoning: without known dimensions you get routing ("CAM_2 is west"), not timing ("~4 s") — fine for rediscovery either way
+- **No usable plan?** Fall back to a verbal room list (which rooms each camera covers) or hand-edit `data/cameras.json` — the calibration tool also accepts a hand-written draft JSON
 - Recalibrate whenever a camera moves
 
 
