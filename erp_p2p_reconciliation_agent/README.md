@@ -1,4 +1,4 @@
-# erp_p2p_reconciliation_agent
+# ERP P2P Reconciliation Agent
 
 Read-only three-way match for procure-to-pay: **purchase order × goods receipt ×
 invoice**, reconciled by deterministic code, with mismatches held in an exception
@@ -8,6 +8,8 @@ signs off. Nothing posts — there is no write path in v1.
 Lane C of the Industrial AI infrastructure map: the ERP is the system of record,
 agents reconcile, humans approve exceptions. See [`MISSION.md`](./MISSION.md) for the
 full contract, taxonomy, and phase plan.
+
+![ERP P2P Reconciliation Agent](./erp_p2p_reconciliation_agent_architecture.png)
 
 ## Why it exists
 
