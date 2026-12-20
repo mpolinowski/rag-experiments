@@ -1,0 +1,202 @@
+# MISSION — erp_p2p_reconciliation_agent
+
+> Lane C of the Industrial AI infrastructure map: **ERP as system of record → agents
+> reconcile → humans approve exceptions.** The family's other lanes are built
+> (`netops_agent` / `netops_iot_alarmserver_agent` = Lane D, `rag_for_invoices` = Lane B
+> intake). This is the business-records lane — and it closes the loop Lane B cannot:
+> `rag_for_invoices_pg/MISSION.md` finding F2 says the invoice quality gate scores field
+> *presence*, not correctness. Extraction says the invoice was read correctly;
+> **reconciliation says whether it means correctly.**
+>
+> Corpus grounding: erp/08 (invoice matching = the concrete ROI anchor; the agent's verbs
+> are literally "match, flag, draft"), erp/16 (invoice-to-PO matching runs in SAP/D365/
+> NetSuite today; projects stall when agents ignore the ERP data model), erp/22 (capability
+> 1: agents plan/release/reconcile, humans approve exceptions), erp/23 (the 5% path: prove
+> one narrow workflow, measure hours saved, replicate — not rebuild), sdlc/15 (unit
+> reconciliation across three representations is *this repo's author's own system*,
+> documented as an industry pattern).
+>
+> Design doctrine inherited from the `how-to-build-test-specialize-an-agent` skill and the
+> NetOps family: **rules are code, verdicts are the model's**; fail-closed; every decision
+> leaves a receipt.
+
+## Purpose
+
+Build a **read-only** procure-to-pay reconciliation agent over a synthetic mini-ERP:
+purchase orders, goods receipts, invoices, and an item master as structured records.
+The agent reconciles every PO line across the three representations, holds mismatches in
+an exception queue **with all three source records attached as evidence**, and drafts
+exception notes with a local model — while the arithmetic itself stays deterministic code.
+Nothing posts; the write path does not exist in v1.
+
+**Success = one offline demo:**
+
+```bash
+uv run erp-p2p-reconcile --fixtures fixtures/demo/
+```
+
+→ report: N lines auto-passed (evidence attached) · M lines held in the exception queue
+(draft note + reason code, grounded) · sign-off stub approves one hold → decision recorded ·
+zero writes anywhere. Every number in the report hand-reconcilable against the fixtures.
+
+No hardware probing, no ERP license, no vendor API, no network in tests. The only
+external dependency is a local OpenAI-compatible LLM endpoint (Strata/Ollama, same
+`.env` pattern as `netops_iot_alarmserver_agent`), and only from P3 on.
+
+## Domain contract — the ground truth this PoC is built from
+
+### The three representations (sdlc/15, verbatim pattern)
+
+Quantity for one PO line exists in three shapes that must normalise to base units
+*before* any comparison:
+
+| Source | Shape | Example |
+|---|---|---|
+| Invoice line | cases × pack size | 2 cases × 12 units/case = **24 units** |
+| Purchase order | units or cases (declared UoM) | PO: 24 units |
+| Goods receipt | units received | GR: 24 units |
+
+Worked example that must pass: `2 × 12 = 24 = 24 = 24 ✓`.
+The failure the lane exists for: *"the invoice can look right and still need a buyer's
+decision"* — readable numbers, mismatched meaning (2 cases billed where 24 units were
+ordered). **Check what the fields MEAN, not whether they were read correctly.**
+
+### Item master
+
+`sku · description · base_uom · pack_size · unit_price` — the anchor. Pack size and
+price on documents are checked *against the master*, never trusted from the document.
+
+### Mismatch taxonomy (v1 — deterministic, one enum per hold)
+
+| Code | Condition (after normalisation) |
+|---|---|
+| `qty_mismatch` | ordered ≠ received ≠ billed beyond tolerance (subtype: `short_ship` / `over_ship` / `over_bill` / `under_bill`) |
+| `price_drift` | billed unit price vs PO unit price beyond configured tolerance |
+| `unit_mismatch` | pack size / UoM on a document contradicts the item master |
+| `missing_gr` | invoice line with no goods receipt against its PO |
+| `orphan_gr` | goods receipt with no matching PO line |
+
+Tolerances are configurable per run (defaults: qty exact, price 0.5%); a tolerance is a
+**declared business rule in config**, never a model judgement.
+
+### What the agent may NOT do (v1)
+
+- Decide whether a line matches — arithmetic is code; the model never touches it.
+- Post, write back, adjust, or close anything — there is no write path to call.
+- Invent a number — every figure in a drafted note must appear verbatim in a source
+  record (grounding verifier, P3).
+
+## Architecture
+
+```
+fixtures: items / POs / GRs / invoices (structured records, designed mismatches)
+   │
+   ▼
+loader + validation (schema-first; malformed record → parse_errors, fail closed)
+   │
+   ▼
+unit normalisation (cases × pack → base units; against item master, not documents)
+   │
+   ▼
+deterministic reconciliation core (pure functions)
+   │  match: qty · price · UoM consistency · GR linkage
+   │  classify → mismatch enum + evidence refs
+   ▼
+exception queue (held lines carry ALL THREE source records side by side)
+   │  pass lines: evidence attached, never queued
+   │
+   ▼
+LLM drafting layer (local endpoint) — notes + reason codes from ALREADY-CLASSIFIED mismatches
+   │  grounding verifier: cited values must exist in source records
+   │  schema failure → deterministic template fallback, never silent
+   ▼
+human sign-off stub (approve / reject a hold — recorded, audited)
+   │
+   ▼
+metrics report (lines passed · lines held · exception rate · hand-checkable)
+```
+
+LangGraph (P4) wires intake → match → classify → draft → queue → sign-off as an
+explicit state machine with LangFuse traces; the nodes above are the same machine the
+CLI runs offline.
+
+## Modules (target layout)
+
+```
+src/erp_p2p_reconciliation_agent/
+  loader.py        # fixture loading + schema validation (fail closed)
+  normalise.py     # unit/UoM normalisation against item master (pure)
+  reconcile.py     # the deterministic core: match + classify (pure functions)
+  evidence.py      # source-record attachment for every verdict
+  queue.py         # exception queue + sign-off decisions (persisted)
+  draft.py         # LLM note drafting + grounding verifier + fallback
+  graph.py         # LangGraph state machine + LangFuse (P4)
+  report.py        # metrics report (P4)
+  cli.py           # erp-p2p-reconcile entry point
+tests/             # offline suite: gold fixture set, property tests, grounding tests
+fixtures/          # synthetic demo + stress sets (designed expected outcomes)
+```
+
+## Trust model (inherited, non-negotiable)
+
+1. **Rules are code, not prompts.** The model decides what to *say* about a mismatch,
+   never *whether* one exists.
+2. **Model proposes, code disposes.** Every model output passes schema + grounding
+   checks before it reaches the queue; failures fall back to a deterministic template
+   and are logged.
+3. **Reads separated from writes — v1 has no writes at all.** Sign-off is the only
+   human action and it is recorded, not executed against any system.
+4. **Fail closed.** Malformed fixtures, schema violations, model timeouts → held or
+   errored loudly; nothing silently dropped, nothing silently passed.
+5. **Receipts everywhere.** Every match/hold decision persists its inputs, verdict, and
+   evidence refs — the audit trail is the demo.
+
+## Test strategy
+
+- **Offline suite, zero network** — fake LLM responses injected at the seam (same
+  injectable-seam style as `netops_agent`): clean model, malformed model, model that
+  invents numbers.
+- **Gold fixture set** — every designed mismatch has a designed expected verdict; the
+  suite fails if any classification drifts.
+- **Property tests for normalisation** — round-trip invariant: `cases × pack_size`
+  always equals base units, for every fixture item; UoM edge cases (single units,
+  fractional packs rejected, master-missing SKUs rejected).
+- **Grounding tests** — a fake model citing a number absent from all source records
+  must be rejected by the verifier; the fallback path must fire and be logged.
+- **Independent arithmetic re-check** — a second deterministic pass recomputes the
+  core arithmetic; matcher and re-checker share no code path.
+
+## Phases & acceptance gates
+
+| Phase | Scope | Gate |
+|-------|-------|------|
+| **P0** | scaffold: uv deps, config, fixture loader + schema validation, `fixtures/demo/` with designed mismatches, CLI skeleton (align the `pyproject.toml` script entry — currently the `uv init` default — with `erp-p2p-reconcile`) | loader round-trips all fixtures; malformed record → `parse_errors`, never a crash; clean subset reconciles 100% pass; offline suite green |
+| **P1** | deterministic reconciliation core: normalisation + line matching + mismatch taxonomy (pure functions) | every designed mismatch classified exactly as specified; independent arithmetic re-check passes; property tests green |
+| **P2** | evidence store + exception queue + review view (three source records side by side per hold) | every held line carries all three records; pass lines never enter the queue; decisions queryable and persisted |
+| **P3** | LLM drafting layer (notes + reason codes) + grounding verifier + deterministic fallback | grounded notes only; injected fake numbers rejected by the verifier; fallback exercised and logged; all model output schema-checked |
+| **P4** | LangGraph state machine + LangFuse traces + sign-off stub + metrics report | end-to-end fixture run: traces visible in LangFuse, queue populated, sign-off recorded, report numbers hand-reconcilable against fixtures |
+
+Each phase ends with the offline suite green. No phase starts before the previous
+gate passes, measured, not felt.
+
+## Out of scope (PoC)
+
+- Real ERP integration (SAP/NetSuite/D365 APIs) and any write-back/posting — the
+  approved-action rung is the roadmap, not this repo.
+- Document OCR — that is the `rag_for_invoices` lane (Lane B), the upstream feeder.
+  Wiring its extracted invoice fields in as a real input is the first extension,
+  not a phase.
+- Multi-currency, tax/VAT logic, supplier portals, email intake.
+- Volume/concurrency tuning; single-process fixtures only.
+- Web UI — CLI + report output only.
+
+## Extensions (roadmap, not committed)
+
+1. **Lane B feeder:** consume `rag_for_invoices_pg` extraction output as a real invoice
+   source — the two-lane demo (document → record → reconciliation).
+2. **Postgres variant:** the `rag_multisearch` single-DB pattern (relational + BM25 +
+   pgvector in one database) for the record store.
+3. **Recommendation mode:** drafted corrections (GR adjustment, PO amendment) presented
+   for approval — still no automatic writes.
+4. **Replication to inventory** (erp/23's stated 5% path): the same reconcile→queue→
+   sign-off machine over stock records instead of PO lines.

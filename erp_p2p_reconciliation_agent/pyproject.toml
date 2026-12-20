@@ -1,0 +1,29 @@
+[project]
+name = "erp-p2p-reconciliation-agent"
+version = "0.1.0"
+description = "Read-only three-way match (PO x goods receipt x invoice) with an exception queue and drafted fixes for human sign-off."
+readme = "README.md"
+authors = [
+    { name = "Mike Polinowski", email = "mpolinowski@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+erp-p2p-reconcile = "erp_p2p_reconciliation_agent.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = [
+    "live: tests that need an external system (deselected by default)",
+]

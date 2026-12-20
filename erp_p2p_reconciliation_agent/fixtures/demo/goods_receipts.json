@@ -1,0 +1,26 @@
+[
+  {
+    "gr_id": "GR-2026-0001",
+    "po_id": "PO-2026-0001",
+    "lines": [
+      { "sku": "WIDGET-12", "qty": 24, "uom": "unit" },
+      { "sku": "BOLT-M8", "qty": 500, "uom": "unit" },
+      { "sku": "GASKET-BAG", "qty": 180, "uom": "unit" },
+      { "sku": "CABLE-3M", "qty": 10, "uom": "unit" }
+    ]
+  },
+  {
+    "gr_id": "GR-2026-0002",
+    "po_id": "PO-2026-0003",
+    "lines": [
+      { "sku": "BOLT-M8", "qty": 100, "uom": "unit" }
+    ]
+  },
+  {
+    "gr_id": "GR-2026-0003",
+    "po_id": "PO-2026-0099",
+    "lines": [
+      { "sku": "WIDGET-12", "qty": 24, "uom": "unit" }
+    ]
+  }
+]

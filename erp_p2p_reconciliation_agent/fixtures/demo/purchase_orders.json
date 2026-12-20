@@ -1,0 +1,33 @@
+[
+  {
+    "po_id": "PO-2026-0001",
+    "supplier": "Acme Components",
+    "lines": [
+      { "sku": "WIDGET-12", "qty": 24, "uom": "unit", "unit_price": 2.50 },
+      { "sku": "BOLT-M8", "qty": 500, "uom": "unit", "unit_price": 0.15 },
+      { "sku": "GASKET-BAG", "qty": 200, "uom": "unit", "unit_price": 1.20 },
+      { "sku": "CABLE-3M", "qty": 10, "uom": "unit", "unit_price": 8.75 }
+    ]
+  },
+  {
+    "po_id": "PO-2026-0002",
+    "supplier": "Acme Components",
+    "lines": [
+      { "sku": "WIDGET-12", "qty": 12, "uom": "unit", "unit_price": 2.50 }
+    ]
+  },
+  {
+    "po_id": "PO-2026-0003",
+    "supplier": "Beta Industrial",
+    "lines": [
+      { "sku": "BOLT-M8", "qty": 1, "uom": "case", "unit_price": 0.15 }
+    ]
+  },
+  {
+    "po_id": "PO-2026-0004",
+    "supplier": "Beta Industrial",
+    "lines": [
+      { "sku": "WIDGET-12", "qty": 24, "uom": "unit", "unit_price": 2.50 }
+    ]
+  }
+]
