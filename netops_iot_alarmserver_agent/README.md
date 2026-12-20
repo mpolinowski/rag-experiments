@@ -14,7 +14,7 @@ What it demonstrates, in recruiter terms:
 - **Bounded actuation** — leases, rate limits, hard ceilings, `finally`-guaranteed device-state restore; every attempt logged, allowed *or* rejected
 - **Trust boundaries & prompt-injection fencing** — anyone on the LAN can publish to this feed; every untrusted string reaches the model inside `<untrusted-data>` wrappers
 - **Observability & audit trail** — seven SQLite tables, idempotent ingestion, bounded five-part conclusions persisted as artifacts
-- **Verifier-first engineering** — 288 offline tests (recorded MQTT fixtures, fake clock, in-memory SQLite — no hardware, no LLM), plus live-hardware probing against real INSTAR cameras
+- **Verifier-first engineering** — 297 offline tests (recorded MQTT fixtures, fake clock, in-memory SQLite — no hardware, no LLM), plus live-hardware probing against real INSTAR cameras
 
 ![NetOps IoT Alarmserver Agent](./docs/netops_iot_alarmserver_agent_architecture.png)
 
@@ -140,7 +140,7 @@ Other entry points:
 
 ```bash
 uv run pytest        # offline suite: recorded MQTT fixtures, fake clock, in-memory SQLite
-                     # no network, no hardware, no LLM — 288 tests
+                     # no network, no hardware, no LLM — 297 tests
 uv run pytest -m live   # live probes: real camera, broker, and model endpoint (env-gated)
 ```
 

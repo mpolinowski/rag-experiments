@@ -238,6 +238,56 @@ class TestRuleReads:
         store.insert_snapshot(ts=TS0 + 10, path="/s/b.jpg", nbytes=1, content_hash="d")
         assert store.last_snapshot_ts() == TS0 + 10
 
+    def test_snapshots_since_camera_scoping(self, store):
+        """Camera-scoped collection is exact: target camera's rows only,
+        legacy NULL-camera rows excluded — a neighbour burst must never
+        collect the alarming camera's frames."""
+        store.insert_snapshot(
+            ts=TS0, path="/s/a.jpg", nbytes=1, content_hash="a", camera_id="224")
+        store.insert_snapshot(
+            ts=TS0 + 1, path="/s/b.jpg", nbytes=1, content_hash="b", camera_id="155")
+        store.insert_snapshot(
+            ts=TS0 + 2, path="/s/c.jpg", nbytes=1, content_hash="c")  # legacy NULL
+        unscoped = [r["path"] for r in store.snapshots_since(TS0)]
+        assert unscoped == ["/s/a.jpg", "/s/b.jpg", "/s/c.jpg"]
+        scoped = [r["path"] for r in store.snapshots_since(TS0, camera_id="155")]
+        assert scoped == ["/s/b.jpg"]
+        assert store.snapshots_since(TS0 + 100, camera_id="224") == []
+
+    def test_migration_adds_camera_id_to_pre_existing_snapshots(self, tmp_path):
+        """Old evidence DBs (snapshots without camera_id) survive the
+        upgrade: the ALTER runs, existing rows stay queryable, and their
+        camera_id is NULL rather than fabricated."""
+        import sqlite3
+
+        db = tmp_path / "legacy.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE snapshots ("
+            " id INTEGER PRIMARY KEY, ts REAL NOT NULL,"
+            " path TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL,"
+            " content_hash TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO snapshots (ts, path, bytes, content_hash)"
+            " VALUES (?, ?, ?, ?)",
+            (TS0, "/s/old.jpg", 1, "old"),
+        )
+        conn.commit()
+        conn.close()
+
+        store = Store(db)
+        rows = store.snapshots_since(0)
+        assert [r["path"] for r in rows] == ["/s/old.jpg"]
+        assert rows[0]["camera_id"] is None
+        # New writes carry attribution alongside the legacy rows.
+        store.insert_snapshot(
+            ts=TS0 + 1, path="/s/new.jpg", nbytes=1, content_hash="new",
+            camera_id="224")
+        assert [r["path"] for r in store.snapshots_since(0, camera_id="224")] == [
+            "/s/new.jpg"
+        ]
+
     def test_latest_state_payload_parses_json(self, store):
         store.insert_event(_event(
             kind="state", ts=TS0,

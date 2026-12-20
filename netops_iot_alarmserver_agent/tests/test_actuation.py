@@ -146,12 +146,17 @@ def seed_snapinterval_state(store: Store, val: str = "10", ts: float = TS0 - 100
     )
 
 
-def seed_frames(store: Store, count: int, start_ts: float) -> list[str]:
+def seed_frames(
+    store: Store, count: int, start_ts: float, *, camera_id: str = CAMERA_ID
+) -> list[str]:
     paths = []
     for i in range(count):
         ts = start_ts + 1 + i
-        path = f"/snapshots/{CAMERA_ID}/burst_{i}.jpg"
-        store.insert_snapshot(ts=ts, path=path, nbytes=100, content_hash=f"h-burst-{i}")
+        path = f"/snapshots/{camera_id}/burst_{i}.jpg"
+        store.insert_snapshot(
+            ts=ts, path=path, nbytes=100, content_hash=f"h-burst-{i}",
+            camera_id=camera_id,
+        )
         paths.append(path)
     return paths
 
@@ -725,6 +730,77 @@ class TestActuationServer:
 
 
 # ---------------------------------------------------------------------------
+# P4 neighbour-burst scoping: a burst aimed at another camera must collect
+# ONLY that camera's frames. Before snapshots carried a camera_id, a
+# neighbour burst happily collected the alarming camera's 10 s heartbeat
+# frames from the shared store and reported them as the neighbour's.
+# ---------------------------------------------------------------------------
+
+
+class TestNeighbourBurstScoping:
+    NEIGHBOUR = "155"
+
+    def test_neighbour_burst_collects_only_target_frames(
+        self, seeded_store, tmp_path
+    ):
+        store = seeded_store["store"]
+        incident_id = seeded_store["incident_id"]
+        clock = FakeClock()
+        config = make_config(tmp_path)
+        seed_snapinterval_state(store, "10")
+        # The alarming camera's heartbeats land in the same store window.
+        for i in range(3):
+            store.insert_snapshot(
+                ts=clock() + 1 + i, path=f"/snapshots/{CAMERA_ID}/hb_{i}.jpg",
+                nbytes=100, content_hash=f"h-hb-{i}", camera_id=CAMERA_ID,
+            )
+        # The neighbour's own burst frames.
+        for i in range(2):
+            store.insert_snapshot(
+                ts=clock() + 1 + i, path=f"/snapshots/{self.NEIGHBOUR}/b_{i}.jpg",
+                nbytes=100, content_hash=f"h-nb-{i}", camera_id=self.NEIGHBOUR,
+            )
+        actuator, publisher = make_actuator(store, config, clock)
+
+        result = actuator.request_snapshot_burst(
+            incident_id, count=2, interval_s=2, camera_id=self.NEIGHBOUR
+        )
+
+        assert result["status"] == "completed"
+        assert result["collected"] == 2
+        assert [f["path"] for f in result["frames"]] == [
+            f"/snapshots/{self.NEIGHBOUR}/b_0.jpg",
+            f"/snapshots/{self.NEIGHBOUR}/b_1.jpg",
+        ]
+        # The command went to the neighbour, not the alarming camera.
+        assert publisher.published[0] == (
+            f"cameras/{self.NEIGHBOUR}/{mcp_actuation.SNAPINTERVAL_SET_SUFFIX}",
+            '{"val": "2"}',
+        )
+
+    def test_legacy_unattributed_frames_do_not_satisfy_a_burst(
+        self, seeded_store, tmp_path
+    ):
+        """NULL-camera rows (pre-migration) are not evidence for a scoped
+        burst: the poller must wait them out, not borrow them."""
+        store = seeded_store["store"]
+        incident_id = seeded_store["incident_id"]
+        clock = FakeClock()
+        config = make_config(tmp_path, burst_wait_max_s=3.0)
+        seed_snapinterval_state(store, "10")
+        store.insert_snapshot(
+            ts=clock() + 1, path="/snapshots/legacy.jpg",
+            nbytes=100, content_hash="h-legacy",
+        )  # no camera_id: pre-migration row
+        actuator, _ = make_actuator(store, config, clock)
+
+        result = actuator.request_snapshot_burst(incident_id, count=1, interval_s=1)
+
+        assert result["status"] == "timeout"
+        assert result["collected"] == 0
+
+
+# ---------------------------------------------------------------------------
 # The MISSION gate, end to end:
 #   agent requests burst -> second burst rejected + logged ->
 #   device interval restored -> decision recorded.
@@ -755,7 +831,9 @@ class TestMissionGate:
                 rejection["result"] = actuator.request_snapshot_burst(
                     incident_id, count=2, interval_s=2
                 )
-            return store.snapshots_since(kwargs["start_ts"])
+            return store.snapshots_since(
+                kwargs["start_ts"], camera_id=kwargs.get("camera_id")
+            )
 
         actuator._frame_source = gate_frame_source  # noqa: SLF001 — gate wiring
 
@@ -872,7 +950,7 @@ class TestCameraTargetedBursts:
             store, "155", mcp_actuation.SNAPINTERVAL_STATUS_SUFFIX, "7", TS0 - 50
         )
         seed_snapinterval_state(store, val="10")
-        seed_frames(store, count=2, start_ts=clock())
+        seed_frames(store, count=2, start_ts=clock(), camera_id="155")
         actuator, publisher = make_actuator(
             store, make_config(tmp_path, cameras=FLEET), clock
         )
@@ -901,7 +979,7 @@ class TestCameraTargetedBursts:
         store = Store(tmp_path / "evidence.db")
         incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
         clock = FakeClock()
-        seed_frames(store, count=2, start_ts=clock())
+        seed_frames(store, count=2, start_ts=clock(), camera_id="155")
         actuator, publisher = make_actuator(
             store, make_config(tmp_path, cameras=FLEET), clock
         )
@@ -948,7 +1026,7 @@ class TestCameraTargetedBursts:
         incident_id = make_incident(store, CAMERA_ID, TS0 - 1)
         clock = FakeClock()
         seed_snapinterval_state(store, val="10")
-        seed_frames(store, count=2, start_ts=clock())
+        seed_frames(store, count=2, start_ts=clock(), camera_id="155")
         actuator, publisher = make_actuator(
             store, make_config(tmp_path, snap_interval_s=5), clock
         )

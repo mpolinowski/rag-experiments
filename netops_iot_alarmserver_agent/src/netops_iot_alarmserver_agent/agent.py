@@ -79,7 +79,9 @@ def _attachable_snapshots(
     """Snapshot files closest to the alarm time, existing on disk only.
 
     The snapshots table carries no incident link, so the window around
-    ``created_ts`` is the join (same rule as the get_snapshots tool).
+    ``created_ts`` is the join (same rule as the get_snapshots tool),
+    scoped to the incident's camera: in a multi-camera store a neighbour's
+    frames must never be presented as this incident's evidence.
     Frames are ranked by distance to the alarm; the message keeps them
     in chronological order.
     """
@@ -87,9 +89,7 @@ def _attachable_snapshots(
         return []
     opened = float(incident["created_ts"])
     lo, hi = opened - _SNAPSHOT_PRE_S, opened + _SNAPSHOT_POST_S
-    rows = [
-        r for r in store.snapshots(limit=200) if lo <= float(r["ts"]) <= hi
-    ]
+    rows = store.snapshots_in_window(lo, hi, camera_id=str(incident["camera_id"]))
     rows.sort(key=lambda r: abs(float(r["ts"]) - opened))
     chosen = rows[:max_images]
     chosen.sort(key=lambda r: float(r["ts"]))

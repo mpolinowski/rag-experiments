@@ -138,7 +138,10 @@ class TestGetSnapshots:
         # A frame far outside the visual window must not appear.
         stale = snapshot_file.parent / "stale.jpeg"
         stale.write_bytes(snapshot_file.read_bytes())
-        store.insert_snapshot(ts=TS0 - 5000, path=str(stale), nbytes=10, content_hash="h-stale")
+        store.insert_snapshot(
+            ts=TS0 - 5000, path=str(stale), nbytes=10, content_hash="h-stale",
+            camera_id="224",
+        )
 
         server = mcp_evidence.create_server(store)
         data = call(server, "get_snapshots", {"incident_id": seeded_store["incident_id"]})
@@ -146,12 +149,32 @@ class TestGetSnapshots:
         assert data["camera_id"] == "224"
         assert data["snapshots"][0]["path"].endswith("snap_1.jpeg")
 
+    def test_neighbour_camera_frames_are_excluded(self, seeded_store, snapshot_file):
+        """A frame from another camera inside the same time window must
+        not be served as this incident's evidence."""
+        store = seeded_store["store"]
+        nb = snapshot_file.parent / "neighbour.jpeg"
+        nb.write_bytes(snapshot_file.read_bytes())
+        store.insert_snapshot(
+            ts=TS0 - 1, path=str(nb), nbytes=10, content_hash="h-nb",
+            camera_id="155",
+        )
+        server = mcp_evidence.create_server(store)
+        data = call(server, "get_snapshots", {"incident_id": seeded_store["incident_id"]})
+        assert data["count"] == 1
+        # Compare file NAMES, not substrings of the whole path: pytest's
+        # tmp_path dir is named after this test, which contains "neighbour".
+        assert all(
+            not snap["path"].endswith("neighbour.jpeg") for snap in data["snapshots"]
+        )
+
     def test_caps_at_eight_paths(self, seeded_store, snapshot_file, store):
         for i in range(10):
             path = snapshot_file.parent / f"burst_{i}.jpeg"
             path.write_bytes(snapshot_file.read_bytes())
             store.insert_snapshot(
-                ts=TS0 - 1 + i * 10, path=str(path), nbytes=10, content_hash=f"h-burst-{i}"
+                ts=TS0 - 1 + i * 10, path=str(path), nbytes=10, content_hash=f"h-burst-{i}",
+                camera_id="224",
             )
         server = mcp_evidence.create_server(store)
         data = call(server, "get_snapshots", {"incident_id": seeded_store["incident_id"]})

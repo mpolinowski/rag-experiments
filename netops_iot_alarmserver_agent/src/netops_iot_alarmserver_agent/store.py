@@ -6,9 +6,10 @@ Rules (ported from netops_agent, adapted to the MQTT feed):
   dedup window here, plus per-bucket idempotency in the UNIQUE constraint
   as a second line of defence
 - parse errors land in parse_errors — fail closed, nothing vanishes
-- the full data model (MISSION.md) exists from day one so the schema never
-  migrates mid-build; P0 writes events/snapshots/parse_errors, the
-  incident/dispatch/actuation/audit tables come online in P1.
+- the schema grows with the phases (P0 events/snapshots/parse_errors,
+  P1 incidents/dispatch, P3 actuations, P4 camera scoping); additive
+  columns are ALTERed in _migrate so pre-existing evidence DBs survive
+  upgrades instead of being thrown away.
 """
 
 from __future__ import annotations
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS parse_errors (
 CREATE TABLE IF NOT EXISTS snapshots (
     id           INTEGER PRIMARY KEY,
     ts           REAL NOT NULL,
+    camera_id    TEXT,
     path         TEXT NOT NULL UNIQUE,
     bytes        INTEGER NOT NULL,
     content_hash TEXT NOT NULL
@@ -141,6 +143,12 @@ class Store:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(actuations)")}
         if "camera_id" not in cols:
             conn.execute("ALTER TABLE actuations ADD COLUMN camera_id TEXT")
+        # P4: snapshot attribution. Pre-migration rows stay NULL (single-
+        # camera era — everything belonged to the configured camera);
+        # the capture layer stamps camera_id from now on.
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
+        if "camera_id" not in cols:
+            conn.execute("ALTER TABLE snapshots ADD COLUMN camera_id TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -196,16 +204,17 @@ class Store:
             return cur.lastrowid if cur.rowcount else None
 
     def insert_snapshot(
-        self, *, ts: float, path: str, nbytes: int, content_hash: str
+        self, *, ts: float, path: str, nbytes: int, content_hash: str,
+        camera_id: str | None = None,
     ) -> int:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO snapshots (ts, path, bytes, content_hash)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO snapshots (ts, camera_id, path, bytes, content_hash)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (path) DO NOTHING
                 """,
-                (ts, path, nbytes, content_hash),
+                (ts, camera_id, path, nbytes, content_hash),
             )
             return cur.lastrowid if cur.rowcount else 0
 
@@ -639,13 +648,46 @@ class Store:
             ).fetchone()
         return int(row[0])
 
-    def snapshots_since(self, since_ts: float) -> list[dict[str, Any]]:
-        """Snapshot rows at or after since_ts, oldest first — the burst
-        collector's frame source. The snapshots table has no camera column;
-        the PoC is single-camera."""
+    def snapshots_in_window(
+        self, lo: float, hi: float, *, camera_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Snapshot rows within [lo, hi], oldest first — the incident's
+        visual window. The snapshots table carries no incident link (frames
+        are stamped by the capture layer, incidents opened by the rules),
+        so the window around the incident's created_ts is the join. With
+        ``camera_id`` the result is scoped to that camera: a multi-camera
+        store must never attach a neighbour's frames to this incident."""
+        clauses = ["ts >= ?", "ts <= ?"]
+        params: list[Any] = [lo, hi]
+        if camera_id is not None:
+            clauses.append("camera_id = ?")
+            params.append(camera_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM snapshots WHERE ts >= ? ORDER BY ts, id",
-                (since_ts,),
+                f"SELECT * FROM snapshots WHERE {' AND '.join(clauses)}"
+                " ORDER BY ts, id",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def snapshots_since(
+        self, since_ts: float, *, camera_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Snapshot rows at or after since_ts, oldest first — the burst
+        collector's frame source. With ``camera_id`` the result is scoped
+        to that camera: a neighbour burst must never collect the alarming
+        camera's heartbeat frames as if they were its own. NULL rows
+        (pre-migration, single-camera era) are excluded from camera-scoped
+        queries — an unattributable frame is not evidence."""
+        clauses = ["ts >= ?"]
+        params: list[Any] = [since_ts]
+        if camera_id is not None:
+            clauses.append("camera_id = ?")
+            params.append(camera_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM snapshots WHERE {' AND '.join(clauses)}"
+                " ORDER BY ts, id",
+                params,
             ).fetchall()
         return [dict(row) for row in rows]

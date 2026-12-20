@@ -1,7 +1,8 @@
 """Entry points: ``netops-alarm-watch`` (capture loop, P0),
-``netops-alarm-rules`` (rules loop over the evidence store, P1+P2) and
+``netops-alarm-rules`` (rules loop over the evidence store, P1+P2),
 ``netops-alarm-evidence-mcp`` (the evidence MCP server, P2 — see
-mcp_evidence.py).
+mcp_evidence.py) and ``netops-alarm-calibrate`` (floor-plan calibration —
+see calibration.py).
 
 Run without arguments they watch/evaluate until interrupted; ``--seconds N``
 bounds the capture run (used for the P0 live-capture smoke gate).

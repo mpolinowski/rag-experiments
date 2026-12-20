@@ -93,13 +93,14 @@ def create_server(store: Store, cameras_json: Path | None = None) -> FastMCP:
 
         The snapshots table carries no incident link (frames are recorded
         by the watcher, incidents by the rules engine) — the window around
-        ``created_ts`` is the join.
+        ``created_ts`` is the join, scoped to the incident's camera so a
+        multi-camera store never serves a neighbour's frames as evidence.
         """
         lo = float(incident["created_ts"]) - _SNAPSHOT_PRE_S
         hi = float(incident["created_ts"]) + _SNAPSHOT_POST_S
-        rows = store.snapshots(limit=200)
-        windowed = [r for r in rows if lo <= float(r["ts"]) <= hi]
-        windowed.sort(key=lambda r: float(r["ts"]))
+        windowed = store.snapshots_in_window(
+            lo, hi, camera_id=str(incident["camera_id"])
+        )
         return [
             {"ts": r["ts"], "path": r["path"], "bytes": r["bytes"]}
             for r in windowed[-_SNAPSHOT_MAX:]

@@ -99,11 +99,11 @@ rules.py ────── code rules over store windows → open/close inciden
 dispatcher.py ─ fail-closed: timeout → requeue → 3 strikes → needs_human. Never drop.
    ▼
 agent.py ────── LangGraph investigator (multimodal, same model as the assistant)
-   │   ├── mcp_evidence.py   READ:  get_incident, list_recent_events,
+   │   ├── mcp_evidence.py   READ:  get_incident, list_recent_events, list_cameras,
    │   │                     get_detection_result, get_snapshots
    │   ├── mcp_actuation.py  WRITE: request_snapshot_burst, run_manual_detection,
    │   │                     resolve_incident  — lease + rate limit + hard ceilings
-   │   └── bridge.py         SSE chat UI / CLI; attaches snapshots as image blocks
+   │   └── bridge.py         in-process MCP→LangChain tool bridge; fenced results
    ▼
 report.py ───── bounded five-part conclusion → audit_records (≤ 4000 chars)
 ```
@@ -130,9 +130,9 @@ Mirrors `netops_agent` naming so the seams stay recognizable across applications
 | `agent.py` + `prompts.py` | LangGraph investigator | system prompt with fencing rules; tool calls via MCP servers |
 | `mcp_evidence.py` | read-only evidence tools | narrow surface, no generic SQL |
 | `mcp_actuation.py` | enforced actuation tools | see Tool surface |
-| `bridge.py` | SSE chat UI + CLI | port; `fetch` + `ReadableStream` on `POST /chat` (SSE lives on POST → native `EventSource` can't be used); single dependency-free HTML file |
+| `bridge.py` | in-process MCP→LangChain tool bridge | port from the reference: fresh in-process client per call, `<untrusted-data>` fencing on tool results; no HTTP/SSE surface — the watcher/rules processes are the only runtime |
 | `report.py` | conclusions | five-part bounded artifact, ≤ 4000 chars |
-| `main.py` | entry point | `netops-alarm-watch` (capture loop), `netops-alarm-serve` (bridge/UI) |
+| `main.py` | entry points | `netops-alarm-watch` (capture loop), `netops-alarm-rules` (rules→dispatch→investigate loop; actuation tools bridged in-process). `netops-alarm-evidence-mcp` and `netops-alarm-calibrate` are separate scripts in `pyproject.toml` |
 
 Dependencies: mirror `netops_agent`'s set (`fastmcp`, `langchain`,
 `langchain-openai`, `langgraph`, `pydantic`, `pyyaml`, `python-dotenv`) **plus
@@ -141,22 +141,28 @@ Dependencies: mirror `netops_agent`'s set (`fastmcp`, `langchain`,
 ## Data model
 
 ```sql
-events(id, camera_id, topic, raw_val, decoded_json, receive_ts)          -- keep ALL
-snapshots(id, camera_id, incident_id, path, sha256, captured_ts, kind)   -- kind: ring|burst
-incidents(id, camera_id, rule, window_key, opened_ts, closed_ts,
-          status)                                                        -- open|investigating|resolved|needs_human
-dispatches(id, incident_id, attempt, dispatched_ts, result, verdict_json)
-actuations(id, camera_id, incident_id, tool, args_json,
-           outcome, reason, ts)                                          -- allowed|rejected|failed
-audit_records(id, incident_id, conclusion, created_ts)                   -- five-part, ≤ 4000 chars
+events(id, ts_recv, ts_published, ts_bucket, topic, suffix, kind, raw_val,
+       decoded, payload, content_hash, snapshot_path)        -- keep ALL; dedupe via
+                                                              UNIQUE(topic, content_hash, ts_bucket)
+parse_errors(id, ts_recv, topic, payload)                    -- fail closed: nothing vanishes
+snapshots(id, ts, camera_id, path, bytes, content_hash)      -- ring frames on disk;
+                                                              camera_id stamped since P4
+incidents(id, rule, camera_id, severity, status, created_ts, updated_ts,
+          detail, match_count, dispatch_count, agent_report, resolution, resolved_ts)
+                                                              -- open|investigating|resolved|needs_human
+dispatches(id, incident_id, ts, attempt, outcome, detail)
+actuations(id, ts, incident_id, camera_id, tool, arguments, granted, result, limit_name)
+                                                              -- granted + limit_name record every
+                                                              -- allowed OR rejected attempt
+audit_records(id, ts, actor, tool, arguments, result)        -- five-part, ≤ 4000 chars
 ```
 
-Snapshots land on disk under `data/snapshots/<incident_id>/` (answering TASK.md's
-open question: **yes, save to disk per incident, store path in DB**). The ring buffer
-gives ~60 s of pre-alarm context for free; bursts give agent-requested high-cadence
-frames. Prune snapshots older than 7 days (bounded disk). The bridge passes **paths**
-to the model layer, which attaches decoded images as image content blocks — never
-base64 in prompts.
+Snapshots land on disk under `data/snapshots/` as a bounded **count-based ring**
+(the latest N frames; eviction is count-based, not age-based pruning — answering
+TASK.md's open question: **yes, save to disk, store path + camera_id in DB**). The
+ring gives pre-alarm context for free; bursts give agent-requested high-cadence
+frames. The agent attaches decoded images as image content blocks — never base64
+in tool results or prompts.
 
 ## Rules (code, not prompts) — v1
 
@@ -179,13 +185,14 @@ person_flag incidents.
 - `get_incident(incident_id)` → full context: events, decoded flags, YOLO arrays, snapshot paths
 - `list_recent_events(camera_id, minutes)` → bounded event window
 - `get_detection_result(incident_id)` → latest manual/auto object-detection array
-- `get_snapshots(incident_id)` → paths only; the bridge attaches them as images
+- `get_snapshots(incident_id)` → paths only (≤ 8 frames in the incident's visual window, scoped to the incident's camera); the agent attaches them as images
+- `list_cameras()` → the calibrated fleet: id, mqtt_id, neighbours, heading
 
 ### Actuation (the agent decides; the tool layer enforces)
 
 | Tool | Enforcement |
 |------|-------------|
-| `request_snapshot_burst(count ≤ 5, interval 1–60 s)` | **lease**: one burst per incident at a time; sets `snapinterval`, collects N frames, persists under the incident folder, **restores the previous interval in `finally`** (device state is borrowed, never owned); rate limit: max 2 bursts per camera per hour |
+| `request_snapshot_burst(count ≤ 5, interval 1–60 s, camera_id?)` | **lease**: one burst in flight per camera (TTL-bounded); sets `snapinterval`, collects N frames **scoped to the target camera**, **restores the previous interval in `finally`** (device state is borrowed, never owned); rate limit: max 2 bursts per (incident, camera) per hour; `camera_id` aims a burst at a fleet neighbour (logical `CAM_2` or MQTT `155` id) |
 | `run_manual_detection()` | **lease**: once per incident; secondary state echoes absorbed by capture, not re-dispatched |
 | `resolve_incident(decision, notes)` | decision enum: `notify_supervisor` \| `resolved` \| `false_alarm` \| `needs_human`; writes the bounded conclusion + closes the incident |
 
@@ -231,7 +238,7 @@ the reason. Rejection is a normal, logged outcome, not an error. Limits live in
 | **P1** | store, rules, incidents, dispatcher | CGI-injected alarm opens exactly one incident; suppression holds; stub-hung agent → requeue → `needs_human` |
 | **P2** | investigator + evidence MCP + multimodal path | live end-to-end: CGI alarm → agent investigates with a real snapshot → bounded conclusion persisted |
 | **P3** | actuation MCP with enforcement | agent requests a burst; second burst rejected + logged; device interval restored; decision recorded |
-| **P4** *(optional)* | multi-camera reasoning | `cameras.json` calibration (floor plan → positions/ids/neighbors); vicinity rediscovery; per-camera creds + `camera_id` routing; multi-camera burst | floor plan → annotated PNG + `cameras.json` + `.env` skeleton; agent re-discovers subject on a neighbor; concurrent burst to a distinct camera allowed + logged |
+| **P4** *(optional)* | multi-camera reasoning | `cameras.json` calibration (floor plan → positions/ids/neighbors); vicinity rediscovery via `list_cameras` + camera-scoped bursts; global broker auth + `camera_id` routing | floor plan → `cameras.json`; agent re-discovers subject on a neighbor; concurrent burst to a distinct camera allowed + logged; capture-side N-prefix routing **deferred** (see below) |
 
 ## P4 — multi-camera reasoning & floor-plan calibration *(built 2026-12-19)*
 
@@ -309,21 +316,30 @@ Per-camera, camera-first naming (globs cleanly): `CAM_<n>_IP`, `CAM_<n>_HTTP_USE
 `MQTT_HOST/PORT/USER/PASSWORD`. Legacy single-camera `.env` (`CAMERA_HOST`, `CGI_USER`,
 …) still works as `CAM_1` so the P0–P3 PoC doesn't break.
 
-### camera_id routing + tool surface
+### camera_id routing — as built (capture-side N-prefix routing deferred)
 
-- The schema already carries `camera_id` on `events/snapshots/incidents/actuations` —
-  this is wiring, not migration. `capture.py` maps each incoming topic prefix
-  (`cameras/<mqtt_id>/…`) to its `camera_id`; **one** broker connection, N prefixes.
-- Evidence tools return `camera_id`; add **`list_cameras()`** (id, mqtt_id, neighbors).
-- Actuation tools are camera-scoped.
+- `camera_id` on `snapshots` arrived **via migration**, not pre-existing schema: the
+  capture layer stamps every frame with its own MQTT id, and every camera-scoped read
+  (`snapshots_since`, `snapshots_in_window`) filters on it. Legacy NULL-camera rows
+  survive the migration but are excluded from scoped reads — an unattributable frame
+  is never evidence for a burst.
+- `capture.py` subscribes to **its own camera's** prefix only; topics outside the
+  prefix are rejected at parse. **One broker connection, N prefixes in one process
+  is deferred** — it touches capture wiring, parse gating, and the test fleet, and
+  single-camera operation doesn't need it.
+- Evidence tools return `camera_id`; **`list_cameras()`** is built (id, mqtt_id,
+  neighbors, heading).
+- Actuation tools are camera-scoped: bursts target any fleet camera (logical `CAM_2`
+  or MQTT `155`), and frame collection is scoped to the target camera.
 
-### Enforcement changes required (real code, not config)
+### Enforcement — as built (real code, not config)
 
-`request_snapshot_burst` currently holds **one lease per incident**. Multi-camera
-rediscovery needs **concurrent bursts to several cameras from one incident** → relax the
-lease to per-`(incident, camera)` (or "up to N concurrent to distinct cameras") and
-revisit the 2-bursts/camera/hour ceiling so repeated alarms don't starve. Ceilings stay
-in `config.py`, never in prompt text.
+Lease and rate budget are **per camera**, not per incident: one burst in flight per
+camera (TTL-bounded, so a hung burst can't lock the fleet), max 2 bursts per
+(incident, camera) per hour. Concurrent bursts from one incident to distinct cameras
+are therefore allowed and logged. Ceilings stay in `config.py` (`burst_max_frames`,
+`burst_max_per_hour`, `burst_lease_ttl_s`, `burst_wait_max_s`), never in prompt
+text.
 
 ### Calibration review is mandatory
 
@@ -361,5 +377,6 @@ What makes a floor plan the agent can actually reason over (learned calibrating
 ## Out of scope (PoC)
 
 Auth hardening (PoC credentials in env, per "something secure later"), production
-broker/TLS, retention policies beyond the ring, HA, UI beyond the ported bridge,
-multi-camera correlation.
+broker/TLS, retention policies beyond the ring, HA, any HTTP/SSE serve or chat UI
+(there is none — the watcher/rules processes are the only runtime), multi-camera
+correlation, capture-side N-prefix routing.

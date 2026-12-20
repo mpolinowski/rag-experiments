@@ -251,7 +251,8 @@ class FeedHandler:
         # Hash the image bytes, not the wire text: identity is the frame.
         content_hash = hashlib.sha256(jpeg).hexdigest()
         self.store.insert_snapshot(
-            ts=ts_recv, path=str(path), nbytes=len(jpeg), content_hash=content_hash
+            ts=ts_recv, path=str(path), nbytes=len(jpeg), content_hash=content_hash,
+            camera_id=self.config.camera_id,
         )
         return AlarmEvent(
             kind=KIND_SNAPSHOT,

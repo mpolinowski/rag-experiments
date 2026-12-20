@@ -170,7 +170,8 @@ class TestInvestigate:
             path = snapshot_file.parent / f"more_{i}.jpeg"
             path.write_bytes(snapshot_file.read_bytes())
             store.insert_snapshot(
-                ts=TS0 - 1 + i, path=str(path), nbytes=10, content_hash=f"h-m{i}"
+                ts=TS0 - 1 + i, path=str(path), nbytes=10, content_hash=f"h-m{i}",
+                camera_id="224",
             )
         inv, _ = _make_investigator(seeded_store, tmp_path, investigate_image_max=2)
         incident = store.get_incident(seeded_store["incident_id"])
@@ -219,7 +220,10 @@ class TestAttachableSnapshots:
         for name, ts in frames.items():
             p = snapshot_file.parent / name
             p.write_bytes(snapshot_file.read_bytes())
-            store.insert_snapshot(ts=ts, path=str(p), nbytes=10, content_hash=f"h-{name}")
+            store.insert_snapshot(
+                ts=ts, path=str(p), nbytes=10, content_hash=f"h-{name}",
+                camera_id="224",
+            )
             ts_by_path[str(p)] = ts
         # The conftest-seeded frame (TS0-2) is in-window too; register it.
         ts_by_path[str(snapshot_file)] = TS0 - 2
@@ -236,11 +240,31 @@ class TestAttachableSnapshots:
         store = seeded_store["store"]
         stale = snapshot_file.parent / "stale.jpeg"
         stale.write_bytes(snapshot_file.read_bytes())
-        store.insert_snapshot(ts=TS0 - 5000, path=str(stale), nbytes=10, content_hash="h-stale")
+        store.insert_snapshot(
+            ts=TS0 - 5000, path=str(stale), nbytes=10, content_hash="h-stale",
+            camera_id="224",
+        )
         incident = store.get_incident(seeded_store["incident_id"])
 
         paths = agent._attachable_snapshots(store, incident, max_images=5)
         assert all("stale" not in str(p) for p in paths)
+
+    def test_neighbour_camera_frames_are_excluded(self, seeded_store, tmp_path, snapshot_file):
+        """Same incident camera scoping as the evidence tool: the
+        investigator must never see a neighbour's frame as this incident's
+        visual evidence."""
+        store = seeded_store["store"]
+        nb = snapshot_file.parent / "neighbour.jpeg"
+        nb.write_bytes(snapshot_file.read_bytes())
+        store.insert_snapshot(
+            ts=TS0 + 4, path=str(nb), nbytes=10, content_hash="h-nb",
+            camera_id="155",
+        )
+        incident = store.get_incident(seeded_store["incident_id"])
+        paths = agent._attachable_snapshots(store, incident, max_images=5)
+        # Compare file NAMES, not substrings of the whole path: pytest's
+        # tmp_path dir is named after this test, which contains "neighbour".
+        assert all(p.name != "neighbour.jpeg" for p in paths)
 
     def test_max_images_zero_attaches_nothing(self, seeded_store, tmp_path):
         store = seeded_store["store"]

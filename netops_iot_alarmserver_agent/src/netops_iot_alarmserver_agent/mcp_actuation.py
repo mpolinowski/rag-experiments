@@ -227,13 +227,18 @@ class Actuator:
             return req
         return None
 
-    def _poll_frames(self, *, start_ts: float, want: int, deadline: float) -> list[dict[str, Any]]:
+    def _poll_frames(
+        self, *, start_ts: float, want: int, deadline: float,
+        camera_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Default frame source: poll the store's snapshot rows (written by
         the capture layer, possibly in another process) until enough frames
-        exist or the deadline passes."""
+        exist or the deadline passes. Camera-scoped (P4): a neighbour burst
+        collects only the target camera's frames, never the alarming
+        camera's heartbeats passing through the same store."""
         collected: list[dict[str, Any]] = []
         while True:
-            collected = self._store.snapshots_since(start_ts)
+            collected = self._store.snapshots_since(start_ts, camera_id=camera_id)
             if len(collected) >= want or self._clock() >= deadline:
                 return collected
             self._sleep(1.0)
@@ -388,7 +393,8 @@ class Actuator:
                 cfg.burst_wait_max_s,
             )
             frames = self._frame_source(
-                start_ts=start_ts, want=count, deadline=deadline
+                start_ts=start_ts, want=count, deadline=deadline,
+                camera_id=camera_id,
             )
         except Exception as exc:  # collection failed — still restore below
             error = f"frame collection failed: {exc}"

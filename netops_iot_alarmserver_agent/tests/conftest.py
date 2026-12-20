@@ -118,6 +118,7 @@ def seeded_store(store: Store, snapshot_file: Path) -> dict:
         path=str(snapshot_file),
         nbytes=snapshot_file.stat().st_size,
         content_hash="h-snap-1",
+        camera_id="224",
     )
     incident_id = store.create_incident(
         rule="person_flag",
