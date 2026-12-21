@@ -18,7 +18,14 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import LineVerdict, OrphanFinding, ReconcileResult
+from .models import (
+    InventoryOrphanFinding,
+    InventoryResult,
+    LineVerdict,
+    OrphanFinding,
+    ReconcileResult,
+    StockVerdict,
+)
 
 # The sign-off vocabulary. Deliberately small: approve the hold, or reject it.
 # "Approve" confirms the exception stands for follow-up OUTSIDE this system;
@@ -55,10 +62,13 @@ class Decision:
 
 @dataclass
 class ExceptionEntry:
-    """One exception in the queue: a held line, or an orphan goods receipt."""
+    """One exception in the queue: a held line, an orphan goods receipt, or
+    their inventory-domain counterparts (a held stock SKU, an orphan cycle
+    count). The entry shape is domain-agnostic on purpose — sign-off,
+    drafting and persistence do not care which domain produced the hold."""
 
     entry_id: str
-    kind: str               # "line_hold" | "orphan_gr"
+    kind: str               # "line_hold" | "orphan_gr" | "stock_hold" | "orphan_count"
     supplier: str | None
     sku: str
     primary_code: str
@@ -114,6 +124,48 @@ def _entry_from_orphan(orphan: OrphanFinding) -> ExceptionEntry:
         evidence={
             "gr_id": orphan.gr_id,
             "po_id": orphan.po_id,
+            "sku": orphan.sku,
+            "reason": orphan.reason,
+        },
+    )
+
+
+def build_inventory_queue(result: InventoryResult) -> "ExceptionQueue":
+    """The inventory analogue of build_queue: one entry per held stock verdict
+    and one per orphan cycle count. Pass SKUs are excluded by construction —
+    same rule, same queue shape, same sign-off wiring as the P2P domain."""
+    entries: list[ExceptionEntry] = []
+    for verdict in result.held:
+        entries.append(_entry_from_stock_verdict(verdict))
+    for orphan in result.orphans:
+        entries.append(_entry_from_count_orphan(orphan))
+    return ExceptionQueue(entries)
+
+
+def _entry_from_stock_verdict(verdict: StockVerdict) -> ExceptionEntry:
+    return ExceptionEntry(
+        entry_id=f"STK/{verdict.sku}",
+        kind="stock_hold",
+        supplier=None,
+        sku=verdict.sku,
+        primary_code=verdict.primary_code,
+        subtype=verdict.subtype,
+        detail=verdict.detail,
+        evidence=verdict.evidence,
+    )
+
+
+def _entry_from_count_orphan(orphan: InventoryOrphanFinding) -> ExceptionEntry:
+    return ExceptionEntry(
+        entry_id=orphan.count_id,
+        kind="orphan_count",
+        supplier=None,
+        sku=orphan.sku,
+        primary_code="orphan_count",
+        subtype=None,
+        detail=f"{orphan.count_id} -> {orphan.sku}: {orphan.reason}",
+        evidence={
+            "count_id": orphan.count_id,
             "sku": orphan.sku,
             "reason": orphan.reason,
         },
@@ -319,11 +371,22 @@ def render_review(queue: ExceptionQueue) -> str:
     This is the reviewer's screen — no web UI, just text (out-of-scope: a web UI
     is explicitly not in v1). Pass lines are absent; only exceptions show up.
     """
-    line_holds = [e for e in queue.entries if e.kind == "line_hold"]
-    orphans = [e for e in queue.entries if e.kind == "orphan_gr"]
+    stock_holds = [e for e in queue.entries if e.kind == "stock_hold"]
+    orphan_counts = [e for e in queue.entries if e.kind == "orphan_count"]
+    if stock_holds or orphan_counts:
+        summary = (
+            f"{len(stock_holds)} stock holds, "
+            f"{len(orphan_counts)} orphan cycle counts"
+        )
+    else:
+        line_holds = [e for e in queue.entries if e.kind == "line_hold"]
+        orphans = [e for e in queue.entries if e.kind == "orphan_gr"]
+        summary = (
+            f"{len(line_holds)} line holds, "
+            f"{len(orphans)} orphan goods receipts"
+        )
     lines = [
-        f"EXCEPTION QUEUE — {len(queue.entries)} entries "
-        f"({len(line_holds)} line holds, {len(orphans)} orphan goods receipts)",
+        f"EXCEPTION QUEUE — {len(queue.entries)} entries ({summary})",
         "",
     ]
     for index, entry in enumerate(queue.entries, start=1):
@@ -342,6 +405,8 @@ def _render_entry(index: int, entry: ExceptionEntry) -> list[str]:
     out.append(f"    detail     : {entry.detail}")
     if entry.kind == "line_hold":
         out.extend(_render_line_evidence(entry.evidence))
+    elif entry.kind == "stock_hold":
+        out.extend(_render_stock_evidence(entry.evidence))
     out.extend(_render_draft(entry))
     out.extend(_render_recommendation(entry))
     out.append(f"    decisions  : {_render_decisions(entry)}")
@@ -409,6 +474,42 @@ def _render_line_evidence(evidence: dict) -> list[str]:
         out.append(
             f"    invoice      : {inv['invoice_id']} — {inv['qty']} {inv['uom']}"
             f"{pack} @ {inv['unit_price']}"
+        )
+    return out
+
+
+def _render_stock_evidence(evidence: dict) -> list[str]:
+    """The inventory evidence view: item master, stock book, movement log and
+    cycle count side by side — the stock analogue of _render_line_evidence.
+    A missing count renders as "(none — this is the finding)", the same
+    convention the goods-receipt block uses for a missing GR."""
+    item = evidence["item"]
+    book = evidence["stock_book"]
+    out = [
+        f"    item master  : {item['sku']} — pack {item['pack_size']} "
+        f"{item['base_uom']}/case, master price {item['unit_price']}",
+        f"    stock book   : opening {book['opening_balance']}, "
+        f"book qty {book['book_qty']}, derived {evidence['derived_qty']}",
+    ]
+    movements = evidence["movements"]
+    if movements:
+        for mv in movements:
+            out.append(
+                f"    movement     : {mv['movement_id']} — {mv['kind']} "
+                f"{mv['qty']} (ref {mv['ref']})"
+            )
+    else:
+        out.append("    movement     : (none)")
+    count = evidence["cycle_count"]
+    if count is None:
+        out.append("    cycle count  : (none — this is the finding)")
+    else:
+        pack = (
+            f" x {count['units_per_case']}/case" if count["uom"] == "case" else ""
+        )
+        out.append(
+            f"    cycle count  : {count['count_id']} — {count['counted_qty']} "
+            f"{count['uom']}{pack} ({count['counted_at']}, {count['counted_by']})"
         )
     return out
 

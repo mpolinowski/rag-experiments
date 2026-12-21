@@ -1,0 +1,43 @@
+[
+  {
+    "count_id": "CC-0001",
+    "sku": "WIDGET-12",
+    "counted_qty": 240,
+    "uom": "unit",
+    "counted_at": "2026-12-18",
+    "counted_by": "j.tamura"
+  },
+  {
+    "count_id": "CC-0002",
+    "sku": "BOLT-M8",
+    "counted_qty": 495,
+    "uom": "unit",
+    "counted_at": "2026-12-18",
+    "counted_by": "j.tamura"
+  },
+  {
+    "count_id": "CC-0003",
+    "sku": "GASKET-BAG",
+    "counted_qty": 4,
+    "uom": "case",
+    "units_per_case": 40,
+    "counted_at": "2026-12-17",
+    "counted_by": "a.okafor"
+  },
+  {
+    "count_id": "CC-0004",
+    "sku": "CABLE-3M",
+    "counted_qty": 60,
+    "uom": "unit",
+    "counted_at": "2026-12-17",
+    "counted_by": "a.okafor"
+  },
+  {
+    "count_id": "CC-0005",
+    "sku": "SPACER-08",
+    "counted_qty": 75,
+    "uom": "unit",
+    "counted_at": "2026-12-19",
+    "counted_by": "m.reyes"
+  }
+]

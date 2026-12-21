@@ -35,14 +35,29 @@ def build_report(dataset, result, queue) -> dict:
     approve = sum(1 for e in decided if e.decisions[-1].action == "approve")
     reject = sum(1 for e in decided if e.decisions[-1].action == "reject")
 
-    return {
-        "dataset": {
+    # Dataset block is domain-specific (P2P counts POs/GRs/invoices; inventory
+    # counts book entries/movements/counts). Everything below the block is
+    # shape-generic: InventoryResult duck-types passed/held/open_lines exactly
+    # like ReconcileResult, so rates and effort work unchanged.
+    if hasattr(dataset, "purchase_orders"):
+        dataset_block = {
             "items": len(dataset.items),
             "purchase_orders": len(dataset.purchase_orders),
             "goods_receipts": len(dataset.goods_receipts),
             "invoices": len(dataset.invoices),
             "parse_errors": len(dataset.parse_errors),
-        },
+        }
+    else:
+        dataset_block = {
+            "items": len(dataset.items),
+            "stock_book_entries": len(dataset.stock_book),
+            "movements": len(dataset.movements),
+            "cycle_counts": len(dataset.counts),
+            "parse_errors": len(dataset.parse_errors),
+        }
+
+    return {
+        "dataset": dataset_block,
         "lines": {
             "total": len(result.verdicts),
             "passed": passed,
@@ -91,11 +106,21 @@ def render_report(report: dict) -> str:
     signoff = report["signoff"]
     effort = report["effort"]
 
+    # Domain-branched labels; the P2P wording is unchanged byte-for-byte.
+    if "purchase_orders" in report["dataset"]:
+        record_label = "lines"
+        open_label = "open (no invoice)"
+        orphan_label = "orphan goods receipts"
+    else:
+        record_label = "stock records"
+        open_label = "open"
+        orphan_label = "orphan cycle counts"
+
     out = [
         "batch metrics:",
-        f"  lines: {lines['total']} total — {lines['passed']} auto-matched, "
-        f"{lines['held']} held, {lines['open']} open (no invoice)",
-        f"  orphan goods receipts: {lines['orphans']}",
+        f"  {record_label}: {lines['total']} total — {lines['passed']} auto-matched, "
+        f"{lines['held']} held, {lines['open']} {open_label}",
+        f"  {orphan_label}: {lines['orphans']}",
     ]
     if rates["exception_rate"] is not None:
         out.append(

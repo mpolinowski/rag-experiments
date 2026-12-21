@@ -20,10 +20,18 @@ from __future__ import annotations
 from collections import defaultdict
 
 from .config import ReconcileConfig
-from .evidence import build_evidence
+from .evidence import build_evidence, build_inventory_evidence
 from .models import (
     CODE_PRIORITY,
+    CycleCount,
     Dataset,
+    INVENTORY_CODE_PRIORITY,
+    InventoryDataset,
+    InventoryOrphanFinding,
+    InventoryResult,
+    StockBookEntry,
+    StockMovement,
+    StockVerdict,
     GoodsReceipt,
     Invoice,
     InvoiceLine,
@@ -195,3 +203,166 @@ def _build_detail(status: str, ordered: int, received: int, billed: int,
         return f"matched: ordered {ordered} = received {received} = billed {billed}"
     ranked = sorted(findings, key=lambda f: CODE_PRIORITY.index(f[0]))
     return "; ".join(f"{code}: {detail}" for code, _, detail in ranked)
+
+
+# ---------------------------------------------------------------------------
+# Inventory domain (MISSION.md extension #4)
+#
+# The same machine over stock records: derived ledger vs. book claim vs.
+# physical count. Arithmetic is code — the LLM never touches it.
+# ---------------------------------------------------------------------------
+
+
+def _inventory_ordered_codes(
+    findings: list[tuple[str, str | None, str]]
+) -> list[str]:
+    present = {code for code, _, _ in findings}
+    return [code for code in INVENTORY_CODE_PRIORITY if code in present]
+
+
+def _build_stock_detail(
+    status: str,
+    book_qty: int,
+    derived_qty: int,
+    counted_units: int | None,
+    findings: list[tuple[str, str | None, str]],
+) -> str:
+    if status == "pass":
+        counted = counted_units if counted_units is not None else "—"
+        return f"matched: book {book_qty} = derived {derived_qty} = counted {counted}"
+    ranked = sorted(findings, key=lambda f: INVENTORY_CODE_PRIORITY.index(f[0]))
+    return "; ".join(f"{code}: {detail}" for code, _, detail in ranked)
+
+
+def reconcile_inventory(
+    dataset: InventoryDataset, config: ReconcileConfig
+) -> InventoryResult:
+    """Reconcile stock book vs. derived ledger vs. cycle counts.
+
+    Three representations, one SKU at a time:
+      derived = opening_balance + Σ receipts − Σ issues   (the movement log)
+      book    = the stock book's claim
+      counted = the cycle count, normalised to base units
+
+    Findings per SKU, in taxonomy priority (INVENTORY_CODE_PRIORITY):
+      unit_mismatch  — count pack claim contradicts the item master
+      ledger_drift   — book ≠ derived (the book contradicts its own history)
+      missing_count  — no cycle count on file
+      stock_mismatch — counted ≠ book beyond tolerance (shortage | overage)
+
+    Counts for SKUs the stock book does not track become orphan findings
+    (the orphan_gr analogue), never verdicts. v1 assumes at most one count
+    per SKU; the first count on file drives the verdict.
+    """
+    movements_by_sku: dict[str, list[StockMovement]] = defaultdict(list)
+    for mv in dataset.movements:
+        movements_by_sku[mv.sku].append(mv)
+
+    counts_by_sku: dict[str, list[CycleCount]] = defaultdict(list)
+    for cc in dataset.counts:
+        counts_by_sku[cc.sku].append(cc)
+
+    verdicts: list[StockVerdict] = []
+    orphans: list[InventoryOrphanFinding] = []
+
+    for sku in sorted(dataset.stock_book):
+        entry = dataset.stock_book[sku]
+        item = dataset.items[sku]
+        movements = movements_by_sku.get(sku, [])
+        derived = entry.opening_balance + sum(
+            mv.qty if mv.kind == "receipt" else -mv.qty for mv in movements
+        )
+        counts = counts_by_sku.get(sku, [])
+        findings: list[tuple[str, str | None, str]] = []
+
+        # unit_mismatch: a case-denominated count whose pack claim contradicts
+        # the master. The pack claim is data; data that disagrees with the
+        # master is held, not trusted.
+        pack_problem: CycleCount | None = None
+        for cc in counts:
+            if cc.uom == "case" and cc.units_per_case != item.pack_size:
+                pack_problem = cc
+                break
+        if pack_problem is not None:
+            findings.append((
+                "unit_mismatch", None,
+                f"{pack_problem.count_id} claims {pack_problem.units_per_case}/case, "
+                f"master says {item.pack_size}",
+            ))
+
+        # ledger_drift: pure integer arithmetic, no tolerance — a book that
+        # contradicts its own movement log is wrong by definition.
+        if derived != entry.book_qty:
+            findings.append((
+                "ledger_drift", None,
+                f"book {entry.book_qty} ≠ derived {derived} "
+                f"(opening {entry.opening_balance}, "
+                f"net movements {derived - entry.opening_balance:+d})",
+            ))
+
+        # Normalise the count through the same rule the PO path uses: case
+        # quantities convert with the count's own pack claim. When the pack
+        # claim is wrong the figure is not trustworthy — the SKU is already
+        # held on unit_mismatch — so it is computed for the evidence record
+        # but not compared.
+        counted_units: int | None = None
+        if counts:
+            cc = counts[0]
+            counted_units = (
+                cc.counted_qty * cc.units_per_case if cc.uom == "case"
+                else cc.counted_qty
+            )
+
+        if not counts:
+            findings.append(("missing_count", None, "no cycle count on file"))
+        elif pack_problem is None:
+            delta = counted_units - entry.book_qty
+            if abs(delta) > config.qty_tolerance:
+                subtype = "shortage" if delta < 0 else "overage"
+                findings.append((
+                    "stock_mismatch", subtype,
+                    f"counted {counted_units} vs book {entry.book_qty} "
+                    f"({delta:+d}, tolerance {config.qty_tolerance})",
+                ))
+
+        ordered = _inventory_ordered_codes(findings)
+        primary = ordered[0] if ordered else None
+        subtype = _primary_subtype(findings, primary) if primary is not None else None
+        status = "pass" if primary is None else "held"
+        detail = _build_stock_detail(
+            status, entry.book_qty, derived, counted_units, findings
+        )
+        verdicts.append(StockVerdict(
+            sku=sku,
+            status=status,
+            primary_code=primary,
+            codes=tuple(ordered),
+            subtype=subtype,
+            book_qty=entry.book_qty,
+            derived_qty=derived,
+            counted_units=counted_units,
+            detail=detail,
+            evidence=build_inventory_evidence(
+                item=item,
+                book=entry,
+                movements=movements,
+                count=counts[0] if counts else None,
+                derived_qty=derived,
+                counted_units=counted_units,
+                findings=findings,
+            ),
+        ))
+
+    # Orphan counts: known to the master, absent from the stock book — the
+    # orphan_gr analogue. Findings, not verdicts: they queue, they never pass.
+    for sku in sorted(counts_by_sku):
+        if sku in dataset.stock_book:
+            continue
+        for cc in sorted(counts_by_sku[sku], key=lambda c: c.count_id):
+            orphans.append(InventoryOrphanFinding(
+                count_id=cc.count_id,
+                sku=sku,
+                reason="SKU not tracked in stock book",
+            ))
+
+    return InventoryResult(verdicts=verdicts, orphans=orphans)

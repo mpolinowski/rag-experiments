@@ -30,14 +30,18 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .models import (
+    CycleCount,
     GRLine,
     GoodsReceipt,
+    InventoryDataset,
     Invoice,
     InvoiceLine,
     Item,
     ParseError,
     POLine,
     PurchaseOrder,
+    StockBookEntry,
+    StockMovement,
     Dataset,
 )
 
@@ -45,6 +49,11 @@ ITEMS_FILE = "items.json"
 PO_FILE = "purchase_orders.json"
 GR_FILE = "goods_receipts.json"
 INVOICE_FILE = "invoices.json"
+# Inventory domain (MISSION.md extension #4): same master, stock records in
+# place of PO/GR/invoice files.
+STOCK_BOOK_FILE = "stock_book.json"
+MOVEMENTS_FILE = "stock_movements.json"
+COUNT_FILE = "cycle_counts.json"
 
 VALID_UOM = {"unit", "case"}
 
@@ -89,6 +98,255 @@ def load_dataset(fixtures_dir: str | Path, *, skip_invoices: bool = False) -> Da
         purchase_orders=purchases,
         goods_receipts=receipts,
         invoices=invoices,
+        parse_errors=errors,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Inventory domain (MISSION.md extension #4)
+#
+# Same fail-closed contract as the P2P loader above: bad records become
+# ParseErrors, never crashes. The domain is detected from the fixture
+# directory's file names — never from a flag — and a mixed directory fails
+# loudly instead of guessing.
+# ---------------------------------------------------------------------------
+
+
+def detect_domain(fixtures_dir: Path | str) -> str:
+    """Return "p2p" or "inventory" for a fixtures directory.
+
+    Detection is by which record files are present: stock_book.json means
+    inventory; purchase_orders.json means P2P. Both present is ambiguous and
+    fails loudly — guessing a domain from a mixed directory is how a run
+    silently reconciles the wrong records. Neither present falls through to
+    "p2p" so the ordinary loader reports the missing files as parse errors.
+    """
+    fixtures = Path(fixtures_dir)
+    has_p2p = (fixtures / PO_FILE).exists()
+    has_inventory = (fixtures / STOCK_BOOK_FILE).exists()
+    if has_p2p and has_inventory:
+        raise ValueError(
+            f"{fixtures_dir} contains both {PO_FILE} and {STOCK_BOOK_FILE}: "
+            "ambiguous domain — a fixtures directory must be either P2P or "
+            "inventory, not both"
+        )
+    if has_inventory:
+        return "inventory"
+    return "p2p"
+
+
+def _build_stock_book(
+    raw: list, items: dict[str, Item], errors: list[ParseError]
+) -> dict[str, StockBookEntry]:
+    """Parse stock_book.json: one entry per tracked SKU, base units, fail closed."""
+    book: dict[str, StockBookEntry] = {}
+    for index, rec in enumerate(raw):
+        label = _record_label(rec, ("sku",), index)
+        sku = rec.get("sku") if isinstance(rec, dict) else None
+        if not isinstance(sku, str) or not sku.strip():
+            errors.append(ParseError(STOCK_BOOK_FILE, label, "missing required field: sku"))
+            continue
+        sku = sku.strip()
+        if sku in book:
+            errors.append(ParseError(STOCK_BOOK_FILE, label, f"duplicate sku: {sku}"))
+            continue
+        if sku not in items:
+            errors.append(ParseError(STOCK_BOOK_FILE, label, f"sku not in item master: {sku}"))
+            continue
+        opening = _non_negative_int(rec.get("opening_balance"))
+        if opening is None:
+            errors.append(
+                ParseError(STOCK_BOOK_FILE, label, "opening_balance must be a non-negative integer")
+            )
+            continue
+        book_qty = _non_negative_int(rec.get("book_qty"))
+        if book_qty is None:
+            errors.append(ParseError(STOCK_BOOK_FILE, label, "book_qty must be a non-negative integer"))
+            continue
+        book[sku] = StockBookEntry(sku=sku, opening_balance=opening, book_qty=book_qty)
+    return book
+
+
+def _build_movements(
+    raw: list, items: dict[str, Item], book: dict[str, StockBookEntry],
+    errors: list[ParseError],
+) -> list[StockMovement]:
+    """Parse stock_movements.json: posted transactions, always base units.
+
+    A movement for a SKU the stock book does not track is rejected, not turned
+    into a finding: the taxonomy has no orphan_movement code, and the evidence
+    layer must be internally consistent — transactions that reference nothing
+    cannot be reconciled against anything.
+    """
+    movements: list[StockMovement] = []
+    seen_ids: set[str] = set()
+    for index, rec in enumerate(raw):
+        label = _record_label(rec, ("movement_id",), index)
+        movement_id = rec.get("movement_id") if isinstance(rec, dict) else None
+        if not isinstance(movement_id, str) or not movement_id.strip():
+            errors.append(ParseError(MOVEMENTS_FILE, label, "missing required field: movement_id"))
+            continue
+        movement_id = movement_id.strip()
+        if movement_id in seen_ids:
+            errors.append(ParseError(MOVEMENTS_FILE, label, f"duplicate movement_id: {movement_id}"))
+            continue
+        seen_ids.add(movement_id)
+        sku = rec.get("sku") if isinstance(rec, dict) else None
+        if not isinstance(sku, str) or sku.strip() not in items:
+            errors.append(ParseError(MOVEMENTS_FILE, label, f"sku not in item master: {sku!r}"))
+            continue
+        sku = sku.strip()
+        if sku not in book:
+            errors.append(ParseError(MOVEMENTS_FILE, label, f"sku not tracked in stock book: {sku}"))
+            continue
+        kind = rec.get("kind") if isinstance(rec, dict) else None
+        if kind not in ("receipt", "issue"):
+            errors.append(ParseError(MOVEMENTS_FILE, label, f"kind must be receipt|issue, got {kind!r}"))
+            continue
+        qty = _positive_int_value(rec.get("qty"))
+        if qty is None:
+            errors.append(ParseError(MOVEMENTS_FILE, label, "qty must be a positive integer (base units)"))
+            continue
+        ref = rec.get("ref") if isinstance(rec, dict) else None
+        if not isinstance(ref, str) or not ref.strip():
+            errors.append(ParseError(MOVEMENTS_FILE, label, "missing required field: ref"))
+            continue
+        movements.append(
+            StockMovement(
+                movement_id=movement_id,
+                sku=sku,
+                kind=kind,
+                qty=qty,
+                ref=ref.strip(),
+            )
+        )
+    return movements
+
+
+def _build_counts(
+    raw: list, items: dict[str, Item], book: dict[str, StockBookEntry],
+    errors: list[ParseError],
+) -> list[CycleCount]:
+    """Parse cycle_counts.json: the independent physical observations.
+
+    Mirrors the GR rule asymmetry: a count for a SKU the stock book does not
+    track is NOT rejected here — it is kept and reconcile_inventory turns it
+    into an orphan_count finding, exactly like a GR with an unknown po_id. A
+    count for a SKU the item master doesn't know IS rejected: there is no
+    master record to validate its pack claim against.
+    """
+    counts: list[CycleCount] = []
+    seen_ids: set[str] = set()
+    for index, rec in enumerate(raw):
+        label = _record_label(rec, ("count_id",), index)
+        count_id = rec.get("count_id") if isinstance(rec, dict) else None
+        if not isinstance(count_id, str) or not count_id.strip():
+            errors.append(ParseError(COUNT_FILE, label, "missing required field: count_id"))
+            continue
+        count_id = count_id.strip()
+        if count_id in seen_ids:
+            errors.append(ParseError(COUNT_FILE, label, f"duplicate count_id: {count_id}"))
+            continue
+        seen_ids.add(count_id)
+        sku = rec.get("sku") if isinstance(rec, dict) else None
+        if not isinstance(sku, str) or sku.strip() not in items:
+            errors.append(ParseError(COUNT_FILE, label, f"sku not in item master: {sku!r}"))
+            continue
+        sku = sku.strip()
+        uom = rec.get("uom") if isinstance(rec, dict) else None
+        if uom not in VALID_UOM:
+            errors.append(ParseError(COUNT_FILE, label, f"uom must be unit|case, got {uom!r}"))
+            continue
+        units_per_case: int | None = None
+        if uom == "case":
+            units_per_case = _positive_int_value(rec.get("units_per_case"))
+            if units_per_case is None:
+                errors.append(
+                    ParseError(COUNT_FILE, label, "case-denominated count requires units_per_case >= 1")
+                )
+                continue
+        else:
+            if rec.get("units_per_case") is not None:
+                errors.append(
+                    ParseError(COUNT_FILE, label, "unit-denominated count must not carry units_per_case")
+                )
+                continue
+        counted_qty = _non_negative_int(rec.get("counted_qty"))
+        if counted_qty is None:
+            errors.append(
+                ParseError(COUNT_FILE, label, "counted_qty must be a non-negative integer (zero is a valid count)")
+            )
+            continue
+        counted_at = rec.get("counted_at") if isinstance(rec, dict) else None
+        if not isinstance(counted_at, str) or not counted_at.strip():
+            errors.append(ParseError(COUNT_FILE, label, "missing required field: counted_at"))
+            continue
+        counted_by = rec.get("counted_by") if isinstance(rec, dict) else None
+        if not isinstance(counted_by, str) or not counted_by.strip():
+            errors.append(ParseError(COUNT_FILE, label, "missing required field: counted_by"))
+            continue
+        counts.append(
+            CycleCount(
+                count_id=count_id,
+                sku=sku,
+                counted_qty=counted_qty,
+                uom=uom,
+                units_per_case=units_per_case,
+                counted_at=counted_at.strip(),
+                counted_by=counted_by.strip(),
+            )
+        )
+    return counts
+
+
+def _non_negative_int(value: object) -> int | None:
+    """Parse a whole, non-negative quantity. Floats, bools and strings are
+    rejected — same discipline as _positive_int, extended for zero (an empty
+    shelf or an empty count is real data, not a malformed record)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _positive_int_value(value: object) -> int | None:
+    """Parse a whole, strictly positive quantity, or None.
+
+    NOT the same as _positive_int: that P2P helper is a predicate returning
+    True/False for use in ``if not _positive_int(x)`` gates, and using it as a
+    parser silently stores booleans as quantities (True + True nets to 2, not
+    to the real amounts) AND fails open on invalid input. Inventory record
+    parsing needs the parser form, mirroring _non_negative_int.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def load_inventory_dataset(fixtures_dir: Path | str) -> InventoryDataset:
+    """Load the inventory fixture directory. Never raises on bad records —
+    problems land in parse_errors and the affected record is excluded. The
+    item master is loaded with the same _build_items the P2P path uses: one
+    master, shared across domains."""
+    fixtures = Path(fixtures_dir)
+    errors: list[ParseError] = []
+
+    items_raw = _load_list(fixtures, ITEMS_FILE, errors)
+    items = _build_items(items_raw, errors)
+
+    book_raw = _load_list(fixtures, STOCK_BOOK_FILE, errors)
+    stock_book = _build_stock_book(book_raw, items, errors)
+
+    movements_raw = _load_list(fixtures, MOVEMENTS_FILE, errors)
+    movements = _build_movements(movements_raw, items, stock_book, errors)
+
+    counts_raw = _load_list(fixtures, COUNT_FILE, errors)
+    counts = _build_counts(counts_raw, items, stock_book, errors)
+
+    return InventoryDataset(
+        items=items,
+        stock_book=stock_book,
+        movements=movements,
+        counts=counts,
         parse_errors=errors,
     )
 

@@ -36,10 +36,10 @@ from . import __version__
 from .config import ReconcileConfig
 from .draft import annotate_queue
 from .feeder import load_lane_b_records
-from .loader import load_dataset
-from .queue import SignoffError, build_queue
+from .loader import detect_domain, load_dataset, load_inventory_dataset
+from .queue import SignoffError, build_inventory_queue, build_queue
 from .recommend import attach_recommendations, build_recommendations
-from .reconcile import reconcile
+from .reconcile import reconcile, reconcile_inventory
 from .report import build_report
 
 TRACE_NAME = "ERP P2P Reconciliation"
@@ -62,6 +62,7 @@ class PipelineState(TypedDict, total=False):
     decisions: list[dict] | None  # parsed sign-off records; [] = skip sign-off
     langfuse: Any | None          # fail-soft client; None = untraced run
     # pipeline outputs
+    domain: str                 # "p2p" | "inventory"; set by _intake
     dataset: Any
     result: Any
     queue: Any
@@ -77,25 +78,45 @@ class PipelineState(TypedDict, total=False):
 def _intake(state: PipelineState) -> dict:
     """Load the dataset. Fail-closed: a bad dataset ends the run.
 
-    With a Lane B directory, extracted records replace the fixture invoice
-    source (MISSION.md extension #1): invoices.json is skipped and the
-    feeder's mapped records go through the same fail-closed validation.
+    The domain is detected from the fixtures directory (stock_book.json →
+    inventory; purchase_orders.json → P2P); a mixed directory fails loudly
+    here instead of guessing. With a Lane B directory, extracted records
+    replace the fixture invoice source (MISSION.md extension #1):
+    invoices.json is skipped and the feeder's mapped records go through the
+    same fail-closed validation. Lane B is P2P-only — extracted invoices are
+    purchase-order documents by definition.
     """
     lane_b = state.get("lane_b")
     try:
-        dataset = load_dataset(state["fixtures"], skip_invoices=lane_b is not None)
-        if lane_b is not None:
-            po_skus = {po.po_id: {line.sku for line in po.lines}
-                       for po in dataset.purchase_orders}
-            dataset.invoices = load_lane_b_records(
-                lane_b, dataset.items, po_skus, dataset.parse_errors)
+        domain = detect_domain(state["fixtures"])
+        if domain == "inventory":
+            if lane_b is not None:
+                return {
+                    "error": "intake failed: --lane-b applies to the P2P "
+                             "domain only; inventory fixtures contain no "
+                             "invoice source to replace"
+                }
+            dataset = load_inventory_dataset(state["fixtures"])
+        else:
+            dataset = load_dataset(state["fixtures"], skip_invoices=lane_b is not None)
+            if lane_b is not None:
+                po_skus = {po.po_id: {line.sku for line in po.lines}
+                           for po in dataset.purchase_orders}
+                dataset.invoices = load_lane_b_records(
+                    lane_b, dataset.items, po_skus, dataset.parse_errors)
     except FileNotFoundError as exc:
         return {"error": f"intake failed: {exc}"}
-    return {"dataset": dataset}
+    except ValueError as exc:
+        # detect_domain rejects an ambiguous mixed fixtures directory.
+        return {"error": f"intake failed: {exc}"}
+    return {"dataset": dataset, "domain": domain}
 
 
 def _match(state: PipelineState) -> dict:
-    """The deterministic three-way match (P1). Pure computation, no I/O."""
+    """The deterministic three-way match (P1). Pure computation, no I/O.
+    Inventory runs the stock analogue: book vs. derived ledger vs. count."""
+    if state.get("domain") == "inventory":
+        return {"result": reconcile_inventory(state["dataset"], state["config"])}
     return {"result": reconcile(state["dataset"], state["config"])}
 
 
@@ -104,11 +125,16 @@ def _build_queue(state: PipelineState) -> dict:
 
     Recommendation mode: every entry carries a drafted correction proposal
     (JSON-safe dict) — still no automatic writes, just a proposal recorded
-    for human approval.
+    for human approval. Recommendation mode stays P2P-only (MISSION.md
+    extension #4): correction proposals are drafted against PO/GR/invoice
+    records; inventory holds queue the same exception shape without them.
     """
     result = state["result"]
-    queue = build_queue(result)
-    attach_recommendations(queue, build_recommendations(result.verdicts, result.orphans))
+    if state.get("domain") == "inventory":
+        queue = build_inventory_queue(result)
+    else:
+        queue = build_queue(result)
+        attach_recommendations(queue, build_recommendations(result.verdicts, result.orphans))
     return {"queue": queue}
 
 

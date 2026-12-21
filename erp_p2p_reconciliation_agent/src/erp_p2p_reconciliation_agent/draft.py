@@ -54,6 +54,18 @@ _SUGGESTED_ACTIONS = {
     "unit_mismatch": "Have the supplier reissue the invoice with the correct pack size.",
     "orphan_gr": "Identify which purchase order this receipt belongs to.",
 }
+
+# Inventory-domain suggestions (MISSION.md extension #4). Keyed lookup stays
+# per-code, but the two domains share the code name "unit_mismatch" with
+# different meanings — supplier invoice vs. count sheet — so the inventory
+# dict is separate and _fallback picks by entry.kind.
+_INVENTORY_SUGGESTED_ACTIONS = {
+    "ledger_drift": "Reconcile the stock book against the movement log and post the missing or corrected transaction.",
+    "missing_count": "Schedule a cycle count for this SKU.",
+    "stock_mismatch": "Verify the physical stock and investigate the deviation before adjusting the book.",
+    "unit_mismatch": "Correct the count sheet's pack claim or the item master.",
+    "orphan_count": "Identify which stock book entry this count belongs to.",
+}
 _DEFAULT_SUGGESTION = "Review the attached records before signing off."
 
 _SOURCE_MODEL = "model"
@@ -155,6 +167,17 @@ _SYSTEM_PROMPT = (
     "else."
 )
 
+# Inventory-domain prompt (MISSION.md extension #4): same contract — short
+# grounded notes, no decisions, JSON only — different records.
+_INVENTORY_SYSTEM_PROMPT = (
+    "You are an inventory reconciliation assistant writing short notes for "
+    "human reviewers of stock exceptions. You never make decisions "
+    "and you never invent facts. Reply with a single JSON object and nothing "
+    "else."
+)
+
+_INVENTORY_KINDS = ("stock_hold", "orphan_count")
+
 
 def _draft_messages(entry: ExceptionEntry) -> list[dict[str, str]]:
     """The prompt: the entry's OWN facts, the final classification, and the
@@ -166,8 +189,14 @@ def _draft_messages(entry: ExceptionEntry) -> list[dict[str, str]]:
         "detail": entry.detail,
         "evidence": entry.evidence,
     }
+    if entry.kind in _INVENTORY_KINDS:
+        system = _INVENTORY_SYSTEM_PROMPT
+        flagged = "this stock record"
+    else:
+        system = _SYSTEM_PROMPT
+        flagged = "this purchase-order line"
     user = (
-        "A reconciliation engine has flagged this purchase-order line. "
+        f"A reconciliation engine has flagged {flagged}. "
         "The classification in the facts below is FINAL — do not re-classify "
         "it and do not question it.\n\n"
         f"{json.dumps(facts, indent=2, sort_keys=True)}\n\n"
@@ -181,7 +210,7 @@ def _draft_messages(entry: ExceptionEntry) -> list[dict[str, str]]:
         '{"note": "...", "suggested_action": "..."}.'
     )
     return [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
 
@@ -265,13 +294,24 @@ def _fallback(entry: ExceptionEntry, reason: str) -> DraftNote:
     words carry no numbers of their own."""
     if entry.kind == "orphan_gr":
         records = "the attached goods-receipt reference"
+    elif entry.kind == "orphan_count":
+        records = "the attached cycle-count reference"
+    elif entry.kind == "stock_hold":
+        records = ("the attached item master, stock book, movement log "
+                   "and cycle-count records")
     else:
         records = "the attached item master, PO, goods receipt and invoice records"
+    if entry.kind in _INVENTORY_KINDS:
+        suggestion = _INVENTORY_SUGGESTED_ACTIONS.get(
+            entry.primary_code, _DEFAULT_SUGGESTION
+        )
+    else:
+        suggestion = _SUGGESTED_ACTIONS.get(entry.primary_code, _DEFAULT_SUGGESTION)
     return DraftNote(
         entry_id=entry.entry_id,
         note=f"{entry.detail.rstrip('. ')}. Review {records} before signing off.",
         reason_code=entry.primary_code,
-        suggested_action=_SUGGESTED_ACTIONS.get(entry.primary_code, _DEFAULT_SUGGESTION),
+        suggested_action=suggestion,
         source=_SOURCE_FALLBACK,
         verifier=reason,
     )

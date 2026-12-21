@@ -210,9 +210,17 @@ def _tolerance_ok(value: Decimal) -> bool:
 
 def _print_report(result, dataset, report=None, review=False, queue=None,
                   queue_file=None) -> None:
+    # Domain-branched rendering (MISSION.md extension #4). The P2P wording is
+    # unchanged byte-for-byte; inventory swaps PO/GR/invoice references for
+    # stock book/movement/cycle-count ones.
+    is_inventory = not hasattr(dataset, "purchase_orders")
     print(f"erp-p2p-reconcile v{__version__}")
-    print(f"dataset: {len(dataset.items)} items, {len(dataset.purchase_orders)} POs, "
-          f"{len(dataset.goods_receipts)} GRs, {len(dataset.invoices)} invoices")
+    if is_inventory:
+        print(f"dataset: {len(dataset.items)} items, {len(dataset.stock_book)} stock book entries, "
+              f"{len(dataset.movements)} movements, {len(dataset.counts)} cycle counts")
+    else:
+        print(f"dataset: {len(dataset.items)} items, {len(dataset.purchase_orders)} POs, "
+              f"{len(dataset.goods_receipts)} GRs, {len(dataset.invoices)} invoices")
     if dataset.parse_errors:
         print(f"parse errors: {len(dataset.parse_errors)} (records excluded)")
         for err in dataset.parse_errors:
@@ -226,16 +234,24 @@ def _print_report(result, dataset, report=None, review=False, queue=None,
     else:
         for verdict in result.held:
             suffix = f"/{verdict.subtype}" if verdict.subtype else ""
-            print(f"  HELD  {verdict.po_id} {verdict.sku}: {verdict.primary_code}{suffix}")
+            ref = verdict.sku if is_inventory else f"{verdict.po_id} {verdict.sku}"
+            print(f"  HELD  {ref}: {verdict.primary_code}{suffix}")
             print(f"        {verdict.detail}")
         for verdict in result.passed:
-            print(f"  PASS  {verdict.po_id} {verdict.sku}: {verdict.detail}")
+            ref = verdict.sku if is_inventory else f"{verdict.po_id} {verdict.sku}"
+            print(f"  PASS  {ref}: {verdict.detail}")
         for verdict in result.open_lines:
-            print(f"  OPEN  {verdict.po_id} {verdict.sku}: {verdict.detail}")
+            ref = verdict.sku if is_inventory else f"{verdict.po_id} {verdict.sku}"
+            print(f"  OPEN  {ref}: {verdict.detail}")
         if result.orphans:
-            print(f"orphan goods receipts: {len(result.orphans)}")
-            for orphan in result.orphans:
-                print(f"  ORPHAN {orphan.gr_id} -> {orphan.po_id} ({orphan.sku}): {orphan.reason}")
+            if is_inventory:
+                print(f"orphan cycle counts: {len(result.orphans)}")
+                for orphan in result.orphans:
+                    print(f"  ORPHAN {orphan.count_id} -> {orphan.sku}: {orphan.reason}")
+            else:
+                print(f"orphan goods receipts: {len(result.orphans)}")
+                for orphan in result.orphans:
+                    print(f"  ORPHAN {orphan.gr_id} -> {orphan.po_id} ({orphan.sku}): {orphan.reason}")
     if report is not None:
         print()
         print(render_report(report))
@@ -246,18 +262,42 @@ def _print_report(result, dataset, report=None, review=False, queue=None,
 
 
 def _report_dict(result, dataset, report=None) -> dict:
-    payload = {
-        "version": __version__,
-        "dataset": {
+    # Domain-branched JSON payload (MISSION.md extension #4). P2P keys and
+    # order are unchanged; inventory swaps the dataset block and orphan shape.
+    is_inventory = not hasattr(dataset, "purchase_orders")
+    parse_errors = [
+        {"file": err.file, "record": err.record, "reason": err.reason}
+        for err in dataset.parse_errors
+    ]
+    if is_inventory:
+        dataset_block = {
+            "items": len(dataset.items),
+            "stock_book_entries": len(dataset.stock_book),
+            "movements": len(dataset.movements),
+            "cycle_counts": len(dataset.counts),
+            "parse_errors": parse_errors,
+        }
+        orphans = [
+            {"count_id": orphan.count_id, "sku": orphan.sku,
+             "reason": orphan.reason}
+            for orphan in result.orphans
+        ]
+    else:
+        dataset_block = {
             "items": len(dataset.items),
             "purchase_orders": len(dataset.purchase_orders),
             "goods_receipts": len(dataset.goods_receipts),
             "invoices": len(dataset.invoices),
-            "parse_errors": [
-                {"file": err.file, "record": err.record, "reason": err.reason}
-                for err in dataset.parse_errors
-            ],
-        },
+            "parse_errors": parse_errors,
+        }
+        orphans = [
+            {"gr_id": orphan.gr_id, "po_id": orphan.po_id, "sku": orphan.sku,
+             "reason": orphan.reason}
+            for orphan in result.orphans
+        ]
+    payload = {
+        "version": __version__,
+        "dataset": dataset_block,
         "summary": {
             "passed": len(result.passed),
             "held": len(result.held),
@@ -265,11 +305,7 @@ def _report_dict(result, dataset, report=None) -> dict:
             "orphans": len(result.orphans),
         },
         "verdicts": [_verdict_dict(verdict) for verdict in result.verdicts],
-        "orphans": [
-            {"gr_id": orphan.gr_id, "po_id": orphan.po_id, "sku": orphan.sku,
-             "reason": orphan.reason}
-            for orphan in result.orphans
-        ],
+        "orphans": orphans,
     }
     if report is not None:
         # P4 batch metrics: the hand-reconcilable numbers, JSON-safe.
@@ -278,17 +314,31 @@ def _report_dict(result, dataset, report=None) -> dict:
 
 
 def _verdict_dict(verdict) -> dict:
-    return {
-        "po_id": verdict.po_id,
-        "supplier": verdict.supplier,
+    # Stock verdicts carry book/derived/counted quantities instead of the
+    # ordered/received/billed triple; P2P keys and order are unchanged.
+    common = {
         "sku": verdict.sku,
         "status": verdict.status,
         "primary_code": verdict.primary_code,
         "codes": list(verdict.codes),
         "subtype": verdict.subtype,
-        "ordered_units": verdict.ordered_units,
-        "received_units": verdict.received_units,
-        "billed_units": verdict.billed_units,
+    }
+    if hasattr(verdict, "po_id"):
+        return {
+            "po_id": verdict.po_id,
+            "supplier": verdict.supplier,
+            **common,
+            "ordered_units": verdict.ordered_units,
+            "received_units": verdict.received_units,
+            "billed_units": verdict.billed_units,
+            "detail": verdict.detail,
+            "evidence": verdict.evidence,
+        }
+    return {
+        **common,
+        "book_qty": verdict.book_qty,
+        "derived_qty": verdict.derived_qty,
+        "counted_units": verdict.counted_units,
         "detail": verdict.detail,
         "evidence": verdict.evidence,
     }

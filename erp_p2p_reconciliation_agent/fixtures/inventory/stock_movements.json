@@ -1,0 +1,12 @@
+[
+  { "movement_id": "MOV-0001", "sku": "WIDGET-12", "kind": "receipt", "qty": 100, "ref": "RCV-2026-0011" },
+  { "movement_id": "MOV-0002", "sku": "WIDGET-12", "kind": "issue", "qty": 60, "ref": "WO-2026-0042" },
+  { "movement_id": "MOV-0003", "sku": "BOLT-M8", "kind": "receipt", "qty": 50, "ref": "RCV-2026-0012" },
+  { "movement_id": "MOV-0004", "sku": "BOLT-M8", "kind": "issue", "qty": 30, "ref": "WO-2026-0043" },
+  { "movement_id": "MOV-0005", "sku": "GASKET-BAG", "kind": "receipt", "qty": 80, "ref": "RCV-2026-0013" },
+  { "movement_id": "MOV-0006", "sku": "GASKET-BAG", "kind": "issue", "qty": 30, "ref": "WO-2026-0044" },
+  { "movement_id": "MOV-0007", "sku": "CABLE-3M", "kind": "receipt", "qty": 10, "ref": "RCV-2026-0014" },
+  { "movement_id": "MOV-0008", "sku": "CABLE-3M", "kind": "issue", "qty": 3, "ref": "WO-2026-0045" },
+  { "movement_id": "MOV-0009", "sku": "PLUG-M10", "kind": "receipt", "qty": 120, "ref": "RCV-2026-0015" },
+  { "movement_id": "MOV-0010", "sku": "PLUG-M10", "kind": "issue", "qty": 45, "ref": "WO-2026-0046" }
+]

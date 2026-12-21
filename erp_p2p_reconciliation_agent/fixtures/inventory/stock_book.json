@@ -1,0 +1,7 @@
+[
+  { "sku": "WIDGET-12", "opening_balance": 200, "book_qty": 240 },
+  { "sku": "BOLT-M8", "opening_balance": 480, "book_qty": 500 },
+  { "sku": "GASKET-BAG", "opening_balance": 150, "book_qty": 200 },
+  { "sku": "CABLE-3M", "opening_balance": 55, "book_qty": 60 },
+  { "sku": "PLUG-M10", "opening_balance": 90, "book_qty": 165 }
+]

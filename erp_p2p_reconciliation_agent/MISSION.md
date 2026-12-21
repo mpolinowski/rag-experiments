@@ -246,5 +246,77 @@ gate passes, measured, not felt.
      alongside the evidence and draft note, rendered in the review view, and persisted with
      the queue file. A human signs off on the recommendation (approve/reject) — the sign-off
      is recorded, not executed. Nothing posts.
-4. **Replication to inventory** (erp/23's stated 5% path): the same reconcile→queue→
-   sign-off machine over stock records instead of PO lines.
+4. **Replication to inventory** (erp/23's stated 5% path) — **implemented, 2026-12-21**.
+   The same reconcile→queue→sign-off machine, run over stock records instead of PO
+   lines. Same entry point, same trust model, same queue shape; the domain is detected
+   from the fixtures directory, never from a flag.
+
+   ### Records
+
+   The item master is shared unchanged (`sku · description · base_uom · pack_size ·
+   unit_price`) — the items you bought are the items you're counting. No
+   `reorder_point`, no `safety_stock`, no `location`: "should we reorder?" is a
+   planning judgment this agent refuses to make, and multi-location is a different
+   reconciliation. Three independent representations per SKU, mirroring the P2P
+   anchor (skill ref sdlc/15):
+
+   | # | Record | Role | P2P analogue |
+   |---|---|---|---|
+   | 1 | **Stock book** (`opening_balance`, `book_qty`) | the system of record's claim | the PO |
+   | 2 | **Movements** (receipts − issues) → derived qty | the transaction evidence | the GR |
+   | 3 | **Cycle count** (`counted_qty`) | the independent physical observation | the invoice |
+
+   A forecast is not a representation. Expected consumption or historical averages
+   were rejected as candidate third records: a forecast is a model judgment wearing
+   arithmetic's clothes, and the moment one representation is statistical, the
+   "rules are code" trust model cracks.
+
+   ### Checks
+
+   | Inventory code | Fires when | P2P analogue |
+   |---|---|---|
+   | `ledger_drift` | `book_qty ≠ opening_balance + Σ receipts − Σ issues` — the book contradicts its own history (unposted or double-counted transactions) | *(new — arithmetic-integrity check)* |
+   | `stock_mismatch` | counted ≠ book beyond tolerance, base units; subtype `shortage` (count < book) or `overage` (count > book) | `qty_mismatch` (short_ship / over_ship) |
+   | `missing_count` | stock book entry with no cycle count on file | `missing_gr` |
+   | `orphan_count` | cycle count for a SKU the stock book does not track | `orphan_gr` |
+   | `unit_mismatch` | count sheet's pack claim contradicts the item master | `unit_mismatch` |
+
+   Priority mirrors `CODE_PRIORITY`: `unit_mismatch` first (a wrong pack claim
+   invalidates every quantity below it), then `ledger_drift`, `missing_count`,
+   `stock_mismatch`. One code per hold; the subtype rides on `stock_mismatch`.
+
+   ### The mismatch rule
+
+   Any deviation beyond tolerance, after normalisation to base units. System says
+   100, count says 95 → held. Tolerance defaults to **exact (0)**, configurable per
+   run — a tolerance is a declared business rule in config, never a model judgement
+   (same discipline as `--qty-tolerance` on the P2P side). Case-denominated counts
+   normalise through the same `normalise.py` the PO path uses; `ledger_drift` is
+   pure integer arithmetic — the LLM never touches it.
+
+   ### Loader, fixtures, CLI
+
+   `fixtures/inventory/` mirrors `fixtures/demo/` 1:1: `items.json` (the shared
+   master), `stock_book.json`, `stock_movements.json`, `cycle_counts.json`.
+   Validation is the same fail-closed contract: bad records become `ParseError`s,
+   never crashes. A stock book entry or movement against an unknown SKU is
+   rejected with a `parse_error` — the evidence layer must be internally
+   consistent, and there is no `orphan_movement` code in the taxonomy for it
+   to land in. Referential asymmetry is preserved where the P2P analogue has
+   one: a count for a known item with no stock book entry is *not* rejected —
+   it becomes an `orphan_count` finding, mirroring how an unknown `po_id` on a
+   GR is an `orphan_gr` finding rather than a rejection. (A count for a SKU
+   the item master doesn't know is a `parse_error`: there is no master record
+   to validate its pack claim against.)
+
+   No new CLI flag. `uv run erp-p2p-reconcile --fixtures fixtures/inventory/` —
+   the loader detects the domain by which fixture files are present
+   (`stock_book.json` → inventory; `purchase_orders.json` → P2P), and a mixed or
+   ambiguous directory fails loudly. The P2P report output is byte-identical;
+   the inventory report uses the same shape with stock-record counts.
+   Recommendation mode (`recommend.py`) stays P2P-only in v1 — correction
+   proposals are drafted against PO/GR/invoice records; inventory runs queue the
+   same exception shape without them. Drafting, queue, sign-off, and LangFuse
+   tracing are shared unchanged: `ExceptionEntry`, `annotate_queue`,
+   `apply_decisions`, and the decision sheet are domain-agnostic, and the
+   inventory entries flow through them as-is.

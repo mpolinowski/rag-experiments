@@ -1,0 +1,16 @@
+[
+  {
+    "entry_id": "STK/BOLT-M8",
+    "action": "approve",
+    "decided_by": "Ken",
+    "note": "5-unit shortage matches the damaged carton logged on WO-2026-0043",
+    "decided_at": "2026-12-20T12:00:00+00:00"
+  },
+  {
+    "entry_id": "CC-0005",
+    "action": "reject",
+    "decided_by": "Ken",
+    "note": "SPACER-08 is not tracked yet — count belongs to the new rack, open a stock book entry first",
+    "decided_at": "2026-12-20T12:05:00+00:00"
+  }
+]
