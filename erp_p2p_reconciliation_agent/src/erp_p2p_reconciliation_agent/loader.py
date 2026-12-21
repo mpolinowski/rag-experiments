@@ -298,7 +298,7 @@ def _build_counts(
         if not _is_iso8601(counted_at.strip()):
             errors.append(
                 ParseError(COUNT_FILE, label,
-                           f"counted_at must be an ISO-8601 date, "
+                           f"counted_at must be an ISO-8601 timestamp, "
                            f"got {counted_at!r}")
             )
             continue

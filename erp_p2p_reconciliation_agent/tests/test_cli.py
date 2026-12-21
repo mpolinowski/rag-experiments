@@ -9,6 +9,8 @@ from erp_p2p_reconciliation_agent.cli import main
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "demo"
 FIXTURES = str(FIXTURES_DIR)
 SIGNOFF_SHEET = str(FIXTURES_DIR / "signoff.json")
+INVENTORY_FIXTURES = str(
+    Path(__file__).resolve().parents[1] / "fixtures" / "inventory")
 
 
 def test_cli_json_report(capsys):
@@ -243,3 +245,25 @@ def test_p2p_json_payload_key_order_is_pinned(capsys):
         "po_id", "supplier", "sku", "status", "primary_code", "codes",
         "subtype", "ordered_units", "received_units", "billed_units",
         "detail", "evidence"]
+
+
+def test_inventory_json_payload_key_order_is_pinned(capsys):
+    """The second domain shares the renderers: pin its top-level keys, the
+    dataset block and the verdict key order (book_qty / derived_qty /
+    counted_units) so a future change to the shared report code can't
+    silently reshape inventory output."""
+    rc = main([INVENTORY_FIXTURES, "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert list(payload) == ["version", "dataset", "summary", "verdicts",
+                             "orphans", "metrics"]
+    assert list(payload["dataset"]) == [
+        "items", "stock_book_entries", "movements", "cycle_counts",
+        "parse_errors"]
+    assert payload["dataset"] == {
+        "items": 6, "stock_book_entries": 5, "movements": 10,
+        "cycle_counts": 5, "parse_errors": []}
+    assert list(payload["verdicts"][0]) == [
+        "sku", "status", "primary_code", "codes", "subtype",
+        "book_qty", "derived_qty", "counted_units", "detail", "evidence"]
+    assert list(payload["orphans"][0]) == ["count_id", "sku", "reason"]

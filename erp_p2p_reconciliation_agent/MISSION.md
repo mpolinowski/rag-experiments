@@ -309,6 +309,16 @@ gate passes, measured, not felt.
    the item master doesn't know is a `parse_error`: there is no master record
    to validate its pack claim against.)
 
+   Two gates close the remaining loader gaps (2026-12-21 review). A second
+   cycle count for a SKU already counted is a `parse_error`
+   ("duplicate count for sku") — v1 reconciles one count, and a discarded
+   observation is an unauditable verdict, so `reconcile_inventory`'s
+   `counts[0]` is now an enforced invariant rather than a hope. And
+   `counted_at` must parse as ISO-8601 (`datetime.fromisoformat`, the same
+   rule the sign-off sheet applies to `decided_at`); a date a human cannot
+   file is not a count. Both rejections land in `parse_errors` — never
+   silent, never dropped.
+
    No new CLI flag. `uv run erp-p2p-reconcile --fixtures fixtures/inventory/` —
    the loader detects the domain by which fixture files are present
    (`stock_book.json` → inventory; `purchase_orders.json` → P2P), and a mixed or
