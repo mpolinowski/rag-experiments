@@ -9,6 +9,52 @@ Lane C of the Industrial AI infrastructure map: the ERP is the system of record,
 agents reconcile, humans approve exceptions. See [`MISSION.md`](./MISSION.md) for the
 full contract, taxonomy, and phase plan.
 
+## What this does — in plain terms
+
+*A non-technical introduction for the business people who will use the output.
+The technical sections below go deeper.*
+
+### The problem
+
+Every supplier invoice has to agree with two other records: **what we ordered**
+(the purchase order) and **what actually arrived** (the goods receipt). When the
+three disagree — wrong quantity, wrong pack size, billed per case when we
+ordered per unit, an invoice for something nobody ordered — a person has to
+investigate: pull three documents, redo the arithmetic, decide what to do. That
+is slow, error-prone, and it is where money leaks: overpaid invoices, disputed
+deliveries, delayed approvals.
+
+This agent does the checking automatically, and it does it safely:
+
+- **It checks with exact arithmetic, not guesses.** Every comparison is
+  deterministic code — quantities and prices are computed, never estimated.
+- **It never decides on its own.** Anything that does not match is set aside
+  for a human, with all the source documents attached as evidence.
+- **It never touches the ERP.** The app reads and recommends; it has no write
+  path at all. Nothing is posted, adjusted, or paid for by this tool.
+
+### The parts, in plain words
+
+The app is a pipeline: documents go in one end, a review report comes out the
+other, and a human sits in the middle. The components below are listed in flow
+order — intake, translation, checking, evidence, worklist, suggestions, notes,
+decisions, report:
+
+| # | Component | What it is | What it does for you |
+|---|---|---|---|
+| 1 | **Item master** (`models.py` + item files) | The single agreed description of every product: name, pack size, unit price, base unit. | The reference everything is checked against. "1 case of bolts" only means something once the master says a case holds 100. |
+| 2 | **Loader** (`loader.py`) | The intake desk. Reads every document and rejects anything malformed — bad dates, unknown products, duplicate counts — before any comparison happens. | Garbage never enters a result, and every rejection is listed, never silent. |
+| 3 | **Unit normaliser** (`normalise.py`) | The translator. Converts cases, packs, and units into the base unit before anything is compared. | A count of "4 cases" is compared as 4 × the master's pack size — and the pack claim itself is checked, not assumed. |
+| 4 | **Reconciliation engine** (`reconcile.py`) | The checker. Compares the records three-way and classifies every mismatch with a fixed set of codes. | Every line ends in one of three verdicts: **pass**, **held** (needs a human), or **open** (a document is missing). The AI never does this arithmetic. |
+| 5 | **Evidence pack** (`evidence.py`) | The attachment. Every hold carries the source records that produced it, side by side. | Reviewers see the mismatch without recomputing anything — the audit trail is built in. |
+| 6 | **Exception queue** (`queue.py`) | The worklist. Held items wait here until a named person decides. | Decisions are recorded (who, when, what), not executed. The queue survives the run as JSON. |
+| 7 | **Recommendation engine** (`recommend.py`) | The suggestion box. For each hold it drafts a correction: adjust the receipt, amend the purchase order, correct the invoice… | A proposal, never an action. A human approves or rejects — the app still changes nothing. |
+| 8 | **Draft layer** (`draft.py`) | Optional short reviewer notes, written by a local AI model. | Every number in a note must appear in the source records or it is thrown out. No model available? A deterministic template is used instead — never silent. |
+| 9 | **Sign-off sheet** (part of `queue.py`) | The decision form. A named owner approves or rejects each hold. | Validated all-or-nothing: one bad entry rejects the whole sheet. Recorded, never executed. |
+| 10 | **Report & metrics** (`report.py` + `cli.py`) | The run summary: match rate, exceptions by type, sign-off progress, effort avoided. | The numbers a buyer's office tracks. Read-only output — the final line says so out loud. |
+| 11 | **Two domains** | The same machine, run over two record sets: **procurement** (purchase order × goods receipt × invoice) and **inventory** (stock book × movements × cycle count). | One tool, one review process, two problems it solves. The domain is detected from the data, never configured. |
+| 12 | **Lane B feeder** (`feeder.py`) | An optional input path: real extracted invoices from the sibling document-extraction project can replace the demo invoices. | Closes the loop document → record → reconciliation, with the same fail-closed validation. |
+
 ![ERP P2P Reconciliation Agent](./erp_p2p_reconciliation_agent_architecture.png)
 
 ## Why it exists
@@ -23,6 +69,7 @@ each document to base units against the item master before comparing anything.
 ```bash
 uv sync
 uv run erp-p2p-reconcile            # text report over fixtures/demo
+uv run erp-p2p-reconcile --fixtures fixtures/inventory/   # second domain: stock book × movements × cycle count
 uv run erp-p2p-reconcile --fixtures fixtures/demo/ --review --draft \
     --signoff fixtures/demo/signoff.json   # the full success demo
 uv run erp-p2p-reconcile fixtures/demo --lane-b fixtures/lane_b_demo  # two-lane demo:
@@ -195,6 +242,38 @@ Coupling is one-way and file-based: this repo never imports
 `rag_for_invoices_pg`. If Lane B's schema drifts, the mapped record fails
 loudly through validation — never silently.
 
+## The second domain: inventory
+
+Extension #4 (see MISSION.md): the same reconcile→queue→sign-off machine, run
+over stock records instead of PO lines. Three independent representations per
+SKU, mirroring the P2P anchor:
+
+| # | Record | Role | P2P analogue |
+|---|---|---|---|
+| 1 | Stock book (`opening_balance`, `book_qty`) | the system of record's claim | the PO |
+| 2 | Movements (receipts − issues) → derived qty | the transaction evidence | the GR |
+| 3 | Cycle count (`counted_qty`) | the independent physical observation | the invoice |
+
+A forecast is not a representation — the third record is a physical count, not
+an estimate.
+
+| Finding | Fires when |
+|---|---|
+| `unit_mismatch` | the count sheet's pack claim contradicts the item master |
+| `ledger_drift` | `book_qty ≠ opening_balance + Σ receipts − Σ issues` — the book contradicts its own history |
+| `missing_count` | stock book entry with no cycle count on file |
+| `stock_mismatch` | counted ≠ book beyond tolerance, base units (`shortage` / `overage`) |
+| `orphan_count` | cycle count for a SKU the stock book does not track |
+
+```bash
+uv run erp-p2p-reconcile --fixtures fixtures/inventory/   # no new flag — the domain is detected from the fixtures
+```
+
+Queue, evidence, drafting, sign-off, and report are shared unchanged —
+inventory entries flow through the same `ExceptionEntry` shape. Recommendation
+mode stays P2P-only in v1. The P2P report output is byte-identical across both
+domains (golden-pinned by the suite).
+
 ## Layout
 
 ```
@@ -214,6 +293,7 @@ src/erp_p2p_reconciliation_agent/
   cli.py        erp-p2p-reconcile entry point
 fixtures/demo/  synthetic dataset — every taxonomy path fires (+ signoff.json)
 fixtures/lane_b_demo/  Lane B extraction payloads mirroring the demo invoices
+fixtures/inventory/  second-domain dataset — stock book, movements, cycle counts (+ signoff.json)
 tests/          offline suite incl. an independent arithmetic re-check
 ```
 
