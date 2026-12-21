@@ -11,9 +11,6 @@ full contract, taxonomy, and phase plan.
 
 ## What this does — in plain terms
 
-*A non-technical introduction for the business people who will use the output.
-The technical sections below go deeper.*
-
 ### The problem
 
 Every supplier invoice has to agree with two other records: **what we ordered**
@@ -27,7 +24,7 @@ deliveries, delayed approvals.
 This agent does the checking automatically, and it does it safely:
 
 - **It checks with exact arithmetic, not guesses.** Every comparison is
-  deterministic code — quantities and prices are computed, never estimated.
+  deterministic code — quantities and prices are computed.
 - **It never decides on its own.** Anything that does not match is set aside
   for a human, with all the source documents attached as evidence.
 - **It never touches the ERP.** The app reads and recommends; it has no write
