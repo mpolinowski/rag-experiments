@@ -368,14 +368,19 @@ def _render_recommendation(entry: ExceptionEntry) -> list[str]:
     """The recommendation mode output, if one exists.
 
     Recommendations are drafted corrections for human approval — still no
-    automatic writes, just a proposal recorded in the queue.
+    automatic writes, just a proposal recorded in the queue. A hand-edited
+    queue file may carry a partial or malformed recommendation; rendering
+    degrades to placeholders instead of crashing the review view.
     """
     rec = entry.recommendation
-    if not rec:
+    if not isinstance(rec, dict):
         return []
+    kind = rec.get("kind", "unknown")
+    target = rec.get("target", "unknown")
+    rationale = rec.get("rationale", "")
     lines = [
-        f"    recommend   : [{rec['kind']}] target={rec['target']}",
-        f"                   {rec['rationale']}",
+        f"    recommend   : [{kind}] target={target}",
+        f"                   {rationale}",
     ]
     if rec.get("suggested_values"):
         lines.append(f"                   values   : {rec['suggested_values']}")

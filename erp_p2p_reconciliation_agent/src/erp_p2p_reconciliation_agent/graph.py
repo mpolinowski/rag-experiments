@@ -38,7 +38,7 @@ from .draft import annotate_queue
 from .feeder import load_lane_b_records
 from .loader import load_dataset
 from .queue import SignoffError, build_queue
-from .recommend import build_recommendations
+from .recommend import attach_recommendations, build_recommendations
 from .reconcile import reconcile
 from .report import build_report
 
@@ -108,16 +108,7 @@ def _build_queue(state: PipelineState) -> dict:
     """
     result = state["result"]
     queue = build_queue(result)
-    recommendations = build_recommendations(result.verdicts, result.orphans)
-
-    # Attach recommendations to their entries
-    for entry in queue.entries:
-        rec = recommendations.get(entry.entry_id)
-        if rec:
-            # Convert Recommendation dataclass to JSON-safe dict
-            from dataclasses import asdict
-            entry.recommendation = asdict(rec)
-
+    attach_recommendations(queue, build_recommendations(result.verdicts, result.orphans))
     return {"queue": queue}
 
 

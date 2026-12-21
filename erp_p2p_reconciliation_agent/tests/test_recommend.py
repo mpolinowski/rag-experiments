@@ -1,18 +1,20 @@
 """Tests for the recommendation engine — drafted corrections for human approval.
 
 Recommendations are proposals, never actions: they are recorded in the queue
-for human review, but nothing is posted. The trust model is unchanged — the
-model proposes, code disposes, humans approve.
+for human review, but nothing is posted. The trust model is unchanged —
+the model proposes, code disposes, humans approve.
 """
 
 from __future__ import annotations
+
+import json
 
 import pytest
 
 from erp_p2p_reconciliation_agent.loader import load_dataset
 from erp_p2p_reconciliation_agent.reconcile import reconcile
 from erp_p2p_reconciliation_agent.recommend import (
-    Recommendation,
+    attach_recommendations,
     build_recommendations,
 )
 
@@ -27,6 +29,43 @@ def demo_dataset():
 def demo_result(demo_dataset):
     """Reconcile the demo dataset."""
     return reconcile(demo_dataset)
+
+
+def _write_fixture(tmp_path, *, items, pos, grs, invoices=None):
+    """Write a minimal four-file dataset and load it (parse errors included)."""
+    (tmp_path / "items.json").write_text(json.dumps(items))
+    (tmp_path / "purchase_orders.json").write_text(json.dumps(pos))
+    (tmp_path / "goods_receipts.json").write_text(json.dumps(grs))
+    (tmp_path / "invoices.json").write_text(json.dumps(invoices or []))
+    return load_dataset(tmp_path)
+
+
+def _item(sku, price=1.0):
+    return {"sku": sku, "description": f"{sku} item", "base_uom": "unit",
+            "pack_size": 1, "unit_price": price}
+
+
+def _po(po_id, sku, qty, price):
+    return {"po_id": po_id, "supplier": "ACME", "currency": "EUR",
+            "lines": [{"sku": sku, "qty": qty, "uom": "unit", "unit_price": price}]}
+
+
+def _gr(gr_id, po_id, sku, qty):
+    return {"gr_id": gr_id, "po_id": po_id,
+            "lines": [{"sku": sku, "qty": qty, "uom": "unit"}]}
+
+
+def _inv(invoice_id, po_id, lines):
+    return {"invoice_id": invoice_id, "po_id": po_id, "supplier": "ACME",
+            "lines": lines}
+
+
+def _line(sku, qty, price, units_per_case=None):
+    line = {"sku": sku, "qty": qty, "uom": "unit", "unit_price": price}
+    if units_per_case is not None:
+        line["uom"] = "case"
+        line["units_per_case"] = units_per_case
+    return line
 
 
 class TestRecommendationBuilding:
@@ -46,7 +85,6 @@ class TestRecommendationBuilding:
     def test_recommendations_are_json_serialisable(self, demo_result):
         """Recommendations must be JSON-safe for queue persistence."""
         from dataclasses import asdict
-        import json
 
         recs = build_recommendations(demo_result.verdicts, demo_result.orphans)
 
@@ -76,7 +114,7 @@ class TestRecommendationBuilding:
             }, f"Invalid target {rec.target} for {entry_id}"
             assert rec.rationale, f"Empty rationale for {entry_id}"
             assert isinstance(rec.suggested_values, dict), (
-                f"suggested_values must be a dict for {entry_id}"
+                "suggested_values must be a dict for {entry_id}"
             )
 
 
@@ -95,11 +133,26 @@ class TestQuantityMismatchRecommendations:
         assert "180" in rec.rationale or "200" in rec.rationale
         assert rec.suggested_values["variance"] == 20
 
-    def test_over_bill_recommends_invoice_correction(self, demo_result):
+    def test_over_bill_recommends_invoice_correction(self, tmp_path):
         """Over-billing recommends credit memo or corrected invoice."""
-        # This would need a fixture with over_bill — the demo doesn't have one,
-        # but the logic should be tested
-        pass  # Placeholder — the demo fixtures don't exercise this path
+        ds = _write_fixture(
+            tmp_path,
+            items=[_item("WIDGET-12")],
+            pos=[_po("PO-OB-1", "WIDGET-12", 10, 1.0)],
+            grs=[_gr("GR-OB-1", "PO-OB-1", "WIDGET-12", 10)],
+            invoices=[_inv("INV-OB-1", "PO-OB-1",
+                           [_line("WIDGET-12", 15, 1.0)])],
+        )
+        assert not ds.parse_errors
+        result = reconcile(ds)
+        verdict = result.verdicts[0]
+        assert (verdict.primary_code, verdict.subtype) == ("qty_mismatch", "over_bill")
+
+        rec = build_recommendations(result.verdicts, result.orphans)["PO-OB-1/WIDGET-12"]
+        assert rec.kind == "qty_correction"
+        assert rec.target == "invoice"
+        assert rec.suggested_values["variance"] == 5  # billed 15 - received 10
+        assert "over-billing" in rec.rationale
 
 
 class TestPriceDriftRecommendations:
@@ -117,6 +170,57 @@ class TestPriceDriftRecommendations:
         assert "0.16" in rec.rationale or "0.15" in rec.rationale
         assert rec.suggested_values["po_price"] == "0.15"
         assert rec.suggested_values["invoice_price"] == "0.16"
+
+    def test_zero_po_price_does_not_divide_by_zero(self, tmp_path):
+        """A zero PO price yields an n/a drift rec, never a DivisionByZero.
+
+        The loader permits a zero PO price and the matcher treats any
+        non-zero invoice price as drift; the percentage is meaningless
+        there and must not be computed.
+        """
+        ds = _write_fixture(
+            tmp_path,
+            items=[_item("WIDGET-12", price=0)],
+            pos=[_po("PO-ZP-1", "WIDGET-12", 10, 0)],
+            grs=[_gr("GR-ZP-1", "PO-ZP-1", "WIDGET-12", 10)],
+            invoices=[_inv("INV-ZP-1", "PO-ZP-1",
+                           [_line("WIDGET-12", 10, 5)])],
+        )
+        assert not ds.parse_errors
+        result = reconcile(ds)
+        assert result.verdicts[0].primary_code == "price_drift"
+
+        rec = build_recommendations(result.verdicts, result.orphans)["PO-ZP-1/WIDGET-12"]
+        assert rec.kind == "price_correction"
+        assert rec.target == "invoice"
+        assert rec.suggested_values["po_price"] == "0"
+        assert rec.suggested_values["invoice_price"] == "5"
+        assert rec.suggested_values["drift_percent"] == "n/a"
+
+    def test_multi_line_invoice_quotes_the_drifted_line(self, tmp_path):
+        """With several lines for one SKU, quote the drifted line, not the first.
+
+        One invoice may legitimately carry the same SKU on more than one
+        line; recommending the wrong line's price misinforms the approver.
+        """
+        ds = _write_fixture(
+            tmp_path,
+            items=[_item("BOLT-M8", price=0.15)],
+            pos=[_po("PO-ML-1", "BOLT-M8", 100, 0.15)],
+            grs=[_gr("GR-ML-1", "PO-ML-1", "BOLT-M8", 100)],
+            invoices=[_inv("INV-ML-1", "PO-ML-1", [
+                _line("BOLT-M8", 50, 0.15),   # clean line, listed first
+                _line("BOLT-M8", 50, 0.30),   # the drifted line
+            ])],
+        )
+        assert not ds.parse_errors
+        result = reconcile(ds)
+        assert result.verdicts[0].primary_code == "price_drift"
+
+        rec = build_recommendations(result.verdicts, result.orphans)["PO-ML-1/BOLT-M8"]
+        assert rec.suggested_values["invoice_price"] == "0.3"
+        assert rec.suggested_values["drift_percent"] == "100.00"
+        assert "INV-ML-1" in rec.rationale
 
 
 class TestMissingGRRecommendations:
@@ -167,10 +271,25 @@ class TestOrphanRecommendations:
         assert rec.suggested_values["gr_id"] == "GR-2026-0003"
         assert rec.suggested_values["po_id"] == "PO-2026-0099"
 
-    def test_orphan_sku_not_on_po_recommends_po_amendment(self):
+    def test_orphan_sku_not_on_po_recommends_po_amendment(self, tmp_path):
         """Orphan GR with wrong SKU recommends PO amendment or GR correction."""
-        # This would need a fixture with SKU not on PO — the demo doesn't have one
-        pass  # Placeholder
+        ds = _write_fixture(
+            tmp_path,
+            items=[_item("WIDGET-12"), _item("GASKET-BAG", price=2.0)],
+            pos=[_po("PO-SK-1", "WIDGET-12", 5, 1.0)],
+            grs=[_gr("GR-SK-1", "PO-SK-1", "GASKET-BAG", 2)],
+            invoices=[],
+        )
+        assert not ds.parse_errors
+        result = reconcile(ds)
+        assert len(result.orphans) == 1
+        assert result.orphans[0].reason == "SKU not on PO"
+
+        rec = build_recommendations(result.verdicts, result.orphans)["GR-SK-1"]
+        assert rec.kind == "po_amendment"
+        assert rec.target == "po"
+        assert "GASKET-BAG" in rec.rationale
+        assert rec.suggested_values["po_id"] == "PO-SK-1"
 
 
 class TestRecommendationIntegration:
@@ -182,15 +301,9 @@ class TestRecommendationIntegration:
 
         result = reconcile(demo_dataset)
         queue = build_queue(result)
-        recs = build_recommendations(result.verdicts, result.orphans)
-
-        # Manually attach (this is what graph.py does)
-        from dataclasses import asdict
-
-        for entry in queue.entries:
-            rec = recs.get(entry.entry_id)
-            if rec:
-                entry.recommendation = asdict(rec)
+        attach_recommendations(
+            queue, build_recommendations(result.verdicts, result.orphans)
+        )
 
         # Every entry should now have a recommendation
         for entry in queue.entries:

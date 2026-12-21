@@ -326,3 +326,19 @@ def test_render_review_reflects_a_recorded_decision():
                           decided_at=FIXED_AT)
     text = render_review(queue)
     assert "approve by Ken" in text
+
+
+def test_render_review_survives_a_partial_recommendation():
+    # A hand-edited queue file may carry a half-finished recommendation; the
+    # review view degrades to placeholders instead of crashing.
+    queue = _queue()
+    queue.entries[0].recommendation = {"kind": "qty_correction"}
+    text = render_review(queue)
+    assert "[qty_correction] target=unknown" in text
+
+
+def test_render_review_ignores_a_non_dict_recommendation():
+    queue = _queue()
+    queue.entries[0].recommendation = "not a dict"
+    text = render_review(queue)  # must not raise
+    assert "recommend" not in text
