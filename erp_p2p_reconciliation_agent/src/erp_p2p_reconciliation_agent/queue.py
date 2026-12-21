@@ -68,6 +68,9 @@ class ExceptionEntry:
     # P3 drafting layer output (JSON-safe DraftNote fields), if drafted.
     # A plain dict on purpose: the queue store must not import the model layer.
     draft: dict | None = None
+    # Recommendation mode: drafted correction for human approval.
+    # JSON-safe Recommendation fields, if a recommendation exists.
+    recommendation: dict | None = None
     decisions: list[Decision] = field(default_factory=list)
 
 
@@ -302,6 +305,7 @@ def _entry_from_dict(record: dict) -> ExceptionEntry:
         detail=record["detail"],
         evidence=record["evidence"],
         draft=record.get("draft"),
+        recommendation=record.get("recommendation"),
         decisions=decisions,
     )
 
@@ -339,6 +343,7 @@ def _render_entry(index: int, entry: ExceptionEntry) -> list[str]:
     if entry.kind == "line_hold":
         out.extend(_render_line_evidence(entry.evidence))
     out.extend(_render_draft(entry))
+    out.extend(_render_recommendation(entry))
     out.append(f"    decisions  : {_render_decisions(entry)}")
     return out
 
@@ -356,6 +361,24 @@ def _render_draft(entry: ExceptionEntry) -> list[str]:
     if draft.get("verifier"):
         # The fallback receipt: why the model's output was rejected.
         lines.append(f"                   verifier : {draft['verifier']}")
+    return lines
+
+
+def _render_recommendation(entry: ExceptionEntry) -> list[str]:
+    """The recommendation mode output, if one exists.
+
+    Recommendations are drafted corrections for human approval — still no
+    automatic writes, just a proposal recorded in the queue.
+    """
+    rec = entry.recommendation
+    if not rec:
+        return []
+    lines = [
+        f"    recommend   : [{rec['kind']}] target={rec['target']}",
+        f"                   {rec['rationale']}",
+    ]
+    if rec.get("suggested_values"):
+        lines.append(f"                   values   : {rec['suggested_values']}")
     return lines
 
 

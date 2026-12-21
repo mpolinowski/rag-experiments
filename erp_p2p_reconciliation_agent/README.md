@@ -206,6 +206,7 @@ src/erp_p2p_reconciliation_agent/
   evidence.py   source-record attachment for every verdict
   queue.py      exception queue + persisted decisions + sign-off + review view
   draft.py      LLM drafting layer: schema check, grounding verifier, fallback
+  recommend.py  recommendation engine: drafted corrections for human approval
   feeder.py     Lane B input adapter: extraction payloads -> validated records
   graph.py      LangGraph state machine + opt-in LangFuse tracing (the one code path)
   report.py     batch metrics: rates, codes, drafts, sign-off, effort
@@ -215,3 +216,40 @@ fixtures/demo/  synthetic dataset — every taxonomy path fires (+ signoff.json)
 fixtures/lane_b_demo/  Lane B extraction payloads mirroring the demo invoices
 tests/          offline suite incl. an independent arithmetic re-check
 ```
+
+## Recommendation mode
+
+Every held line and orphan finding carries a **drafted correction proposal** in the
+queue: what to correct, why, and the suggested values. The recommendation is a
+PROPOSAL for human review, never an executed action — the trust model is unchanged.
+
+```bash
+uv run erp-p2p-reconcile --review   # recommendations render alongside evidence
+uv run erp-p2p-reconcile --queue-file queue.json   # recommendations persist
+```
+
+**Recommendation types by mismatch code:**
+
+| Mismatch | Recommendation | Target |
+|---|---|---|
+| `qty_mismatch` (short_ship) | GR adjustment or back-order | `gr` |
+| `qty_mismatch` (over_ship) | PO amendment or reject excess | `po` |
+| `qty_mismatch` (under_bill) | Invoice correction | `invoice` |
+| `qty_mismatch` (over_bill) | Credit memo or corrected invoice | `invoice` |
+| `price_drift` | PO price amendment or invoice correction | `invoice` or `po` |
+| `missing_gr` | Record GR or supplier dispute | `gr` |
+| `unit_mismatch` | Item master update or invoice correction | `item_master` |
+| `orphan_gr` (PO not found) | Create PO or correct GR reference | `po` |
+| `orphan_gr` (SKU not on PO) | Amend PO or correct GR | `po` |
+
+Each recommendation carries:
+- **kind**: the type of correction (`qty_correction`, `price_correction`, `gr_entry`,
+  `po_amendment`, `investigation`)
+- **target**: what would be corrected (`gr`, `po`, `invoice`, `item_master`,
+  `manual_review`)
+- **rationale**: deterministic, grounded in the mismatch evidence
+- **suggested_values**: the proposed correction (e.g., `{"qty": 24}`, `{"variance": 20}`)
+
+**Still no writes.** A human signs off on the recommendation (approve/reject) — the
+sign-off is recorded in the audit trail, not executed against any system. The
+recommendation is a proposal, not an action.

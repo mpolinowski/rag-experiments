@@ -224,7 +224,27 @@ gate passes, measured, not felt.
      not the first extension.
 2. **Postgres variant:** the `rag_multisearch` single-DB pattern (relational + BM25 +
    pgvector in one database) for the record store.
-3. **Recommendation mode:** drafted corrections (GR adjustment, PO amendment) presented
-   for approval — still no automatic writes.
+3. **Recommendation mode — BUILT 2026-12-20** (see README "Recommendation mode"): drafted
+   corrections (GR adjustment, PO amendment) presented for approval — still no automatic
+   writes. Every held line and orphan finding carries a proposal in the queue: what to
+   correct, why, and the suggested values. The trust model is unchanged — the model
+   proposes, code disposes, humans approve.
+   - **Lives in this repo as an extension, not a separate repo.** The recommendation engine
+     has no trigger, loop, or store of its own — it is a deterministic generator of
+     correction proposals from the mismatch evidence already in the queue. One idea per
+     package: the idea is reconciliation; recommending a correction is one output path to
+     that idea.
+   - **Recommendation types by mismatch code:**
+     - `qty_mismatch` (short_ship) — GR adjustment or back-order
+     - `qty_mismatch` (over_ship) — PO amendment or rejection of excess
+     - `qty_mismatch` (under_bill/over_bill) — invoice correction or credit memo
+     - `price_drift` — PO price amendment or invoice correction
+     - `missing_gr` — GR entry or supplier dispute
+     - `unit_mismatch` — item master update or invoice pack-size correction
+     - `orphan_gr` — PO creation/amendment or GR correction
+   - **Recommendations are proposals, never actions.** They are recorded in the queue
+     alongside the evidence and draft note, rendered in the review view, and persisted with
+     the queue file. A human signs off on the recommendation (approve/reject) — the sign-off
+     is recorded, not executed. Nothing posts.
 4. **Replication to inventory** (erp/23's stated 5% path): the same reconcile→queue→
    sign-off machine over stock records instead of PO lines.
