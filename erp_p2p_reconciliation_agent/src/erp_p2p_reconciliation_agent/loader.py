@@ -26,6 +26,7 @@ never has to guess:
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -234,9 +235,14 @@ def _build_counts(
     into an orphan_count finding, exactly like a GR with an unknown po_id. A
     count for a SKU the item master doesn't know IS rejected: there is no
     master record to validate its pack claim against.
+
+    One count per SKU is enforced here: v1 reconciles a single count per
+    SKU, so a second count for the same SKU is rejected rather than silently
+    discarded — a dropped observation is a verdict nobody can audit.
     """
     counts: list[CycleCount] = []
     seen_ids: set[str] = set()
+    seen_skus: set[str] = set()
     for index, rec in enumerate(raw):
         label = _record_label(rec, ("count_id",), index)
         count_id = rec.get("count_id") if isinstance(rec, dict) else None
@@ -253,6 +259,14 @@ def _build_counts(
             errors.append(ParseError(COUNT_FILE, label, f"sku not in item master: {sku!r}"))
             continue
         sku = sku.strip()
+        if sku in seen_skus:
+            errors.append(
+                ParseError(COUNT_FILE, label,
+                           f"duplicate count for sku: {sku} — v1 reconciles "
+                           "one count per SKU")
+            )
+            continue
+        seen_skus.add(sku)
         uom = rec.get("uom") if isinstance(rec, dict) else None
         if uom not in VALID_UOM:
             errors.append(ParseError(COUNT_FILE, label, f"uom must be unit|case, got {uom!r}"))
@@ -280,6 +294,13 @@ def _build_counts(
         counted_at = rec.get("counted_at") if isinstance(rec, dict) else None
         if not isinstance(counted_at, str) or not counted_at.strip():
             errors.append(ParseError(COUNT_FILE, label, "missing required field: counted_at"))
+            continue
+        if not _is_iso8601(counted_at.strip()):
+            errors.append(
+                ParseError(COUNT_FILE, label,
+                           f"counted_at must be an ISO-8601 date, "
+                           f"got {counted_at!r}")
+            )
             continue
         counted_by = rec.get("counted_by") if isinstance(rec, dict) else None
         if not isinstance(counted_by, str) or not counted_by.strip():
@@ -320,6 +341,16 @@ def _positive_int_value(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
+
+
+def _is_iso8601(value: str) -> bool:
+    """True when ``value`` parses as an ISO-8601 timestamp — the same rule
+    the sign-off sheet applies to ``decided_at`` (queue.py)."""
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def load_inventory_dataset(fixtures_dir: Path | str) -> InventoryDataset:

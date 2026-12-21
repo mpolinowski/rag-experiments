@@ -112,7 +112,7 @@ def test_every_taxonomy_code_fires():
 # --- independent arithmetic re-check (shares no code path with the matcher) ---
 
 # Expected normalised quantities, computed by hand from the fixtures. Deliberately
-# NOT reusing base_units/invoice_billed_units.
+# NOT reusing base_units/document_units.
 HAND_EXPECTED = {
     # (po_id, sku): (ordered, received, billed)
     ("PO-2026-0001", "WIDGET-12"):  (24, 24, 24),    # 24u / 24u / 2c x 12

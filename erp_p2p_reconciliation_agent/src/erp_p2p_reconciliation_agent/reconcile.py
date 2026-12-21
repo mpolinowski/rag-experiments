@@ -42,7 +42,7 @@ from .models import (
     PurchaseOrder,
     ReconcileResult,
 )
-from .normalise import base_units, invoice_billed_units
+from .normalise import base_units, document_units
 
 
 def reconcile(dataset: Dataset, config: ReconcileConfig | None = None) -> ReconcileResult:
@@ -99,7 +99,7 @@ def _reconcile_line(po: PurchaseOrder, po_line: POLine, item: Item,
                     config: ReconcileConfig) -> LineVerdict:
     ordered = base_units(po_line.qty, po_line.uom, item)
     received = sum(qty for _, qty in grs)
-    billed = sum(invoice_billed_units(line.qty, line.uom, line.units_per_case)
+    billed = sum(document_units(line.qty, line.uom, line.units_per_case)
                  for _, line in invs)
     evidence = build_evidence(po, po_line, item, grs, invs)
 
@@ -251,8 +251,9 @@ def reconcile_inventory(
       stock_mismatch — counted ≠ book beyond tolerance (shortage | overage)
 
     Counts for SKUs the stock book does not track become orphan findings
-    (the orphan_gr analogue), never verdicts. v1 assumes at most one count
-    per SKU; the first count on file drives the verdict.
+    (the orphan_gr analogue), never verdicts. The loader enforces at most
+    one count per SKU (v1 reconciles a single count), so ``counts[0]`` is
+    the whole story.
     """
     movements_by_sku: dict[str, list[StockMovement]] = defaultdict(list)
     for mv in dataset.movements:
@@ -308,10 +309,10 @@ def reconcile_inventory(
         counted_units: int | None = None
         if counts:
             cc = counts[0]
-            counted_units = (
-                cc.counted_qty * cc.units_per_case if cc.uom == "case"
-                else cc.counted_qty
-            )
+            # Same rule as invoice lines: the count sheet's OWN pack claim,
+            # checked against the master by the unit_mismatch finding above.
+            counted_units = document_units(cc.counted_qty, cc.uom,
+                                           cc.units_per_case)
 
         if not counts:
             findings.append(("missing_count", None, "no cycle count on file"))

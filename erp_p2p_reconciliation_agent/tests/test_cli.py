@@ -205,3 +205,41 @@ def test_cli_lane_b_empty_dir_warns_and_opens_every_line(tmp_path, capsys):
     assert report["dataset"]["invoices"] == 0
     # No invoice to match: every PO line is open, nothing passes or holds.
     assert report["summary"] == {"passed": 0, "held": 0, "open": 7, "orphans": 1}
+
+
+# --- golden: the P2P report wording is pinned -----------------------------------
+#
+# MISSION extension #4 claims the inventory branch left the P2P report
+# byte-identical. This golden pins the console output for fixtures/demo
+# (generated from the pre-inventory build): a future wording change must
+# update it ON PURPOSE, not as a side effect of touching the shared
+# renderer.
+
+_GOLDEN_P2P_TEXT_REPORT = 'erp-p2p-reconcile v0.1.0\ndataset: 4 items, 4 POs, 3 GRs, 3 invoices\n\nverdicts: 2 passed, 4 held, 1 open\n  HELD  PO-2026-0001 BOLT-M8: price_drift\n        price_drift: INV-2026-0001 unit price 0.16 vs PO 0.15\n  HELD  PO-2026-0001 GASKET-BAG: qty_mismatch/short_ship\n        qty_mismatch: received 180 vs ordered 200\n  HELD  PO-2026-0001 CABLE-3M: unit_mismatch\n        unit_mismatch: INV-2026-0001 claims 2 units/case; master pack size is 1\n  HELD  PO-2026-0002 WIDGET-12: missing_gr\n        missing_gr: invoiced but no goods receipt on file\n  PASS  PO-2026-0001 WIDGET-12: matched: ordered 24 = received 24 = billed 24\n  PASS  PO-2026-0003 BOLT-M8: matched: ordered 100 = received 100 = billed 100\n  OPEN  PO-2026-0004 WIDGET-12: no invoice on file; 24 units ordered, 0 received\norphan goods receipts: 1\n  ORPHAN GR-2026-0003 -> PO-2026-0099 (WIDGET-12): PO not found\n\nbatch metrics:\n  lines: 7 total — 2 auto-matched, 4 held, 1 open (no invoice)\n  orphan goods receipts: 1\n  exception rate: 66.7% (4 held of 6 fully-matched lines)\n  held by code: missing_gr 1, price_drift 1, qty_mismatch 1, unit_mismatch 1\n  sign-off: 0 recorded (0 approve, 0 reject), 5 awaiting review\n  effort avoided: 2 auto-matched lines x 5 min (assumed) = 0.17 h\n\nread-only: nothing was posted, written back, or adjusted.\n'
+
+
+def test_p2p_report_wording_is_pinned(capsys):
+    rc = main([FIXTURES])
+    assert rc == 0
+    assert capsys.readouterr().out == _GOLDEN_P2P_TEXT_REPORT
+
+
+def test_p2p_json_payload_key_order_is_pinned(capsys):
+    """Same claim, machine side: top-level keys, the dataset block and the
+    verdict key order must not drift while the inventory branch shares the
+    renderers."""
+    rc = main([FIXTURES, "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert list(payload) == ["version", "dataset", "summary", "verdicts",
+                             "orphans", "metrics"]
+    assert list(payload["dataset"]) == [
+        "items", "purchase_orders", "goods_receipts", "invoices",
+        "parse_errors"]
+    assert payload["dataset"] == {
+        "items": 4, "purchase_orders": 4, "goods_receipts": 3,
+        "invoices": 3, "parse_errors": []}
+    assert list(payload["verdicts"][0]) == [
+        "po_id", "supplier", "sku", "status", "primary_code", "codes",
+        "subtype", "ordered_units", "received_units", "billed_units",
+        "detail", "evidence"]

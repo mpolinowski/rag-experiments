@@ -292,6 +292,39 @@ def test_unit_count_must_not_carry_a_pack_claim(tmp_path):
     assert any("units_per_case" in e.reason for e in ds.parse_errors)
 
 
+def test_duplicate_count_for_the_same_sku_is_rejected(tmp_path):
+    # v1 reconciles ONE count per SKU. A second count is a contradiction
+    # with no code to land in, so it is rejected at the gate — never
+    # silently dropped in favour of whichever row came first in the file.
+    _write(tmp_path, "items.json", _MASTER)
+    _write(tmp_path, "stock_book.json", _BOOK)
+    _write(tmp_path, "stock_movements.json", [])
+    _write(tmp_path, "cycle_counts.json", [
+        {"count_id": "C1", "sku": "A", "counted_qty": 5, "uom": "unit",
+         "counted_at": "2026-12-20", "counted_by": "t"},
+        {"count_id": "C2", "sku": "A", "counted_qty": 7, "uom": "unit",
+         "counted_at": "2026-12-20", "counted_by": "t"},
+    ])
+    ds = load_inventory_dataset(tmp_path)
+    assert len(ds.parse_errors) == 1
+    assert "duplicate count for sku: A" in ds.parse_errors[0].reason
+    # The first count survives; the contradiction is reported, not discarded.
+    assert len(ds.counts) == 1
+
+
+def test_counted_at_must_be_iso8601(tmp_path):
+    # Same timestamp discipline as the sign-off sheet's decided_at: a date
+    # a human cannot file is a record the loader rejects.
+    _write(tmp_path, "items.json", _MASTER)
+    _write(tmp_path, "stock_book.json", _BOOK)
+    _write(tmp_path, "stock_movements.json", [])
+    _write(tmp_path, "cycle_counts.json",
+           [{"count_id": "C1", "sku": "A", "counted_qty": 5, "uom": "unit",
+             "counted_at": "last tuesday", "counted_by": "t"}])
+    ds = load_inventory_dataset(tmp_path)
+    assert any("ISO-8601" in e.reason for e in ds.parse_errors)
+
+
 # --- queue ---------------------------------------------------------------------
 
 def test_build_inventory_queue_shape(dataset, result):
